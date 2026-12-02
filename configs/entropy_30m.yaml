@@ -1,0 +1,44 @@
+# Phase 0: ~30M Causal Byte-Level Entropy Model for BLT-RustTS
+# Trains on Rust + TypeScript corpus to calibrate patch threshold tau (~5.5 bytes/patch).
+name: entropy_30m
+mode: entropy
+batch_size: 16
+max_steps: 10000
+log_every: 20
+checkpoint_every: 500
+max_checkpoints_to_keep: 3
+checkpoint_dir: checkpoints/entropy_30m
+seed: 42
+
+packer:
+  seq_len: 16384
+  max_patches: 3072
+  max_patch_len: 16
+  entropy_threshold: 1.6
+  delta_threshold: 0.8
+
+optim:
+  muon_lr: 2.0e-3
+  adamw_lr: 6.0e-4
+  adamw_b1: 0.9
+  adamw_b2: 0.95
+  adamw_eps: 1.0e-8
+  adamw_weight_decay: 0.1
+  grad_clip_norm: 1.0
+  warmup_steps: 200
+  stable_steps: 8000
+  decay_steps: 1800
+  min_lr_ratio: 0.1
+  decay_type: cosine
+
+entropy_model:
+  vocab_size: 256
+  d_model: 512
+  num_layers: 9
+  num_heads: 8
+  mlp_dim: 1472
+  window_size: 512
+  rope_base: 10000.0
+  norm_eps: 1.0e-6
+  dtype: bf16
+  param_dtype: fp32

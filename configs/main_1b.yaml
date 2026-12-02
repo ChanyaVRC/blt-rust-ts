@@ -1,0 +1,93 @@
+# ~1.0B BLT + LoomFormer Flagship Configuration (TPU v6e-1, bf16 compute / fp32 master)
+name: main_1b
+mode: blt
+batch_size: 4
+max_steps: 200000
+log_every: 20
+checkpoint_every: 1000
+max_checkpoints_to_keep: 5
+checkpoint_dir: checkpoints/main_1b
+seed: 42
+
+packer:
+  seq_len: 16384
+  max_patches: 3072
+  max_patch_len: 16
+  entropy_threshold: 1.6
+  delta_threshold: 0.8
+
+optim:
+  muon_lr: 1.0e-3
+  adamw_lr: 2.5e-4
+  muon_momentum: 0.95
+  muon_ns_steps: 5
+  muon_weight_decay: 0.01
+  adamw_b1: 0.9
+  adamw_b2: 0.95
+  adamw_eps: 1.0e-8
+  adamw_weight_decay: 0.1
+  grad_clip_norm: 1.0
+  warmup_steps: 2000
+  stable_steps: 170000
+  decay_steps: 28000
+  min_lr_ratio: 0.1
+  decay_type: sqrt
+
+model:
+  dtype: bf16
+  param_dtype: fp32
+  mtp_weights: [1.0, 0.5, 0.25, 0.125]
+
+  hash_embed:
+    vocab_size: 256
+    d_local: 768
+    ngram_sizes: [3, 4, 5, 6, 7, 8]
+    num_buckets: 131072
+    hash_dim: 20
+    dtype: bf16
+    param_dtype: fp32
+
+  local_codec:
+    d_local: 768
+    d_global: 1664
+    encoder_layers: 4
+    decoder_layers: 6
+    num_heads: 12
+    mlp_dim: 2048
+    window_size: 512
+    max_patch_len: 16
+    mtp_horizon: 4
+    rope_base: 10000.0
+    rope_mode: rope
+    rope_scale: 1.0
+    norm_eps: 1.0e-6
+    dtype: bf16
+    param_dtype: fp32
+
+  global_trunk:
+    type: loomformer
+    d_model: 1664
+    num_layers: 28
+    num_heads: 16
+    mlp_dim: 3456
+    rope_base: 10000.0
+    rope_mode: rirope
+    rope_scale: 1.0
+    norm_eps: 1.0e-6
+    dtype: bf16
+    param_dtype: fp32
+    loom:
+      d_k: 32
+      d_r: 320
+      rope_dim: 26
+      ffn_m_dim: 1536
+      last_ffn_x_dim: 4992
+      read_gate_init: 0.05
+      static_read_gate_init: 0.99
+      write_gate_init: 0.1
+      m_shift_init: 0.5
+      read_key_scale: 0.1
+      read_key_eps: 1.0e-4
+      qk_scale_dim: head_dim
+      clone_vo_init: true
+      init_std: 0.006
