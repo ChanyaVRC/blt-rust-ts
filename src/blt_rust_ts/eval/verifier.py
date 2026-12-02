@@ -1,7 +1,9 @@
 """Rust (`rustc`/`cargo clippy`/`cargo test`) & TypeScript (`tsc`/`oxlint`/`vitest`) verifier.
 
-Extracts structured diagnostics and formats them into `<|diag|>` UTF-8 control-protocol
-blocks for Phase 2 compiler-repair synthesis and Phase 4 deterministic RLVR rewards.
+Python compatibility wrapper mirroring the Rust RLVR verification harness
+(`rust/crates/blt-verifier` / `blt-rust-ts verify`). Extracts structured diagnostics
+and formats them into `<|diag|>` UTF-8 control-protocol blocks for Phase 2
+compiler-repair synthesis and Phase 4 deterministic RLVR rewards.
 External command execution is injectable via `runner` for deterministic unit testing.
 """
 

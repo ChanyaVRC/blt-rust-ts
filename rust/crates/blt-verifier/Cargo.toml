@@ -1,0 +1,13 @@
+[package]
+name = "blt-verifier"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RLVR deterministic verification harness for Rust and TypeScript workspaces"
+
+[dependencies]
+blt-bytes.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

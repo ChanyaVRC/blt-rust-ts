@@ -1,0 +1,13 @@
+[package]
+name = "blt-packer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Rust/TS source filtering, XLA static-shape pre-packing, and .bltshard binary I/O"
+
+[dependencies]
+blt-bytes.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

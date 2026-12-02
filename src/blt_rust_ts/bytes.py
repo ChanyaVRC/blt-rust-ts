@@ -3,6 +3,10 @@
 Per RFC 3629, valid UTF-8 byte sequences never contain the 13 bytes
 `0xC0, 0xC1, 0xF5..0xFF`. We assign these 13 bytes to structural control tokens
 that always force a new patch boundary in BLT-RustTS.
+
+Byte-for-byte identical protocol constants and formatters with the Rust core
+(`rust/crates/blt-bytes`), retained on the Python/JAX side for TPU model constants,
+evaluation, and cross-language verification.
 """
 
 from __future__ import annotations

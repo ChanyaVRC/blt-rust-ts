@@ -19,6 +19,9 @@ dist/
 .coverage
 htmlcov/
 
+# Rust build artifacts
+rust/target/
+
 # Local data / checkpoints / scratch
 checkpoints/
 data/

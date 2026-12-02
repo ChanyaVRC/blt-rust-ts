@@ -1,16 +1,36 @@
 # BLT-RustTS
 
-Byte-Latent Transformer (**BLT**) + **LoomFormer** (arXiv:2611.30634) built from scratch in **JAX / Flax NNX** for Rust & TypeScript code improvement on **Colab TPU v6e-1**.
+Hybrid **Rust Core + Python/JAX TPU v6e-1** implementation of a tokenizer-free Byte-Latent Transformer (**BLT**) + **LoomFormer** (arXiv:2611.30634) for Rust & TypeScript code improvement.
 
-## Architecture Highlights
+## Hybrid Architecture
 
-- **Tokenizer-free UTF-8 13-byte Control Protocol** (`src/blt_rust_ts/bytes.py`): Fixed 256-byte vocabulary using the 13 RFC 3629 invalid UTF-8 bytes (`0xC0, 0xC1, 0xF5–0xFF`) for `<|bos|>`, `<|eos|>`, `<|pad|>`, `<|file|>`, FIM, Diff, Diagnostics, Think, and Tool tokens. Every control byte forces a patch boundary.
-- **30M Entropy Model & XLA Static-Shape Pre-Packer** (`src/blt_rust_ts/patcher.py`): Pre-computes entropy-guided patches (`max_patch_len = 16`) into fixed-shape tensors (`byte_ids`, `patch_ids`, `patch_mask`, `patch_byte_indices`, `patch_byte_mask`) for high TPU MFU.
-- **BLT + LoomFormer Global Trunk** (`src/blt_rust_ts/model/`):
-  - `ByteHashEmbedding`: 256-byte embedding + 3–8-gram rolling-hash tables.
-  - `LocalEncoder` / `LocalDecoder`: sliding-window causal byte blocks, fixed-width patch Cross-Attention pooling, strictly causal shifted patch decoding, and a **4-byte Multi-Token Prediction (MTP)** head.
-  - `LoomFormerTrunk` (default, switchable to `"standard"`): pure-JAX / Flax NNX dual-stream `(x, M)` architecture with `MShift`, whole-matrix `m_norm`, vertical normalized & gated linear attention (`MRead` / `MWrite`), and strictly causal horizontal attention + local `o_m` bypass.
-- **Muon + AdamW + WSD & Orbax Auto-Resume** (`src/blt_rust_ts/optim.py`, `src/blt_rust_ts/train.py`): Newton-Schulz orthogonalized Muon for 2D `global_trunk` kernels, AdamW for remaining parameters, Warmup–Stable–Decay schedule, and `bf16` compute / `fp32` master weights with Orbax local/GCS `--resume latest`.
+- **Rust Core Workspace (`rust/`)** — zero `unsafe`, Edition 2024, `clippy -D warnings` clean:
+  - `rust/crates/blt-bytes`: Exact RFC 3629 UTF-8 unused 13-byte control protocol (`0xC0, 0xC1, 0xF5..=0xFF`, fixed 256-byte vocab), `encode_text`, `decode_bytes`, `<|file|>`, FIM, Diff, `<|diag|>`, and `<|tool_call|>`/`<|tool_res|>` formatters.
+  - `rust/crates/blt-packer`: Fast Rust/TypeScript source collector & filter (skips `target/`, `node_modules/`, `.git/`, binaries, oversized files), `<|file|>` concatenation, UTF-8-safe FIM/Diff sample builders, XLA static-shape pre-packer (`max_patch_len <= 16`, control-byte forced boundaries, external `f32` entropy or deterministic Phase 0 boundary fallback), and zero-copy `.bltshard` binary shard I/O.
+  - `rust/crates/blt-verifier`: Deterministic RLVR verification harness for Rust (`cargo check`, `cargo clippy -- -D warnings`, `cargo test`) and TypeScript (`tsc --noEmit`, `oxlint`, `vitest run`) with timeout handling, diagnostic extraction, `<|diag|>` byte encoding, and deterministic reward scoring.
+  - `rust/crates/blt-cli` (binary `blt-rust-ts`): CLI with `pack`, `inspect`, and `verify` subcommands.
+- **Thin Python/JAX TPU Execution Layer (`src/blt_rust_ts/`)**:
+  - `data_pipeline.py`: Zero-copy `.bltshard` reader (`BltShardReader` using `mmap`/`np.frombuffer` locally and `gcsfs` on `gs://`) + cursor-resumable `ResumableBltShardDataset`.
+  - `patcher.py`: 30M `ByteEntropyModel` (Flax NNX) and on-device pure-JAX patch gather derivation (`derive_patch_gather_indices_jax`).
+  - `model/`: `ByteHashEmbedding` (256-byte + 3–8-gram rolling hash), `LocalEncoder` / `LocalDecoder` (4-byte MTP head), and `LoomFormerTrunk` (default, switchable to `"standard"`).
+  - `optim.py` & `train.py`: Newton-Schulz Muon + AdamW + WSD schedule (`bf16` compute / `fp32` master weights) with Orbax local/GCS `--resume latest`.
+
+## `.bltshard` Binary Format (v1)
+
+Fixed 32-byte little-endian header (`<8s6I`) followed immediately by contiguous row-major arrays readable zero-copy from Rust and Python (`np.frombuffer` / `mmap`):
+
+| Offset | Field | Type | Description |
+|---|---|---|---|
+| `0..8` | `magic` | `[u8; 8]` | `b"BLTSH01\0"` |
+| `8..12` | `version` | `u32` LE | `1` |
+| `12..16` | `num_samples` | `u32` LE | `N` |
+| `16..20` | `l_bytes` | `u32` LE | `L_bytes` |
+| `20..24` | `l_patches` | `u32` LE | `L_patches` (`<= 65535`) |
+| `24..28` | `max_patch_len` | `u32` LE | Max bytes per patch (`1..=16`, default `16`) |
+| `28..32` | `flags` | `u32` LE | Reserved (`0`) |
+| `32..` | `byte_ids` | `u8[N, L_bytes]` | Raw bytes padded with `<|pad|>` (`0xF7`) |
+| `+N*L_bytes` | `patch_ids` | `u16[N, L_bytes]` LE | Patch index per byte (`0..L_patches`) |
+| `+3*N*L_bytes` | `patch_mask` | `u8[N, L_patches]` | Active patch mask (`0` or `1`) |
 
 ## Model Configurations (`configs/`)
 
@@ -21,14 +41,40 @@ Byte-Latent Transformer (**BLT**) + **LoomFormer** (arXiv:2611.30634) built from
 | `configs/main_500m.yaml` | `blt` | 24L `d=1280` LoomFormer | 505.44M |
 | `configs/main_1b.yaml` | `blt` | 28L `d=1664` LoomFormer | 1,005.41M |
 
-## Local CPU Setup & Unit Tests
+## Local Rust Core Workflow (Pre-Pack & RLVR Verify)
+
+```bash
+# Format, lint, test, and build the Rust core
+cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
+cargo test --manifest-path rust/Cargo.toml --workspace
+cargo build --manifest-path rust/Cargo.toml --release --bin blt-rust-ts
+
+# Pack Rust/TS repositories into static-shape .bltshard binary shards
+./rust/target/release/blt-rust-ts pack \
+  --input /path/to/repos \
+  --output shards/shard_000000.bltshard \
+  --l-bytes 16384 --l-patches 3072 --max-patch-len 16 --fim-ratio 0.2 --seed 42
+
+# Verify all XLA static-shape and control-byte boundary invariants
+./rust/target/release/blt-rust-ts inspect shards/shard_000000.bltshard
+
+# Run RLVR verification (JSON report + <|diag|> output)
+./rust/target/release/blt-rust-ts verify --workspace /path/to/project --lang auto
+
+# Upload shards to GCS for Colab TPU v6e-1 training
+gsutil -m cp shards/*.bltshard gs://<bucket>/blt-rust-ts/shards/phase1/
+```
+
+## Local Python/JAX Setup & Tests
 
 ```bash
 # Create an isolated Python 3.11/3.12 virtualenv
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -e ".[dev]"   # Windows: .venv\Scripts\python.exe
 
-# Run all CPU unit tests
+# Lint and run all CPU + Rust-to-Python cross-language integration tests
+.venv/bin/ruff check src tests                         # Windows: .venv\Scripts\ruff.exe check src tests
 .venv/bin/pytest -v                                    # Windows: .venv\Scripts\pytest.exe -v
 
 # Quick synthetic smoke training run on CPU
@@ -37,9 +83,10 @@ uv pip install --python .venv/bin/python -e ".[dev]"   # Windows: .venv\Scripts\
 
 ## Colab TPU v6e-1 Execution
 
-1. Open [`colab/launcher.ipynb`](colab/launcher.ipynb) in Google Colab and select **TPU v6e-1**.
-2. Set `REPO_URL`, `GCS_BUCKET`, and `CONFIG_PATH` (e.g. `configs/smoke_150m.yaml`).
-3. Run all cells — the launcher authenticates GCS, runs `git pull`, installs `.[tpu]`, and executes:
+1. Pre-pack `.bltshard` shards locally with `blt-rust-ts pack` and upload them to GCS.
+2. Open [`colab/launcher.ipynb`](colab/launcher.ipynb) in Google Colab and select **TPU v6e-1**.
+3. Set `REPO_URL`, `GCS_BUCKET`, and `CONFIG_PATH` (e.g. `configs/smoke_150m.yaml`).
+4. Run all cells — the launcher authenticates GCS, runs `git pull`, installs `.[tpu]`, and executes:
 
 ```bash
 python -m blt_rust_ts.train \

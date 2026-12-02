@@ -1,0 +1,9 @@
+[package]
+name = "blt-bytes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "UTF-8 unused 13-byte control protocol (fixed 256-byte vocab) for BLT-RustTS"
+
+[lints]
+workspace = true

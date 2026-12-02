@@ -19,7 +19,7 @@ import optax
 import orbax.checkpoint as ocp
 from flax import nnx
 
-from blt_rust_ts.data_pipeline import ResumableShardLoader, SyntheticPackedLoader
+from blt_rust_ts.data_pipeline import SyntheticPackedLoader, create_shard_loader
 from blt_rust_ts.model.blt import (
     BLTModel,
     compute_entropy_lm_loss,
@@ -152,8 +152,8 @@ def make_train_step(
                 batch["byte_ids"],
                 batch["patch_ids"],
                 batch["patch_mask"],
-                patch_byte_indices=batch["patch_byte_indices"],
-                patch_byte_mask=batch["patch_byte_mask"],
+                patch_byte_indices=batch.get("patch_byte_indices"),
+                patch_byte_mask=batch.get("patch_byte_mask"),
             )
             return compute_mtp_loss(
                 mtp_logits,
@@ -191,7 +191,7 @@ def run_training(
     if synthetic_data or not cfg.shard_dir:
         loader: Any = SyntheticPackedLoader(cfg.batch_size, cfg.packer, seed=cfg.seed)
     else:
-        loader = ResumableShardLoader(cfg.shard_dir, cfg.batch_size, shuffle=True, seed=cfg.seed)
+        loader = create_shard_loader(cfg.shard_dir, cfg.batch_size, shuffle=True, seed=cfg.seed)
 
     checkpointer = OrbaxCheckpointer(
         cfg.checkpoint_dir,
@@ -268,6 +268,8 @@ def run_training(
                 )
     finally:
         checkpointer.close()
+        if hasattr(loader, "close"):
+            loader.close()
 
     return {
         "step": step,

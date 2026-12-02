@@ -1,5 +1,10 @@
 """30M byte-level causal entropy model and static-shape XLA pre-packer.
 
+In the hybrid BLT-RustTS architecture, high-throughput offline pre-packing into `.bltshard`
+binary shards is handled by the Rust core (`rust/crates/blt-packer` / `blt-rust-ts pack`).
+This module hosts the TPU-side `ByteEntropyModel` (30M Flax NNX), the pure-JAX on-device
+`derive_patch_gather_indices_jax` helper, and a byte-identical Python reference packer.
+
 Implements:
 1. `ByteEntropyModel` (Flax NNX): lightweight causal byte Transformer (~30M config)
    computing per-byte next-byte negative log-likelihood H(b_t | b_<t).
@@ -7,8 +12,8 @@ Implements:
    - `byte_ids`:   [B, L_bytes]   (int32/uint8, padded with PAD_BYTE = 0xF7)
    - `patch_ids`:  [B, L_bytes]   (int32 in [0, L_patches - 1])
    - `patch_mask`: [B, L_patches] (bool)
-   - `patch_byte_indices`: [B, L_patches, max_patch_len] (int32)
-   - `patch_byte_mask`:    [B, L_patches, max_patch_len] (bool)
+   - `patch_byte_indices`: optional [B, L_patches, max_patch_len] (int32)
+   - `patch_byte_mask`:    optional [B, L_patches, max_patch_len] (bool)
 
 Boundary rules:
   (a) H(b_t | b_<t) > entropy_threshold  OR  H_t - H_{t-1} > delta_threshold
@@ -173,17 +178,46 @@ class PackedBatch:
     byte_ids: np.ndarray  # [B, L_bytes], int32
     patch_ids: np.ndarray  # [B, L_bytes], int32
     patch_mask: np.ndarray  # [B, L_patches], bool
-    patch_byte_indices: np.ndarray  # [B, L_patches, max_patch_len], int32
-    patch_byte_mask: np.ndarray  # [B, L_patches, max_patch_len], bool
+    patch_byte_indices: np.ndarray | None = None  # [B, L_patches, max_patch_len], int32
+    patch_byte_mask: np.ndarray | None = None  # [B, L_patches, max_patch_len], bool
 
     def as_jax(self) -> dict[str, Array]:
-        return {
+        out: dict[str, Array] = {
             "byte_ids": jnp.asarray(self.byte_ids, dtype=jnp.int32),
             "patch_ids": jnp.asarray(self.patch_ids, dtype=jnp.int32),
             "patch_mask": jnp.asarray(self.patch_mask, dtype=jnp.bool_),
-            "patch_byte_indices": jnp.asarray(self.patch_byte_indices, dtype=jnp.int32),
-            "patch_byte_mask": jnp.asarray(self.patch_byte_mask, dtype=jnp.bool_),
         }
+        if self.patch_byte_indices is not None and self.patch_byte_mask is not None:
+            out["patch_byte_indices"] = jnp.asarray(self.patch_byte_indices, dtype=jnp.int32)
+            out["patch_byte_mask"] = jnp.asarray(self.patch_byte_mask, dtype=jnp.bool_)
+        return out
+
+
+def derive_patch_gather_indices_numpy(
+    byte_ids: np.ndarray,
+    patch_ids: np.ndarray,
+    patch_mask: np.ndarray,
+    *,
+    max_patch_len: int = 16,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Derive `[B, L_patches, max_patch_len]` gather indices and masks in NumPy."""
+    b, l_bytes = byte_ids.shape
+    l_patches = patch_mask.shape[1]
+    indices = np.zeros((b, l_patches, max_patch_len), dtype=np.int32)
+    mask = np.zeros((b, l_patches, max_patch_len), dtype=np.bool_)
+    for bi in range(b):
+        counts = np.zeros(l_patches, dtype=np.int32)
+        for t in range(l_bytes):
+            if int(byte_ids[bi, t]) == PAD_BYTE:
+                break
+            pid = int(patch_ids[bi, t])
+            if 0 <= pid < l_patches and patch_mask[bi, pid]:
+                slot = int(counts[pid])
+                if slot < max_patch_len:
+                    indices[bi, pid, slot] = t
+                    mask[bi, pid, slot] = True
+                    counts[pid] = slot + 1
+    return indices, mask
 
 
 def heuristic_byte_entropies(byte_ids: bytes | np.ndarray) -> np.ndarray:

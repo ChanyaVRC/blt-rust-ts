@@ -10,14 +10,18 @@ import dataclasses
 import importlib.util
 import io
 import json
+import mmap
 import os
 import re
+import struct
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
 import numpy as np
 
 from blt_rust_ts.bytes import (
+    CONTROL_BYTES,
+    PAD_BYTE,
     ControlByte,
     encode_segments,
     format_diff,
@@ -27,6 +31,7 @@ from blt_rust_ts.bytes import (
 from blt_rust_ts.patcher import (
     PackedBatch,
     StaticPackerConfig,
+    derive_patch_gather_indices_numpy,
     heuristic_byte_entropies,
     pack_batch,
 )
@@ -236,14 +241,20 @@ def write_packed_shard(
         os.makedirs(base, exist_ok=True)
     shard_name = f"shard_{shard_index:06d}.npz"
     shard_path = _join_uri(base, shard_name)
+    pbi = batch.patch_byte_indices
+    pbm = batch.patch_byte_mask
+    if pbi is None or pbm is None:
+        pbi, pbm = derive_patch_gather_indices_numpy(
+            batch.byte_ids, batch.patch_ids, batch.patch_mask
+        )
     buf = io.BytesIO()
     np.savez_compressed(
         buf,
         byte_ids=batch.byte_ids.astype(np.uint8),
         patch_ids=batch.patch_ids.astype(np.int32),
         patch_mask=batch.patch_mask.astype(np.bool_),
-        patch_byte_indices=batch.patch_byte_indices.astype(np.int32),
-        patch_byte_mask=batch.patch_byte_mask.astype(np.bool_),
+        patch_byte_indices=pbi.astype(np.int32),
+        patch_byte_mask=pbm.astype(np.bool_),
     )
     buf.seek(0)
     with _open_file(shard_path, "wb") as f:
@@ -346,8 +357,12 @@ class ResumableShardLoader:
             byte_ids=shard.byte_ids[idx_arr],
             patch_ids=shard.patch_ids[idx_arr],
             patch_mask=shard.patch_mask[idx_arr],
-            patch_byte_indices=shard.patch_byte_indices[idx_arr],
-            patch_byte_mask=shard.patch_byte_mask[idx_arr],
+            patch_byte_indices=(
+                shard.patch_byte_indices[idx_arr] if shard.patch_byte_indices is not None else None
+            ),
+            patch_byte_mask=(
+                shard.patch_byte_mask[idx_arr] if shard.patch_byte_mask is not None else None
+            ),
         )
 
     def next_batch(self) -> PackedBatch:
@@ -391,12 +406,23 @@ class ResumableShardLoader:
         self._batches_yielded += 1
         if len(collected) == 1:
             return collected[0]
+        has_gather = all(
+            c.patch_byte_indices is not None and c.patch_byte_mask is not None for c in collected
+        )
         return PackedBatch(
             byte_ids=np.concatenate([c.byte_ids for c in collected], axis=0),
             patch_ids=np.concatenate([c.patch_ids for c in collected], axis=0),
             patch_mask=np.concatenate([c.patch_mask for c in collected], axis=0),
-            patch_byte_indices=np.concatenate([c.patch_byte_indices for c in collected], axis=0),
-            patch_byte_mask=np.concatenate([c.patch_byte_mask for c in collected], axis=0),
+            patch_byte_indices=(
+                np.concatenate([c.patch_byte_indices for c in collected], axis=0)  # type: ignore[arg-type]
+                if has_gather
+                else None
+            ),
+            patch_byte_mask=(
+                np.concatenate([c.patch_byte_mask for c in collected], axis=0)  # type: ignore[arg-type]
+                if has_gather
+                else None
+            ),
         )
 
     def __iter__(self) -> Iterator[PackedBatch]:
@@ -490,3 +516,487 @@ class SyntheticPackedLoader:
         self._step = int(state["step"])
         if "seed" in state:
             self.seed = int(state["seed"])
+
+
+# ---------------------------------------------------------------------------
+# Rust-generated `.bltshard` zero-copy reader & resumable dataset
+# ---------------------------------------------------------------------------
+
+BLTSHARD_MAGIC: bytes = b"BLTSH01\x00"
+BLTSHARD_VERSION: int = 1
+BLTSHARD_HEADER_SIZE: int = 32
+_BLTSHARD_HEADER_STRUCT = struct.Struct("<8s6I")
+
+
+@dataclasses.dataclass(frozen=True)
+class BltShardHeader:
+    """Fixed 32-byte little-endian header matching `rust/crates/blt-packer`."""
+
+    version: int
+    num_samples: int
+    l_bytes: int
+    l_patches: int
+    max_patch_len: int
+    flags: int = 0
+
+    @property
+    def expected_total_bytes(self) -> int:
+        byte_ids_len = self.num_samples * self.l_bytes
+        patch_ids_len = byte_ids_len * 2
+        patch_mask_len = self.num_samples * self.l_patches
+        return BLTSHARD_HEADER_SIZE + byte_ids_len + patch_ids_len + patch_mask_len
+
+    @classmethod
+    def from_bytes(cls, data: bytes | memoryview) -> BltShardHeader:
+        if len(data) < BLTSHARD_HEADER_SIZE:
+            raise ValueError(
+                f"Truncated .bltshard header: expected >= {BLTSHARD_HEADER_SIZE} bytes, got {len(data)}"
+            )
+        magic, version, num_samples, l_bytes, l_patches, max_patch_len, flags = (
+            _BLTSHARD_HEADER_STRUCT.unpack_from(data, 0)
+        )
+        if magic != BLTSHARD_MAGIC:
+            raise ValueError(f"Invalid .bltshard magic: expected {BLTSHARD_MAGIC!r}, got {magic!r}")
+        if version != BLTSHARD_VERSION:
+            raise ValueError(
+                f"Unsupported .bltshard version {version} (expected {BLTSHARD_VERSION})"
+            )
+        if l_bytes <= 0 or l_patches <= 0 or l_patches > 65535:
+            raise ValueError(
+                f"Invalid .bltshard dimensions: l_bytes={l_bytes}, l_patches={l_patches}"
+            )
+        if not (1 <= max_patch_len <= 16):
+            raise ValueError(f"Invalid max_patch_len={max_patch_len} (must be in 1..=16)")
+        return cls(
+            version=version,
+            num_samples=num_samples,
+            l_bytes=l_bytes,
+            l_patches=l_patches,
+            max_patch_len=max_patch_len,
+            flags=flags,
+        )
+
+
+class BltShardReader:
+    """Zero-copy reader for Rust-generated `.bltshard` binary files (local mmap or `gs://`).
+
+    Exposes contiguous NumPy views directly over the mapped/buffered binary payload:
+      - `byte_ids`:   `[N, L_bytes]` (`uint8`)
+      - `patch_ids`:  `[N, L_bytes]` (`<u2` / `uint16`)
+      - `patch_mask`: `[N, L_patches]` (`uint8`, `0` or `1`)
+    """
+
+    def __init__(self, path: str | Path, *, use_mmap: bool = True):
+        self.path = str(path)
+        self._file: Any = None
+        self._mmap: mmap.mmap | None = None
+        self._raw_buf: bytes | None = None
+        self._byte_ids: np.ndarray | None = None
+        self._patch_ids: np.ndarray | None = None
+        self._patch_mask: np.ndarray | None = None
+        self._closed: bool = False
+
+        if self.path.startswith("gs://") or not use_mmap:
+            with _open_file(self.path, "rb") as f:
+                raw = f.read()
+            self._raw_buf = raw
+            backing: bytes | mmap.mmap = raw
+            total_len = len(raw)
+        else:
+            f = open(self.path, "rb")
+            try:
+                total_len = os.fstat(f.fileno()).st_size
+                if total_len < BLTSHARD_HEADER_SIZE:
+                    raise ValueError(
+                        f"Truncated .bltshard file {self.path}: {total_len} bytes"
+                    )
+                mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+            except Exception:
+                f.close()
+                raise
+            self._file = f
+            self._mmap = mm
+            backing = mm
+
+        try:
+            self.header = BltShardHeader.from_bytes(backing[:BLTSHARD_HEADER_SIZE])
+            expected = self.header.expected_total_bytes
+            if total_len != expected:
+                raise ValueError(
+                    f".bltshard size mismatch for {self.path}: expected {expected} bytes, got {total_len}"
+                )
+
+            n = self.header.num_samples
+            lb = self.header.l_bytes
+            lp = self.header.l_patches
+            byte_ids_bytes = n * lb
+            patch_ids_bytes = byte_ids_bytes * 2
+
+            off_bytes = BLTSHARD_HEADER_SIZE
+            off_patches = off_bytes + byte_ids_bytes
+            off_mask = off_patches + patch_ids_bytes
+
+            self._byte_ids = np.frombuffer(
+                backing, dtype=np.uint8, count=n * lb, offset=off_bytes
+            ).reshape(n, lb)
+            self._patch_ids = np.frombuffer(
+                backing, dtype=np.dtype("<u2"), count=n * lb, offset=off_patches
+            ).reshape(n, lb)
+            self._patch_mask = np.frombuffer(
+                backing, dtype=np.uint8, count=n * lp, offset=off_mask
+            ).reshape(n, lp)
+        except Exception:
+            self.close()
+            raise
+
+    @property
+    def num_samples(self) -> int:
+        return self.header.num_samples
+
+    @property
+    def l_bytes(self) -> int:
+        return self.header.l_bytes
+
+    @property
+    def l_patches(self) -> int:
+        return self.header.l_patches
+
+    @property
+    def max_patch_len(self) -> int:
+        return self.header.max_patch_len
+
+    @property
+    def byte_ids(self) -> np.ndarray:
+        assert self._byte_ids is not None, "BltShardReader is closed"
+        return self._byte_ids
+
+    @property
+    def patch_ids(self) -> np.ndarray:
+        assert self._patch_ids is not None, "BltShardReader is closed"
+        return self._patch_ids
+
+    @property
+    def patch_mask(self) -> np.ndarray:
+        assert self._patch_mask is not None, "BltShardReader is closed"
+        return self._patch_mask
+
+    def select(
+        self,
+        indices: Sequence[int] | np.ndarray,
+        *,
+        derive_gather: bool = False,
+    ) -> PackedBatch:
+        """Materialize selected rows into a `PackedBatch` for JAX/TPU consumption."""
+        idx = np.asarray(indices, dtype=np.int64)
+        b_ids = self.byte_ids[idx].astype(np.int32)
+        p_ids = self.patch_ids[idx].astype(np.int32)
+        p_mask = self.patch_mask[idx].astype(np.bool_)
+        if derive_gather:
+            pbi, pbm = derive_patch_gather_indices_numpy(
+                b_ids, p_ids, p_mask, max_patch_len=self.header.max_patch_len
+            )
+            return PackedBatch(
+                byte_ids=b_ids,
+                patch_ids=p_ids,
+                patch_mask=p_mask,
+                patch_byte_indices=pbi,
+                patch_byte_mask=pbm,
+            )
+        return PackedBatch(
+            byte_ids=b_ids,
+            patch_ids=p_ids,
+            patch_mask=p_mask,
+        )
+
+    def to_packed_batch(self, *, derive_gather: bool = False) -> PackedBatch:
+        """Read all samples in this shard as a single `PackedBatch`."""
+        return self.select(np.arange(self.num_samples, dtype=np.int64), derive_gather=derive_gather)
+
+    def verify_invariants(self) -> dict[str, int | float | bool]:
+        """Verify control-byte boundaries and `max_patch_len` invariants from Python."""
+        n, lb = self.byte_ids.shape
+        lp = self.header.l_patches
+        max_allowed = self.header.max_patch_len
+
+        total_valid_bytes = 0
+        total_valid_patches = 0
+        observed_max_patch_len = 0
+        control_violations = 0
+        max_len_violations = 0
+
+        for s in range(n):
+            b_row = self.byte_ids[s]
+            p_row = self.patch_ids[s]
+            m_row = self.patch_mask[s]
+            counts = np.zeros(lp, dtype=np.int32)
+            prev_pid = -1
+            for t in range(lb):
+                b = int(b_row[t])
+                if b == PAD_BYTE:
+                    break
+                total_valid_bytes += 1
+                pid = int(p_row[t])
+                if prev_pid >= 0 and b in CONTROL_BYTES and pid == prev_pid:
+                    control_violations += 1
+                counts[pid] += 1
+                prev_pid = pid
+            active = counts > 0
+            assert np.array_equal(active, m_row.astype(np.bool_))
+            if np.any(active):
+                active_counts = counts[active]
+                total_valid_patches += int(active_counts.shape[0])
+                row_max = int(active_counts.max())
+                observed_max_patch_len = max(observed_max_patch_len, row_max)
+                max_len_violations += int(np.sum(active_counts > max_allowed))
+
+        avg_len = (total_valid_bytes / total_valid_patches) if total_valid_patches > 0 else 0.0
+        return {
+            "num_samples": n,
+            "total_valid_bytes": total_valid_bytes,
+            "total_valid_patches": total_valid_patches,
+            "avg_patch_len": avg_len,
+            "observed_max_patch_len": observed_max_patch_len,
+            "control_boundary_violations": control_violations,
+            "max_patch_len_violations": max_len_violations,
+            "valid": control_violations == 0 and max_len_violations == 0,
+        }
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        # Release NumPy views before closing mmap (required on Windows).
+        self._byte_ids = None
+        self._patch_ids = None
+        self._patch_mask = None
+        self._raw_buf = None
+        if self._mmap is not None:
+            try:
+                self._mmap.close()
+            except BufferError:
+                # Caller still holds a NumPy slice view; Python will unmap once that view is freed.
+                pass
+            self._mmap = None
+        if self._file is not None:
+            self._file.close()
+            self._file = None
+
+    def __enter__(self) -> BltShardReader:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def _discover_bltshard_paths(shard_dir: str) -> list[str]:
+    """Discover `.bltshard` file(s) from a single path, directory, or manifest on local/GCS."""
+    if shard_dir.endswith(".bltshard"):
+        if not shard_dir.startswith("gs://") and not Path(shard_dir).is_file():
+            raise FileNotFoundError(f".bltshard file not found: {shard_dir}")
+        return [shard_dir]
+
+    manifest_path = _join_uri(shard_dir, "manifest.json")
+    if shard_dir.startswith("gs://"):
+        import fsspec  # type: ignore[import-untyped]
+
+        fs = fsspec.filesystem("gcs")
+        if fs.exists(manifest_path):
+            with _open_file(manifest_path, "rb") as f:
+                manifest = json.loads(f.read().decode("utf-8"))
+            shards = [
+                _join_uri(shard_dir, s) for s in manifest.get("shards", []) if s.endswith(".bltshard")
+            ]
+            if shards:
+                return shards
+        pattern = shard_dir.rstrip("/") + "/*.bltshard"
+        found = sorted(fs.glob(pattern))
+        return [p if p.startswith("gs://") else f"gs://{p}" for p in found]
+
+    if Path(manifest_path).is_file():
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            manifest = json.load(f)
+        shards = [
+            _join_uri(shard_dir, s) for s in manifest.get("shards", []) if s.endswith(".bltshard")
+        ]
+        if shards:
+            return shards
+
+    return sorted(str(p) for p in Path(shard_dir).glob("*.bltshard"))
+
+
+class ResumableBltShardDataset:
+    """Deterministic, cursor-resumable dataset streaming Rust-generated `.bltshard` files.
+
+    Supports both local memory-mapped shards and `gs://` shards via `gcsfs`/`fsspec`,
+    preserving exact `(epoch, shard_idx, sample_idx, batches_yielded)` cursor state
+    for Orbax `--resume latest` checkpointing.
+    """
+
+    def __init__(
+        self,
+        shard_dir: str | Path,
+        batch_size: int,
+        *,
+        shuffle: bool = False,
+        seed: int = 42,
+        derive_gather: bool = False,
+        use_mmap: bool = True,
+    ):
+        self.shard_dir = str(shard_dir)
+        self.batch_size = batch_size
+        self.shuffle = shuffle
+        self.seed = seed
+        self.derive_gather = derive_gather
+        self.use_mmap = use_mmap
+
+        self.shard_paths = _discover_bltshard_paths(self.shard_dir)
+        if not self.shard_paths:
+            raise FileNotFoundError(f"No *.bltshard files found in {self.shard_dir}")
+
+        self._epoch: int = 0
+        self._shard_idx: int = 0
+        self._sample_idx: int = 0
+        self._batches_yielded: int = 0
+        self._cached_shard_idx: int | None = None
+        self._cached_reader: BltShardReader | None = None
+
+    def _get_shard_order(self, epoch: int) -> list[int]:
+        order = list(range(len(self.shard_paths)))
+        if self.shuffle:
+            rng = np.random.default_rng(self.seed + epoch * 1009)
+            rng.shuffle(order)
+        return order
+
+    def _get_reader(self, physical_idx: int) -> BltShardReader:
+        if self._cached_shard_idx != physical_idx or self._cached_reader is None:
+            if self._cached_reader is not None:
+                self._cached_reader.close()
+                self._cached_reader = None
+            self._cached_reader = BltShardReader(
+                self.shard_paths[physical_idx], use_mmap=self.use_mmap
+            )
+            self._cached_shard_idx = physical_idx
+        return self._cached_reader
+
+    def next_batch(self) -> PackedBatch:
+        """Fetch the next `PackedBatch` and advance the resumable cursor."""
+        collected: list[PackedBatch] = []
+        needed = self.batch_size
+        empty_skips = 0
+
+        while needed > 0:
+            order = self._get_shard_order(self._epoch)
+            physical_idx = order[self._shard_idx]
+            reader = self._get_reader(physical_idx)
+            n_samples = reader.num_samples
+
+            if n_samples == 0 or self._sample_idx >= n_samples:
+                if n_samples == 0:
+                    empty_skips += 1
+                    if empty_skips > len(order):
+                        raise ValueError(f"All .bltshard files in {self.shard_dir} have 0 samples")
+                self._sample_idx = 0
+                self._shard_idx += 1
+                if self._shard_idx >= len(order):
+                    self._shard_idx = 0
+                    self._epoch += 1
+                continue
+
+            take = min(needed, n_samples - self._sample_idx)
+            if self.shuffle:
+                perm_rng = np.random.default_rng(self.seed + self._epoch * 7919 + physical_idx)
+                perm = perm_rng.permutation(n_samples)
+                sel = perm[self._sample_idx : self._sample_idx + take]
+            else:
+                sel = np.arange(self._sample_idx, self._sample_idx + take)
+
+            collected.append(reader.select(sel, derive_gather=self.derive_gather))
+            self._sample_idx += take
+            needed -= take
+
+            if self._sample_idx >= n_samples:
+                self._sample_idx = 0
+                self._shard_idx += 1
+                if self._shard_idx >= len(order):
+                    self._shard_idx = 0
+                    self._epoch += 1
+
+        self._batches_yielded += 1
+        if len(collected) == 1:
+            return collected[0]
+        has_gather = all(
+            c.patch_byte_indices is not None and c.patch_byte_mask is not None for c in collected
+        )
+        return PackedBatch(
+            byte_ids=np.concatenate([c.byte_ids for c in collected], axis=0),
+            patch_ids=np.concatenate([c.patch_ids for c in collected], axis=0),
+            patch_mask=np.concatenate([c.patch_mask for c in collected], axis=0),
+            patch_byte_indices=(
+                np.concatenate([c.patch_byte_indices for c in collected], axis=0)  # type: ignore[arg-type]
+                if has_gather
+                else None
+            ),
+            patch_byte_mask=(
+                np.concatenate([c.patch_byte_mask for c in collected], axis=0)  # type: ignore[arg-type]
+                if has_gather
+                else None
+            ),
+        )
+
+    def __iter__(self) -> Iterator[PackedBatch]:
+        while True:
+            yield self.next_batch()
+
+    def get_state(self) -> dict[str, int]:
+        return {
+            "epoch": int(self._epoch),
+            "shard_idx": int(self._shard_idx),
+            "sample_idx": int(self._sample_idx),
+            "batches_yielded": int(self._batches_yielded),
+        }
+
+    def set_state(self, state: dict[str, Any]) -> None:
+        self._epoch = int(state["epoch"])
+        self._shard_idx = int(state["shard_idx"])
+        self._sample_idx = int(state["sample_idx"])
+        self._batches_yielded = int(state.get("batches_yielded", 0))
+
+    def close(self) -> None:
+        if self._cached_reader is not None:
+            self._cached_reader.close()
+            self._cached_reader = None
+            self._cached_shard_idx = None
+
+    def __enter__(self) -> ResumableBltShardDataset:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+
+def create_shard_loader(
+    shard_dir: str | Path,
+    batch_size: int,
+    *,
+    shuffle: bool = False,
+    seed: int = 42,
+    derive_gather: bool = False,
+) -> ResumableBltShardDataset | ResumableShardLoader:
+    """Create a resumable loader, preferring Rust `.bltshard` shards and falling back to `.npz`."""
+    path_str = str(shard_dir)
+    blt_paths = _discover_bltshard_paths(path_str)
+    if blt_paths:
+        return ResumableBltShardDataset(
+            path_str,
+            batch_size,
+            shuffle=shuffle,
+            seed=seed,
+            derive_gather=derive_gather,
+        )
+    return ResumableShardLoader(path_str, batch_size, shuffle=shuffle, seed=seed)

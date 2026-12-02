@@ -1,0 +1,21 @@
+[package]
+name = "blt-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI for BLT-RustTS static-shape packing, shard inspection, and RLVR verification"
+
+[[bin]]
+name = "blt-rust-ts"
+path = "src/main.rs"
+
+[dependencies]
+blt-bytes.workspace = true
+blt-packer.workspace = true
+blt-verifier.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
