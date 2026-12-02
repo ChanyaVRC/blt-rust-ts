@@ -115,3 +115,55 @@ def test_standard_trunk_switch_rope_and_rirope() -> None:
         assert y.shape == (2, 10, 64)
         assert bool(jnp.isfinite(loss))
         assert all(bool(jnp.all(jnp.isfinite(g))) for g in jax.tree_util.tree_leaves(grads))
+
+
+def test_global_trunk_remat_matches_no_remat_forward_and_grads() -> None:
+    """`use_remat=True` must match `use_remat=False` in both forward output and gradients."""
+    x = jax.random.normal(jax.random.PRNGKey(11), (2, 12, 64), dtype=jnp.float32)
+    patch_mask = jnp.array(
+        [[True] * 10 + [False, False], [True] * 9 + [False] * 3], dtype=jnp.bool_
+    )
+
+    for trunk_type in ("loomformer", "standard"):
+        cfg_no_remat = _mini_loom_cfg()
+        cfg_no_remat.type = trunk_type  # type: ignore[assignment]
+        cfg_no_remat.dtype = "fp32"
+        cfg_no_remat.use_remat = False
+
+        cfg_remat = _mini_loom_cfg()
+        cfg_remat.type = trunk_type  # type: ignore[assignment]
+        cfg_remat.dtype = "fp32"
+        cfg_remat.use_remat = True
+
+        m_no = build_global_trunk(cfg_no_remat, rngs=nnx.Rngs(42))
+        m_re = build_global_trunk(cfg_remat, rngs=nnx.Rngs(42))
+
+        gd_no, ps_no, rs_no = nnx.split(m_no, nnx.Param, ...)
+        gd_re, ps_re, rs_re = nnx.split(m_re, nnx.Param, ...)
+        p_no = nnx.to_pure_dict(ps_no)
+        p_re = nnx.to_pure_dict(ps_re)
+
+        @jax.jit
+        def eval_no(p, inp):
+            def fn(pp, zz):
+                y = nnx.merge(gd_no, nnx.State(pp), rs_no)(zz, patch_mask=patch_mask)
+                return jnp.mean(jnp.square(y)), y
+
+            return jax.value_and_grad(fn, argnums=(0, 1), has_aux=True)(p, inp)
+
+        @jax.jit
+        def eval_re(p, inp):
+            def fn(pp, zz):
+                y = nnx.merge(gd_re, nnx.State(pp), rs_re)(zz, patch_mask=patch_mask)
+                return jnp.mean(jnp.square(y)), y
+
+            return jax.value_and_grad(fn, argnums=(0, 1), has_aux=True)(p, inp)
+
+        (loss_no, y_no), (gp_no, gx_no) = eval_no(p_no, x)
+        (loss_re, y_re), (gp_re, gx_re) = eval_re(p_re, x)
+
+        np.testing.assert_allclose(float(loss_re), float(loss_no), rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(np.asarray(y_re), np.asarray(y_no), rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(np.asarray(gx_re), np.asarray(gx_no), rtol=1e-5, atol=1e-5)
+        for g_re, g_no in zip(jax.tree_util.tree_leaves(gp_re), jax.tree_util.tree_leaves(gp_no)):
+            np.testing.assert_allclose(np.asarray(g_re), np.asarray(g_no), rtol=1e-5, atol=1e-5)

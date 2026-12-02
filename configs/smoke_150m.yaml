@@ -1,7 +1,8 @@
 # ~150M BLT + LoomFormer Smoke & Ablation Configuration (TPU v6e-1, bf16 compute / fp32 master)
 name: smoke_150m
 mode: blt
-batch_size: 8
+batch_size: 4
+grad_accum_steps: 2
 max_steps: 25000
 log_every: 10
 checkpoint_every: 500
@@ -63,6 +64,7 @@ model:
     norm_eps: 1.0e-6
     dtype: bf16
     param_dtype: fp32
+    use_remat: true
 
   global_trunk:
     type: loomformer
@@ -76,6 +78,7 @@ model:
     norm_eps: 1.0e-6
     dtype: bf16
     param_dtype: fp32
+    use_remat: true
     loom:
       d_k: 32
       d_r: 192

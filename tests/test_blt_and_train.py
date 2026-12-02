@@ -214,3 +214,88 @@ def test_blt_strict_causality_no_future_leakage() -> None:
         rtol=1e-5,
     )
 
+
+def test_blt_remat_matches_no_remat_forward_and_grads() -> None:
+    """Full BLTModel (`LocalCodec` + `LoomFormerTrunk`) matches with `use_remat=True` vs `False`."""
+    batch = _sample_batch()
+
+    cfg_no = _mini_blt_config("loomformer")
+    cfg_no.hash_embed.dtype = "fp32"
+    cfg_no.local_codec.dtype = "fp32"
+    cfg_no.global_trunk.dtype = "fp32"
+    cfg_no.local_codec.use_remat = False
+    cfg_no.global_trunk.use_remat = False
+
+    cfg_re = _mini_blt_config("loomformer")
+    cfg_re.hash_embed.dtype = "fp32"
+    cfg_re.local_codec.dtype = "fp32"
+    cfg_re.global_trunk.dtype = "fp32"
+    cfg_re.local_codec.use_remat = True
+    cfg_re.global_trunk.use_remat = True
+
+    m_no = BLTModel(cfg_no, rngs=nnx.Rngs(17))
+    m_re = BLTModel(cfg_re, rngs=nnx.Rngs(17))
+
+    gd_no, ps_no, rs_no = nnx.split(m_no, nnx.Param, ...)
+    gd_re, ps_re, rs_re = nnx.split(m_re, nnx.Param, ...)
+    p_no = nnx.to_pure_dict(ps_no)
+    p_re = nnx.to_pure_dict(ps_re)
+
+    def _run(gd, rs, p):
+        def loss_fn(pp):
+            m = nnx.merge(gd, nnx.State(pp), rs)
+            logits = m(
+                batch["byte_ids"],
+                batch["patch_ids"],
+                batch["patch_mask"],
+                patch_byte_indices=batch["patch_byte_indices"],
+                patch_byte_mask=batch["patch_byte_mask"],
+            )
+            loss, _ = compute_mtp_loss(logits, batch["byte_ids"], mtp_weights=cfg_no.mtp_weights)
+            return loss, logits
+
+        return jax.jit(jax.value_and_grad(loss_fn, has_aux=True))(p)
+
+    (loss_no, logits_no), grads_no = _run(gd_no, rs_no, p_no)
+    (loss_re, logits_re), grads_re = _run(gd_re, rs_re, p_re)
+
+    np.testing.assert_allclose(float(loss_re), float(loss_no), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(logits_re), np.asarray(logits_no), rtol=1e-5, atol=1e-5)
+    for g_re, g_no in zip(
+        jax.tree_util.tree_leaves(grads_re), jax.tree_util.tree_leaves(grads_no)
+    ):
+        np.testing.assert_allclose(np.asarray(g_re), np.asarray(g_no), rtol=1e-5, atol=1e-5)
+
+
+def test_grad_accum_and_training_log_format(tmp_path, capsys) -> None:
+    """Gradient accumulation updates weights cleanly and emits all required telemetry fields."""
+    from blt_rust_ts.model.config import TrainConfig
+    from blt_rust_ts.train import run_training
+
+    cfg = TrainConfig(
+        name="mini_accum_log_test",
+        mode="blt",
+        batch_size=1,
+        grad_accum_steps=2,
+        max_steps=2,
+        log_every=1,
+        checkpoint_every=0,
+        checkpoint_dir=str(tmp_path / "ckpt"),
+        seed=9,
+        packer=StaticPackerConfig(seq_len=48, max_patches=16, max_patch_len=16),
+        optim=OptimConfig(warmup_steps=1, stable_steps=4, decay_steps=2),
+        model=_mini_blt_config("loomformer"),
+    )
+    res = run_training(cfg, resume="none", synthetic_data=True, enable_async_checkpointing=False)
+    assert res["step"] == 2
+    assert len(res["history"]) == 2
+    assert res["history"][-1]["step_s"] > 0.0
+    assert res["history"][-1]["bytes_per_s"] > 0.0
+
+    captured = capsys.readouterr().out
+    assert "[init]" in captured
+    assert "params=" in captured
+    assert "devices=" in captured
+    for token in ("step=", "loss=", "bpb=", "lr=", "grad_norm=", "step_s=", "bytes_per_s="):
+        assert token in captured, f"Missing expected log field {token!r} in:\n{captured}"
+

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -11,6 +12,30 @@ from jax import lax
 
 Array = jax.Array
 NEG_INF: float = -1e9
+
+
+def remat_module_call(module: nnx.Module, *args: Any, **kwargs: Any) -> Any:
+    """Invoke an `nnx.Module` under `jax.checkpoint` (gradient checkpointing).
+
+    Splits parameters into a pure dict and passes all runtime arrays explicitly
+    so `jax.checkpoint` works cleanly under `jax.jit` / `jax.value_and_grad`
+    without closing over tracers.
+    """
+    graphdef, params_state, rest_state = nnx.split(module, nnx.Param, ...)
+    params_pure = nnx.to_pure_dict(params_state)
+    kw_keys = tuple(kwargs.keys())
+    kw_vals = tuple(kwargs.values())
+
+    @jax.checkpoint
+    def _checkpointed(
+        p_pure: Any,
+        call_args: tuple[Any, ...],
+        call_kw_vals: tuple[Any, ...],
+    ) -> Any:
+        merged = nnx.merge(graphdef, nnx.State(p_pure), rest_state)
+        return merged(*call_args, **dict(zip(kw_keys, call_kw_vals)))
+
+    return _checkpointed(params_pure, args, kw_vals)
 
 
 def parse_dtype(name: str | jnp.dtype) -> jnp.dtype:
@@ -191,6 +216,7 @@ def chunked_causal_attention(
     segment_ids: Array | None = None,
     scale: float | None = None,
     chunk_size: int = 256,
+    use_remat: bool = False,
 ) -> Array:
     """Pure-JAX chunked causal (or strictly causal) attention for CPU & TPU XLA.
 
@@ -205,6 +231,8 @@ def chunked_causal_attention(
         segment_ids: Optional integer array `[B, T]` preventing cross-segment attention.
         scale: Optional logit scale (defaults to `1 / sqrt(D_qk)`).
         chunk_size: Query chunk size along sequence axis `T`.
+        use_remat: If True, wrap each query chunk with `jax.checkpoint` so only
+            one chunk's softmax probabilities reside in HBM during backward.
     """
     _, seq_len, _, d_qk = query.shape
     eff_scale = (1.0 / math.sqrt(d_qk)) if scale is None else scale
@@ -220,31 +248,45 @@ def chunked_causal_attention(
         q_chunk = q_scaled[:, q0:q1]
         k_chunk = key[:, s0:q1]
         v_chunk = value[:, s0:q1]
+        vm_chunk = valid_mask[:, s0:q1] if valid_mask is not None else None
+        sq_chunk = segment_ids[:, q0:q1] if segment_ids is not None else None
+        sk_chunk = segment_ids[:, s0:q1] if segment_ids is not None else None
 
-        tgt = jnp.arange(q0, q1)[:, None]
-        src = jnp.arange(s0, q1)[None, :]
-        if strict_causal:
-            valid = (src < tgt)[None, :, :]
-        else:
-            valid = (src <= tgt)[None, :, :]
+        def _run_chunk(
+            q_c: Array,
+            k_c: Array,
+            v_c: Array,
+            vm_c: Array | None,
+            sq_c: Array | None,
+            sk_c: Array | None,
+            _q0: int = q0,
+            _q1: int = q1,
+            _s0: int = s0,
+        ) -> Array:
+            tgt = jnp.arange(_q0, _q1)[:, None]
+            src = jnp.arange(_s0, _q1)[None, :]
+            if strict_causal:
+                valid = (src < tgt)[None, :, :]
+            else:
+                valid = (src <= tgt)[None, :, :]
 
-        if win < q1:
-            valid = valid & (src > tgt - win)
+            if win < _q1:
+                valid = valid & (src > tgt - win)
 
-        if valid_mask is not None:
-            key_valid = valid_mask[:, None, s0:q1]
-            valid = valid & key_valid
+            if vm_c is not None:
+                valid = valid & vm_c[:, None, :]
 
-        if segment_ids is not None:
-            seg_match = segment_ids[:, q0:q1, None] == segment_ids[:, None, s0:q1]
-            valid = valid & seg_match
+            if sq_c is not None and sk_c is not None:
+                valid = valid & (sq_c[:, :, None] == sk_c[:, None, :])
 
-        logits = jnp.einsum("bqhd,bshd->bhqs", q_chunk, k_chunk, preferred_element_type=jnp.float32)
-        logits = jnp.where(valid[:, None, :, :], logits, jnp.asarray(NEG_INF, jnp.float32))
-        probs = jax.nn.softmax(logits, axis=-1)
-        has_valid = jnp.any(valid[:, None, :, :], axis=-1, keepdims=True)
-        probs = jnp.where(has_valid, probs, jnp.asarray(0.0, jnp.float32))
-        out_chunk = jnp.einsum("bhqs,bshd->bqhd", probs.astype(value.dtype), v_chunk)
-        outs.append(out_chunk)
+            logits = jnp.einsum("bqhd,bshd->bhqs", q_c, k_c, preferred_element_type=jnp.float32)
+            logits = jnp.where(valid[:, None, :, :], logits, jnp.asarray(NEG_INF, jnp.float32))
+            probs = jax.nn.softmax(logits, axis=-1)
+            has_valid = jnp.any(valid[:, None, :, :], axis=-1, keepdims=True)
+            probs = jnp.where(has_valid, probs, jnp.asarray(0.0, jnp.float32))
+            return jnp.einsum("bhqs,bshd->bqhd", probs.astype(value.dtype), v_c)
+
+        chunk_fn = jax.checkpoint(_run_chunk) if use_remat else _run_chunk
+        outs.append(chunk_fn(q_chunk, k_chunk, v_chunk, vm_chunk, sq_chunk, sk_chunk))
 
     return jnp.concatenate(outs, axis=1)

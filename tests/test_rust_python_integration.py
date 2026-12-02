@@ -54,7 +54,8 @@ def blt_cli_bin() -> Path:
         cwd=str(REPO_ROOT),
     )
     exe_name = "blt-rust-ts.exe" if os.name == "nt" else "blt-rust-ts"
-    binary = REPO_ROOT / "rust" / "target" / "debug" / exe_name
+    target_dir = Path(os.environ.get("CARGO_TARGET_DIR", str(REPO_ROOT / "rust" / "target")))
+    binary = target_dir / "debug" / exe_name
     assert binary.is_file(), f"Expected built Rust CLI at {binary}"
     return binary
 

@@ -17,6 +17,7 @@ from blt_rust_ts.model.layers import (
     apply_rotary_embedding,
     chunked_causal_attention,
     parse_dtype,
+    remat_module_call,
 )
 
 Array = jax.Array
@@ -38,6 +39,7 @@ class LocalTransformerBlock(nnx.Module):
         self.rope_base = cfg.rope_base
         self.rope_mode = cfg.rope_mode
         self.rope_scale = cfg.rope_scale
+        self.use_remat = cfg.use_remat
 
         self.ln1 = RMSNorm(cfg.d_local, eps=cfg.norm_eps, dtype=dtype, param_dtype=param_dtype)
         self.q_proj = nnx.Linear(
@@ -76,6 +78,7 @@ class LocalTransformerBlock(nnx.Module):
             window_size=self.window_size,
             strict_causal=False,
             valid_mask=valid_mask,
+            use_remat=self.use_remat,
         )
         x = x + self.o_proj(attn.reshape(b, t, d))
         x = x + self.mlp(self.ln2(x))
@@ -183,9 +186,17 @@ class LocalEncoder(nnx.Module):
 
         x = byte_embeds
         for layer in self.layers:
-            x = layer(x, positions, valid_mask=valid_mask)
+            if self.cfg.use_remat:
+                x = remat_module_call(layer, x, positions, valid_mask=valid_mask)
+            else:
+                x = layer(x, positions, valid_mask=valid_mask)
 
-        patch_latents = self.patch_pool(x, patch_byte_indices, patch_byte_mask, patch_mask)
+        if self.cfg.use_remat:
+            patch_latents = remat_module_call(
+                self.patch_pool, x, patch_byte_indices, patch_byte_mask, patch_mask
+            )
+        else:
+            patch_latents = self.patch_pool(x, patch_byte_indices, patch_byte_mask, patch_mask)
         return x, patch_latents
 
 
@@ -203,6 +214,7 @@ class LocalDecoderBlock(nnx.Module):
         self.rope_base = cfg.rope_base
         self.rope_mode = cfg.rope_mode
         self.rope_scale = cfg.rope_scale
+        self.use_remat = cfg.use_remat
 
         # Cross-attention from byte stream -> causal completed patch latents
         self.ln_cross_q = RMSNorm(cfg.d_local, eps=cfg.norm_eps, dtype=dtype, param_dtype=param_dtype)
@@ -289,6 +301,7 @@ class LocalDecoderBlock(nnx.Module):
             window_size=self.window_size,
             strict_causal=False,
             valid_mask=valid_mask,
+            use_remat=self.use_remat,
         )
         x = x + self.o_proj(attn.reshape(b, t, d))
 
@@ -415,5 +428,8 @@ class LocalDecoder(nnx.Module):
 
         x = byte_hidden
         for layer in self.layers:
-            x = layer(x, patch_ctx, positions, valid_mask=valid_mask)
+            if self.cfg.use_remat:
+                x = remat_module_call(layer, x, patch_ctx, positions, valid_mask=valid_mask)
+            else:
+                x = layer(x, patch_ctx, positions, valid_mask=valid_mask)
         return self.mtp_head(x)

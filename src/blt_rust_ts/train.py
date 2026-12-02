@@ -133,8 +133,37 @@ def make_train_step(
     *,
     mode: str,
     mtp_weights: tuple[float, ...],
+    grad_accum_steps: int = 1,
 ):
-    """Compile a pure `jax.jit` training step (bf16 compute + fp32 master weights)."""
+    """Compile a pure `jax.jit` training step (bf16 compute + fp32 master weights).
+
+    When `grad_accum_steps > 1`, `batch` leaves have leading microbatch axis `[G, B, ...]`
+    and gradients are accumulated via `jax.lax.scan` in fp32 before one optimizer update.
+    """
+    if grad_accum_steps < 1:
+        raise ValueError(f"grad_accum_steps must be >= 1, got {grad_accum_steps}")
+
+    def _micro_loss_fn(
+        p_pure: dict[str, Any],
+        micro_batch: dict[str, Array],
+    ) -> tuple[Array, dict[str, Array]]:
+        p_state = nnx.State(p_pure)
+        model = nnx.merge(graphdef, p_state, rest_state)
+        if mode == "entropy":
+            logits = model(micro_batch["byte_ids"])
+            return compute_entropy_lm_loss(logits, micro_batch["byte_ids"])
+        mtp_logits = model(
+            micro_batch["byte_ids"],
+            micro_batch["patch_ids"],
+            micro_batch["patch_mask"],
+            patch_byte_indices=micro_batch.get("patch_byte_indices"),
+            patch_byte_mask=micro_batch.get("patch_byte_mask"),
+        )
+        return compute_mtp_loss(
+            mtp_logits,
+            micro_batch["byte_ids"],
+            mtp_weights=mtp_weights,
+        )
 
     @jax.jit
     def train_step(
@@ -142,27 +171,35 @@ def make_train_step(
         opt_state: Any,
         batch: dict[str, Array],
     ) -> tuple[dict[str, Any], Any, dict[str, Array]]:
-        def loss_fn(p_pure: dict[str, Any]) -> tuple[Array, dict[str, Array]]:
-            p_state = nnx.State(p_pure)
-            model = nnx.merge(graphdef, p_state, rest_state)
-            if mode == "entropy":
-                logits = model(batch["byte_ids"])
-                return compute_entropy_lm_loss(logits, batch["byte_ids"])
-            mtp_logits = model(
-                batch["byte_ids"],
-                batch["patch_ids"],
-                batch["patch_mask"],
-                patch_byte_indices=batch.get("patch_byte_indices"),
-                patch_byte_mask=batch.get("patch_byte_mask"),
+        if grad_accum_steps == 1:
+            (_, metrics), grads = jax.value_and_grad(_micro_loss_fn, has_aux=True)(
+                params_pure, batch
             )
-            return compute_mtp_loss(
-                mtp_logits,
-                batch["byte_ids"],
-                mtp_weights=mtp_weights,
+            grads_fp32 = jax.tree_util.tree_map(lambda g: g.astype(jnp.float32), grads)
+        else:
+            zero_grads = jax.tree_util.tree_map(
+                lambda p: jnp.zeros_like(p, dtype=jnp.float32), params_pure
             )
 
-        (_, metrics), grads = jax.value_and_grad(loss_fn, has_aux=True)(params_pure)
-        grads_fp32 = jax.tree_util.tree_map(lambda g: g.astype(jnp.float32), grads)
+            def _accum_body(
+                acc_grads: dict[str, Any], micro_batch: dict[str, Array]
+            ) -> tuple[dict[str, Any], dict[str, Array]]:
+                (_, micro_metrics), micro_grads = jax.value_and_grad(_micro_loss_fn, has_aux=True)(
+                    params_pure, micro_batch
+                )
+                next_grads = jax.tree_util.tree_map(
+                    lambda a, g: a + g.astype(jnp.float32), acc_grads, micro_grads
+                )
+                return next_grads, micro_metrics
+
+            summed_grads, stacked_metrics = jax.lax.scan(_accum_body, zero_grads, batch)
+            inv_g = jnp.asarray(1.0 / float(grad_accum_steps), dtype=jnp.float32)
+            grads_fp32 = jax.tree_util.tree_map(lambda g: g * inv_g, summed_grads)
+            metrics = {
+                k: (jnp.sum(v) if k == "valid_bytes" else jnp.mean(v))
+                for k, v in stacked_metrics.items()
+            }
+
         updates, new_opt_state = tx.update(grads_fp32, opt_state, params_pure)
         new_params = optax.apply_updates(params_pure, updates)
         grad_norm = optax.tree.norm(grads_fp32)
@@ -173,6 +210,13 @@ def make_train_step(
     return train_step
 
 
+def _next_step_batch(loader: Any, grad_accum_steps: int) -> dict[str, Array]:
+    if grad_accum_steps == 1:
+        return loader.next_batch().as_jax()
+    micro_batches = [loader.next_batch().as_jax() for _ in range(grad_accum_steps)]
+    return jax.tree_util.tree_map(lambda *xs: jnp.stack(xs, axis=0), *micro_batches)
+
+
 def run_training(
     cfg: TrainConfig,
     *,
@@ -181,9 +225,28 @@ def run_training(
     enable_async_checkpointing: bool = True,
 ) -> dict[str, Any]:
     """Execute the training loop and return final state & metric history."""
+    if cfg.grad_accum_steps < 1:
+        raise ValueError(f"cfg.grad_accum_steps must be >= 1, got {cfg.grad_accum_steps}")
+
     model = build_model(cfg)
     graphdef, params_state, rest_state = nnx.split(model, nnx.Param, ...)
     params_pure = nnx.to_pure_dict(params_state)
+
+    total_params = sum(int(leaf.size) for leaf in jax.tree_util.tree_leaves(params_pure))
+    devices = jax.devices()
+    eff_batch = cfg.batch_size * cfg.grad_accum_steps
+    use_remat_desc = (
+        f"entropy={cfg.entropy_model.use_remat}"
+        if cfg.mode == "entropy"
+        else f"local={cfg.model.local_codec.use_remat},global={cfg.model.global_trunk.use_remat}"
+    )
+    print(
+        f"[init] name={cfg.name} mode={cfg.mode} params={total_params:,} ({total_params / 1e6:.2f}M) "
+        f"backend={jax.default_backend()} devices={devices} "
+        f"batch={cfg.batch_size}x{cfg.grad_accum_steps} (eff={eff_batch}) "
+        f"remat=({use_remat_desc}) ckpt={cfg.checkpoint_dir}",
+        flush=True,
+    )
 
     tx, schedules = build_optimizer(params_pure, cfg.optim)
     opt_state = tx.init(params_pure)
@@ -211,7 +274,10 @@ def run_training(
             start_step, params_pure, opt_state, data_state = restored
             if data_state:
                 loader.set_state(data_state)
-            print(f"[resume] Restored checkpoint at step={start_step} (data={data_state})")
+            print(
+                f"[resume] Restored checkpoint at step={start_step} (data={data_state})",
+                flush=True,
+            )
 
     train_step = make_train_step(
         graphdef,
@@ -220,23 +286,33 @@ def run_training(
         tx,
         mode=cfg.mode,
         mtp_weights=cfg.model.mtp_weights,
+        grad_accum_steps=cfg.grad_accum_steps,
     )
 
     history: list[dict[str, float]] = []
     step = start_step
-    t0 = time.perf_counter()
+    seq_bytes_per_step = float(eff_batch * cfg.packer.seq_len)
+
+    if start_step >= cfg.max_steps:
+        print(
+            f"[resume] Checkpoint step={start_step} already >= max_steps={cfg.max_steps}; nothing to run.",
+            flush=True,
+        )
 
     try:
         while step < cfg.max_steps:
-            batch = loader.next_batch().as_jax()
+            step_t0 = time.perf_counter()
+            batch = _next_step_batch(loader, cfg.grad_accum_steps)
             params_pure, opt_state, metrics = train_step(params_pure, opt_state, batch)
+            loss_val = float(metrics["loss"])
+            step_s = max(time.perf_counter() - step_t0, 1e-6)
             step += 1
 
-            loss_val = float(metrics["loss"])
             bpb_val = float(metrics["bpb"])
             grad_norm_val = float(metrics["grad_norm"])
             lr_muon = float(schedules["muon"](step - 1))
             lr_adamw = float(schedules["adamw"](step - 1))
+            bytes_per_s = seq_bytes_per_step / step_s
 
             record = {
                 "step": float(step),
@@ -245,15 +321,21 @@ def run_training(
                 "grad_norm": grad_norm_val,
                 "lr_muon": lr_muon,
                 "lr_adamw": lr_adamw,
+                "step_s": step_s,
+                "bytes_per_s": bytes_per_s,
             }
             history.append(record)
 
-            if step % max(cfg.log_every, 1) == 0 or step == cfg.max_steps:
-                elapsed = max(time.perf_counter() - t0, 1e-6)
+            if (
+                step == start_step + 1
+                or step % max(cfg.log_every, 1) == 0
+                or step == cfg.max_steps
+            ):
                 print(
                     f"step={step:6d}/{cfg.max_steps} | loss={loss_val:.4f} | bpb={bpb_val:.4f} "
-                    f"| gnorm={grad_norm_val:.3f} | lr_muon={lr_muon:.2e} | lr_adamw={lr_adamw:.2e} "
-                    f"| {elapsed:.1f}s"
+                    f"| lr={lr_muon:.2e}/{lr_adamw:.2e} | grad_norm={grad_norm_val:.3f} "
+                    f"| step_s={step_s:.3f} | bytes_per_s={bytes_per_s:,.0f}",
+                    flush=True,
                 )
 
             if cfg.checkpoint_every > 0 and (
@@ -302,7 +384,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Override packed shard directory (local path or gs:// bucket path).",
     )
     parser.add_argument("--max-steps", type=int, default=None, help="Override max training steps.")
-    parser.add_argument("--batch-size", type=int, default=None, help="Override batch size.")
+    parser.add_argument("--batch-size", type=int, default=None, help="Override micro-batch size.")
+    parser.add_argument(
+        "--grad-accum-steps",
+        type=int,
+        default=None,
+        help="Override gradient accumulation microbatch count.",
+    )
+    parser.add_argument(
+        "--log-every", type=int, default=None, help="Override logging step interval."
+    )
     parser.add_argument(
         "--checkpoint-every", type=int, default=None, help="Override checkpoint save interval."
     )
@@ -315,7 +406,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: list[str] | None = None) -> None:
+def run_from_args(argv: list[str] | None = None) -> dict[str, Any]:
+    """Parse CLI arguments, apply overrides, and execute `run_training`."""
     args = parse_args(argv)
     cfg = load_train_config(args.config)
     if args.checkpoint_dir is not None:
@@ -326,17 +418,21 @@ def main(argv: list[str] | None = None) -> None:
         cfg.max_steps = args.max_steps
     if args.batch_size is not None:
         cfg.batch_size = args.batch_size
+    if args.grad_accum_steps is not None:
+        cfg.grad_accum_steps = args.grad_accum_steps
+    if args.log_every is not None:
+        cfg.log_every = args.log_every
     if args.checkpoint_every is not None:
         cfg.checkpoint_every = args.checkpoint_every
     if args.seed is not None:
         cfg.seed = args.seed
 
-    print(
-        f"[init] name={cfg.name} mode={cfg.mode} backend={jax.default_backend()} "
-        f"devices={len(jax.devices())} ckpt={cfg.checkpoint_dir}"
-    )
     os.environ.setdefault("JAX_PLATFORMS", "")
-    run_training(cfg, resume=args.resume, synthetic_data=args.synthetic_data)
+    return run_training(cfg, resume=args.resume, synthetic_data=args.synthetic_data)
+
+
+def main(argv: list[str] | None = None) -> None:
+    run_from_args(argv)
 
 
 if __name__ == "__main__":

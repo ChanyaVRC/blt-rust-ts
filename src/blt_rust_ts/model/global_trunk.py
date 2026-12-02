@@ -32,6 +32,7 @@ from blt_rust_ts.model.layers import (
     apply_rotary_embedding,
     chunked_causal_attention,
     parse_dtype,
+    remat_module_call,
     rms_norm_unit,
 )
 
@@ -496,6 +497,7 @@ class LoomMHA(nnx.Module):
             valid_mask=patch_mask,
             segment_ids=segment_ids,
             scale=self.attn_scale,
+            use_remat=self.cfg.use_remat,
         )
         o = o_m + horiz  # [B, T, n, d]
         dx = self.W_o(o.reshape(b, t, d_model))
@@ -656,12 +658,20 @@ class LoomFormerTrunk(nnx.Module):
         if positions is None:
             positions = jnp.broadcast_to(jnp.arange(t, dtype=jnp.int32)[None, :], (b, t))
 
-        M = self.embed_write(x)
+        if self.cfg.use_remat:
+            M = remat_module_call(self.embed_write, x)
+        else:
+            M = self.embed_write(x)
         if patch_mask is not None:
             M = jnp.where(patch_mask[:, :, None, None], M, jnp.asarray(0.0, self.dtype))
 
         for layer in self.layers:
-            x, M = layer(x, M, positions, patch_mask=patch_mask, segment_ids=segment_ids)
+            if self.cfg.use_remat:
+                x, M = remat_module_call(
+                    layer, x, M, positions, patch_mask=patch_mask, segment_ids=segment_ids
+                )
+            else:
+                x, M = layer(x, M, positions, patch_mask=patch_mask, segment_ids=segment_ids)
 
         out = self.final_norm(x)
         if patch_mask is not None:
@@ -728,6 +738,7 @@ class StandardTransformerLayer(nnx.Module):
             strict_causal=False,
             valid_mask=patch_mask,
             segment_ids=segment_ids,
+            use_remat=self.cfg.use_remat,
         )
         x = x + self.o_proj(attn.reshape(b, t, d))
         x = x + self.mlp(self.ln_2(x))
@@ -766,7 +777,12 @@ class StandardTransformerTrunk(nnx.Module):
         if positions is None:
             positions = jnp.broadcast_to(jnp.arange(t, dtype=jnp.int32)[None, :], (b, t))
         for layer in self.layers:
-            x = layer(x, positions, patch_mask=patch_mask, segment_ids=segment_ids)
+            if self.cfg.use_remat:
+                x = remat_module_call(
+                    layer, x, positions, patch_mask=patch_mask, segment_ids=segment_ids
+                )
+            else:
+                x = layer(x, positions, patch_mask=patch_mask, segment_ids=segment_ids)
         out = self.final_norm(x)
         if patch_mask is not None:
             out = jnp.where(patch_mask[:, :, None], out, jnp.asarray(0.0, self.dtype))

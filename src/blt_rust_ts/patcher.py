@@ -44,6 +44,7 @@ from blt_rust_ts.model.layers import (
     apply_rotary_embedding,
     chunked_causal_attention,
     parse_dtype,
+    remat_module_call,
 )
 
 Array = jax.Array
@@ -58,6 +59,7 @@ class _EntropyBlock(nnx.Module):
         self.window_size = cfg.window_size
         self.rope_base = cfg.rope_base
         self.dtype = dtype
+        self.use_remat = cfg.use_remat
 
         self.ln1 = RMSNorm(cfg.d_model, eps=cfg.norm_eps, dtype=dtype, param_dtype=param_dtype)
         self.q_proj = nnx.Linear(
@@ -96,6 +98,7 @@ class _EntropyBlock(nnx.Module):
             window_size=self.window_size,
             strict_causal=False,
             valid_mask=valid_mask,
+            use_remat=self.use_remat,
         )
         x = x + self.o_proj(attn.reshape(b, t, d))
         x = x + self.mlp(self.ln2(x))
@@ -136,7 +139,10 @@ class ByteEntropyModel(nnx.Module):
         positions = jnp.broadcast_to(jnp.arange(seq_len, dtype=jnp.int32)[None, :], (b, seq_len))
         valid_mask = byte_ids != PAD_BYTE
         for layer in self.layers:
-            x = layer(x, positions, valid_mask=valid_mask)
+            if self.cfg.use_remat:
+                x = remat_module_call(layer, x, positions, valid_mask=valid_mask)
+            else:
+                x = layer(x, positions, valid_mask=valid_mask)
         logits = self.lm_head(self.norm(x))
         return logits.astype(jnp.float32)
 

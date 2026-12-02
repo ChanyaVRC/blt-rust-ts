@@ -25,6 +25,7 @@ class EntropyModelConfig:
     norm_eps: float = 1e-6
     dtype: str = "bf16"
     param_dtype: str = "fp32"
+    use_remat: bool = True
 
     def __post_init__(self) -> None:
         if self.d_model % self.num_heads != 0:
@@ -76,6 +77,7 @@ class LocalCodecConfig:
     norm_eps: float = 1e-6
     dtype: str = "bf16"
     param_dtype: str = "fp32"
+    use_remat: bool = True
 
 
 @dataclasses.dataclass
@@ -117,6 +119,7 @@ class GlobalTrunkConfig:
     norm_eps: float = 1e-6
     dtype: str = "bf16"
     param_dtype: str = "fp32"
+    use_remat: bool = True
     loom: LoomHyperParams = dataclasses.field(default_factory=LoomHyperParams)
 
     @property
@@ -168,6 +171,7 @@ class TrainConfig:
     name: str = "smoke_150m"
     mode: Literal["blt", "entropy"] = "blt"
     batch_size: int = 4
+    grad_accum_steps: int = 1
     max_steps: int = 25000
     log_every: int = 10
     checkpoint_every: int = 500

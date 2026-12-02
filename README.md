@@ -1,6 +1,14 @@
 # BLT-RustTS
 
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ChanyaVRC/blt-rust-ts/blob/main/colab/launcher.ipynb)
+
 Hybrid **Rust Core + Python/JAX TPU v6e-1** implementation of a tokenizer-free Byte-Latent Transformer (**BLT**) + **LoomFormer** (arXiv:2611.30634) for Rust & TypeScript code improvement.
+
+## Quickstart: Colab TPU v6e-1 150M Smoke Run (3 Steps)
+
+1. Click the **Open in Colab** badge above ([`colab/launcher.ipynb`](https://colab.research.google.com/github/ChanyaVRC/blt-rust-ts/blob/main/colab/launcher.ipynb)).
+2. Select **Runtime → Change runtime type → v6e-1 TPU** (32 GiB HBM).
+3. Click **Runtime → Run all** (default **Mode A** runs a zero-setup 20-step 150M synthetic smoke test with `use_remat=true` and `libtpu`-safe setup, then automatically verifies `--resume latest` for +5 steps).
 
 ## Hybrid Architecture
 
@@ -83,10 +91,11 @@ uv pip install --python .venv/bin/python -e ".[dev]"   # Windows: .venv\Scripts\
 
 ## Colab TPU v6e-1 Execution
 
-1. Pre-pack `.bltshard` shards locally with `blt-rust-ts pack` and upload them to GCS.
-2. Open [`colab/launcher.ipynb`](colab/launcher.ipynb) in Google Colab and select **TPU v6e-1**.
-3. Set `REPO_URL`, `GCS_BUCKET`, and `CONFIG_PATH` (e.g. `configs/smoke_150m.yaml`).
-4. Run all cells — the launcher authenticates GCS, runs `git pull`, installs `.[tpu]`, and executes:
+- **Mode A (Zero-Setup 150M Smoke — default in [`colab/launcher.ipynb`](colab/launcher.ipynb)):** Keep `USE_GCS = False`, `SYNTHETIC_DATA = True`, `CONFIG = "configs/smoke_150m.yaml"`, `MAX_STEPS = 20`, `CKPT_DIR = "/content/blt-ckpt"` and run all cells. Preinstalled `jax`/`jaxlib`/`libtpu` binaries are preserved automatically (`pip install --no-deps -e .`), and Cell 7 verifies `--resume latest` (+5 steps).
+- **Mode B (Production GCS Resume):**
+  1. Pre-pack `.bltshard` shards locally with `blt-rust-ts pack` and upload them to GCS.
+  2. Open [`colab/launcher.ipynb`](https://colab.research.google.com/github/ChanyaVRC/blt-rust-ts/blob/main/colab/launcher.ipynb) on **TPU v6e-1**.
+  3. Toggle `USE_GCS = True`, `SYNTHETIC_DATA = False`, set `GCS_BUCKET = "gs://<your-bucket>"`, and run all cells — equivalent CLI:
 
 ```bash
 python -m blt_rust_ts.train \

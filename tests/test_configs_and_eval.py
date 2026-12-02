@@ -42,6 +42,11 @@ def test_all_yaml_configs_load_and_match_param_budgets() -> None:
             assert cfg.model.global_trunk.type == "loomformer"
             assert cfg.model.local_codec.max_patch_len == 16
             assert cfg.model.local_codec.mtp_horizon == 4
+            assert cfg.model.local_codec.use_remat is True
+            assert cfg.model.global_trunk.use_remat is True
+        else:
+            assert cfg.entropy_model.use_remat is True
+        assert cfg.grad_accum_steps >= 1
         counts = count_parameters_eval_shape(cfg)
         total = counts["total"]
         assert lo <= total <= hi, f"{rel_path}: expected total in [{lo:.0f}, {hi:.0f}], got {total:,}"

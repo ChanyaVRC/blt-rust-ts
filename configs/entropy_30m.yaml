@@ -2,7 +2,8 @@
 # Trains on Rust + TypeScript corpus to calibrate patch threshold tau (~5.5 bytes/patch).
 name: entropy_30m
 mode: entropy
-batch_size: 16
+batch_size: 8
+grad_accum_steps: 2
 max_steps: 10000
 log_every: 20
 checkpoint_every: 500
@@ -42,3 +43,4 @@ entropy_model:
   norm_eps: 1.0e-6
   dtype: bf16
   param_dtype: fp32
+  use_remat: true
