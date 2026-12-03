@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import math
-from typing import Any
+from collections.abc import Callable
+from typing import Any, TypeVar
 
 import jax
 import jax.numpy as jnp
@@ -12,6 +13,55 @@ from jax import lax
 
 Array = jax.Array
 NEG_INF: float = -1e9
+_M = TypeVar("_M", bound=nnx.Module)
+_C = TypeVar("_C")
+
+
+def vmap_init_layers(
+    num_layers: int,
+    layer_factory: Callable[[nnx.Rngs], _M],
+    *,
+    rngs: nnx.Rngs,
+) -> _M:
+    """Initialize `num_layers` homogeneous `nnx.Module` blocks stacked along axis 0 via `nnx.vmap`.
+
+    Each layer receives an independent split of `rngs.params()`, preserving all
+    per-layer initialization invariants (e.g. `clone_vo_init`, `m_shift_init`)
+    while enabling single-body `lax.scan` execution and zero-allocation `nnx.eval_shape`.
+    """
+    if num_layers < 1:
+        raise ValueError(f"num_layers must be >= 1, got {num_layers}")
+    layer_keys = jax.random.split(rngs.params(), num_layers)
+
+    @nnx.vmap(in_axes=0, out_axes=0)
+    def _create_layer(key: Array) -> _M:
+        return layer_factory(nnx.Rngs(params=key))
+
+    return _create_layer(layer_keys)
+
+
+def scan_module_layers(
+    stacked_layer: nnx.Module,
+    init_carry: _C,
+    step_fn: Callable[[Any, _C], _C],
+    *,
+    use_remat: bool = False,
+) -> _C:
+    """Run a vmap-stacked `nnx.Module` across its leading layer axis using `lax.scan`.
+
+    When `use_remat=True`, wraps the single scan body with `jax.checkpoint` so XLA
+    compiles one checkpointed block instead of unrolling every layer in Python.
+    """
+    graphdef, params_state, rest_state = nnx.split(stacked_layer, nnx.Param, ...)
+    params_pure = nnx.to_pure_dict(params_state)
+
+    def _scan_body(carry: _C, layer_params: Any) -> tuple[_C, None]:
+        layer = nnx.merge(graphdef, nnx.State(layer_params), rest_state)
+        return step_fn(layer, carry), None
+
+    body_fn = jax.checkpoint(_scan_body) if use_remat else _scan_body
+    final_carry, _ = lax.scan(body_fn, init_carry, params_pure)
+    return final_carry
 
 
 def remat_module_call(module: nnx.Module, *args: Any, **kwargs: Any) -> Any:

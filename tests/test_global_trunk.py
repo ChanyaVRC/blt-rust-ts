@@ -41,15 +41,26 @@ def test_loomformer_forward_shapes_and_finite_gradients() -> None:
     trunk = build_global_trunk(cfg, rngs=nnx.Rngs(0))
     assert isinstance(trunk, LoomFormerTrunk)
 
-    # Verify vo_clone_init copied read_o.W_r2.kernel into read_v.W_r2.kernel
-    layer0_mha = trunk.layers[0].loom_mha
+    # Verify vo_clone_init copied read_o.W_r2.kernel into read_v.W_r2.kernel across all layers
+    # with distinct per-layer weights and unaliased buffers (required for donate_argnums).
+    assert trunk.scan_layers is not None
+    scan_mha = trunk.scan_layers.loom_mha
     np.testing.assert_allclose(
-        np.asarray(layer0_mha.read_o.W_r2.kernel[...]),
-        np.asarray(layer0_mha.read_v.W_r2.kernel[...]),
+        np.asarray(scan_mha.read_o.W_r2.kernel[...]),
+        np.asarray(scan_mha.read_v.W_r2.kernel[...]),
+    )
+    assert not np.allclose(
+        np.asarray(scan_mha.read_o.W_r2.kernel[...][0]),
+        np.asarray(scan_mha.read_o.W_r2.kernel[...][1]),
+    )
+    last_mha = trunk.last_layer.loom_mha
+    np.testing.assert_allclose(
+        np.asarray(last_mha.read_o.W_r2.kernel[...]),
+        np.asarray(last_mha.read_v.W_r2.kernel[...]),
     )
     # Last layer omits M-write path (matches official LoomFormer)
-    assert trunk.layers[0].write_M is True
-    assert trunk.layers[-1].write_M is False
+    assert trunk.scan_layers.write_M is True
+    assert trunk.last_layer.write_M is False
 
     key = jax.random.PRNGKey(1)
     x = jax.random.normal(key, (2, 12, 64), dtype=jnp.float32).astype(jnp.bfloat16)
@@ -167,3 +178,58 @@ def test_global_trunk_remat_matches_no_remat_forward_and_grads() -> None:
         np.testing.assert_allclose(np.asarray(gx_re), np.asarray(gx_no), rtol=1e-5, atol=1e-5)
         for g_re, g_no in zip(jax.tree_util.tree_leaves(gp_re), jax.tree_util.tree_leaves(gp_no)):
             np.testing.assert_allclose(np.asarray(g_re), np.asarray(g_no), rtol=1e-5, atol=1e-5)
+
+
+def test_global_trunk_scan_strict_causality_and_single_layer_edge_case() -> None:
+    """Scanned trunks preserve strict causality, m_shift_init, and single-layer edge case."""
+    x1 = jax.random.normal(jax.random.PRNGKey(21), (2, 12, 64), dtype=jnp.float32)
+    x2 = x1.at[:, 6, :].add(5.0)
+    patch_mask = jnp.ones((2, 12), dtype=jnp.bool_)
+
+    for trunk_type in ("loomformer", "standard"):
+        for use_remat in (False, True):
+            cfg = _mini_loom_cfg()
+            cfg.type = trunk_type  # type: ignore[assignment]
+            cfg.dtype = "fp32"
+            cfg.use_remat = use_remat
+            trunk = build_global_trunk(cfg, rngs=nnx.Rngs(31))
+
+            y1 = trunk(x1, patch_mask=patch_mask)
+            y2 = trunk(x2, patch_mask=patch_mask)
+            assert bool(jnp.all(jnp.isfinite(y1)))
+            assert bool(jnp.all(jnp.isfinite(y2)))
+            # Perturbing token 6 must not leak into positions 0..5
+            np.testing.assert_allclose(
+                np.asarray(y1[:, :6]), np.asarray(y2[:, :6]), rtol=1e-5, atol=1e-5
+            )
+            # And must affect position >= 6
+            assert float(jnp.max(jnp.abs(y1[:, 6:] - y2[:, 6:]))) > 1e-4
+
+    # Verify m_shift_init across all scanned layers (b_sg == logit(0.5) == 0.0)
+    cfg_loom = _mini_loom_cfg()
+    cfg_loom.loom.m_shift_init = 0.25
+    trunk_loom = build_global_trunk(cfg_loom, rngs=nnx.Rngs(5))
+    assert isinstance(trunk_loom, LoomFormerTrunk)
+    assert trunk_loom.scan_layers is not None
+    expected_b_sg = np.log(0.25 / 0.75)
+    np.testing.assert_allclose(
+        np.asarray(trunk_loom.scan_layers.loom_mha.m_shift.b_sg[...]),
+        expected_b_sg,
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+    # Single-layer LoomFormerTrunk edge case (num_layers=1 -> scan_layers is None)
+    cfg_1 = _mini_loom_cfg()
+    cfg_1.num_layers = 1
+    cfg_1.dtype = "fp32"
+    trunk_1 = build_global_trunk(cfg_1, rngs=nnx.Rngs(9))
+    assert isinstance(trunk_1, LoomFormerTrunk)
+    assert trunk_1.scan_layers is None
+    gd, ps, rs = nnx.split(trunk_1, nnx.Param, ...)
+    p_pure = nnx.to_pure_dict(ps)
+    loss, grads = jax.value_and_grad(
+        lambda p: jnp.mean(jnp.square(nnx.merge(gd, nnx.State(p), rs)(x1, patch_mask=patch_mask)))
+    )(p_pure)
+    assert bool(jnp.isfinite(loss))
+    assert all(bool(jnp.all(jnp.isfinite(g))) for g in jax.tree_util.tree_leaves(grads))

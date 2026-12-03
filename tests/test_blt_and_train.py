@@ -21,6 +21,7 @@ from blt_rust_ts.optim import (
     build_optimizer,
     create_wsd_schedule,
     label_params_for_optimizer,
+    muon,
     newton_schulz_orthogonalize,
 )
 from blt_rust_ts.patcher import StaticPackerConfig, heuristic_byte_entropies, pack_batch
@@ -298,4 +299,89 @@ def test_grad_accum_and_training_log_format(tmp_path, capsys) -> None:
     assert "devices=" in captured
     for token in ("step=", "loss=", "bpb=", "lr=", "grad_norm=", "step_s=", "bytes_per_s="):
         assert token in captured, f"Missing expected log field {token!r} in:\n{captured}"
+
+
+def test_muon_3d_layer_axis_partition_and_independent_orthogonalization() -> None:
+    """Scanned 3D `[L, M, N]` Global Trunk kernels route to Muon and orthogonalize per layer."""
+    for trunk_type in ("loomformer", "standard"):
+        cfg = _mini_blt_config(trunk_type)
+        cfg.global_trunk.num_layers = 4
+        model = BLTModel(cfg, rngs=nnx.Rngs(0))
+        _, params_state, _ = nnx.split(model, nnx.Param, ...)
+        params_pure = nnx.to_pure_dict(params_state)
+        labels = label_params_for_optimizer(params_pure)
+
+        flat_params, _ = jax.tree_util.tree_flatten_with_path(params_pure)
+        flat_labels, _ = jax.tree_util.tree_flatten_with_path(labels)
+
+        muon_3d_count = 0
+        muon_2d_count = 0
+        for (path, leaf), (_, lbl) in zip(flat_params, flat_labels):
+            names = [getattr(k, "key", getattr(k, "name", str(k))) for k in path]
+            leaf_name = names[-1]
+            in_global = "global_trunk" in names
+            in_scan = "scan_layers" in names
+
+            if in_global and in_scan and leaf_name == "kernel":
+                assert leaf.ndim == 3
+                assert lbl == "muon", f"Expected scanned 3D kernel {names} in muon, got {lbl}"
+                muon_3d_count += 1
+            elif in_global and not in_scan and leaf_name == "kernel":
+                assert leaf.ndim == 2
+                assert lbl == "muon", f"Expected 2D global kernel {names} in muon, got {lbl}"
+                muon_2d_count += 1
+            elif leaf_name == "q_bar":
+                assert lbl == "adamw_decay", f"Expected q_bar {names} in adamw_decay, got {lbl}"
+            elif in_scan and leaf.ndim == 2:
+                # Stacked 1D per-layer params (scale/bias/gates) must stay adamw_no_decay
+                assert lbl == "adamw_no_decay", (
+                    f"Expected scanned 1D->2D param {names} in adamw_no_decay, got {lbl}"
+                )
+            elif not in_global and leaf_name == "kernel":
+                assert lbl == "adamw_decay", (
+                    f"Expected non-global kernel {names} in adamw_decay, got {lbl}"
+                )
+
+        assert muon_3d_count > 0
+        if trunk_type == "loomformer":
+            assert muon_2d_count > 0  # embed_write + last_layer
+
+    # Verify 3D Newton-Schulz matches independent 2D calls slice-by-slice (tall & wide)
+    for shape in ((4, 16, 8), (3, 8, 20)):
+        grad_3d = jax.random.normal(jax.random.PRNGKey(13), shape, dtype=jnp.float32)
+        orth_3d = newton_schulz_orthogonalize(grad_3d, steps=5, ns_dtype=jnp.float32)
+        assert orth_3d.shape == shape
+        expected = jnp.stack(
+            [
+                newton_schulz_orthogonalize(grad_3d[i], steps=5, ns_dtype=jnp.float32)
+                for i in range(shape[0])
+            ],
+            axis=0,
+        )
+        np.testing.assert_allclose(np.asarray(orth_3d), np.asarray(expected), rtol=1e-6, atol=1e-6)
+
+    # Verify full muon() GradientTransformation updates 3D stacked params identically to per-slice 2D
+    tx = muon(learning_rate=1e-2, momentum=0.95, nesterov=True, ns_steps=5, weight_decay=0.01, ns_dtype=jnp.float32)
+    p3d = jax.random.normal(jax.random.PRNGKey(100), (3, 12, 8), dtype=jnp.float32)
+    g3d_1 = jax.random.normal(jax.random.PRNGKey(101), (3, 12, 8), dtype=jnp.float32)
+    g3d_2 = jax.random.normal(jax.random.PRNGKey(102), (3, 12, 8), dtype=jnp.float32)
+
+    st3 = tx.init({"w": p3d})
+    u3_1, st3 = tx.update({"w": g3d_1}, st3, {"w": p3d})
+    p3d_next = p3d + u3_1["w"]
+    u3_2, st3 = tx.update({"w": g3d_2}, st3, {"w": p3d_next})
+
+    for i in range(3):
+        st2 = tx.init({"w": p3d[i]})
+        u2_1, st2 = tx.update({"w": g3d_1[i]}, st2, {"w": p3d[i]})
+        p2_next = p3d[i] + u2_1["w"]
+        u2_2, st2 = tx.update({"w": g3d_2[i]}, st2, {"w": p2_next})
+        np.testing.assert_allclose(np.asarray(u3_1["w"][i]), np.asarray(u2_1["w"]), rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(np.asarray(u3_2["w"][i]), np.asarray(u2_2["w"]), rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(
+            np.asarray(st3.momentum_buffer["w"][i]),
+            np.asarray(st2.momentum_buffer["w"]),
+            rtol=1e-6,
+            atol=1e-6,
+        )
 

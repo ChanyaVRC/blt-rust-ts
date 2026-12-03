@@ -34,6 +34,8 @@ from blt_rust_ts.model.layers import (
     parse_dtype,
     remat_module_call,
     rms_norm_unit,
+    scan_module_layers,
+    vmap_init_layers,
 )
 
 Array = jax.Array
@@ -156,7 +158,8 @@ class MRead(nnx.Module):
             rngs=rngs,
         )
         if clone_kernel_from is not None:
-            self.W_r2.kernel[...] = clone_kernel_from.astype(param_dtype)
+            # Explicit copy ensures an unaliased device buffer (required for donate_argnums).
+            self.W_r2.kernel[...] = jnp.copy(clone_kernel_from.astype(param_dtype))
 
         self.W_rg = nnx.Linear(
             d_model,
@@ -622,6 +625,8 @@ class LoomFormerTrunk(nnx.Module):
     """Dual-stream LoomFormer Global Latent Trunk over patch latents `[B, L_patches, d_global]`."""
 
     def __init__(self, cfg: GlobalTrunkConfig, *, rngs: nnx.Rngs):
+        if cfg.num_layers < 1:
+            raise ValueError(f"global_trunk.num_layers must be >= 1, got {cfg.num_layers}")
         self.cfg = cfg
         self.dtype = parse_dtype(cfg.dtype)
         self.param_dtype = parse_dtype(cfg.param_dtype)
@@ -629,17 +634,27 @@ class LoomFormerTrunk(nnx.Module):
         self.embed_write = LoomEmbedWrite(
             cfg, dtype=self.dtype, param_dtype=self.param_dtype, rngs=rngs
         )
-        self.layers = nnx.List(
-            [
-                LoomLayer(
+        num_scan_layers = cfg.num_layers - 1
+        if num_scan_layers > 0:
+            self.scan_layers: LoomLayer | None = vmap_init_layers(
+                num_scan_layers,
+                lambda layer_rngs: LoomLayer(
                     cfg,
-                    is_last_layer=(i == cfg.num_layers - 1),
+                    is_last_layer=False,
                     dtype=self.dtype,
                     param_dtype=self.param_dtype,
-                    rngs=rngs,
-                )
-                for i in range(cfg.num_layers)
-            ]
+                    rngs=layer_rngs,
+                ),
+                rngs=rngs,
+            )
+        else:
+            self.scan_layers = None
+        self.last_layer = LoomLayer(
+            cfg,
+            is_last_layer=True,
+            dtype=self.dtype,
+            param_dtype=self.param_dtype,
+            rngs=rngs,
         )
         self.final_norm = RMSNorm(
             cfg.d_model, eps=cfg.norm_eps, dtype=self.dtype, param_dtype=self.param_dtype
@@ -665,13 +680,26 @@ class LoomFormerTrunk(nnx.Module):
         if patch_mask is not None:
             M = jnp.where(patch_mask[:, :, None, None], M, jnp.asarray(0.0, self.dtype))
 
-        for layer in self.layers:
-            if self.cfg.use_remat:
-                x, M = remat_module_call(
-                    layer, x, M, positions, patch_mask=patch_mask, segment_ids=segment_ids
-                )
-            else:
-                x, M = layer(x, M, positions, patch_mask=patch_mask, segment_ids=segment_ids)
+        if self.scan_layers is not None:
+            x, M = scan_module_layers(
+                self.scan_layers,
+                (x, M),
+                lambda layer, carry: layer(
+                    carry[0],
+                    carry[1],
+                    positions,
+                    patch_mask=patch_mask,
+                    segment_ids=segment_ids,
+                ),
+                use_remat=self.cfg.use_remat,
+            )
+
+        if self.cfg.use_remat:
+            x, M = remat_module_call(
+                self.last_layer, x, M, positions, patch_mask=patch_mask, segment_ids=segment_ids
+            )
+        else:
+            x, M = self.last_layer(x, M, positions, patch_mask=patch_mask, segment_ids=segment_ids)
 
         out = self.final_norm(x)
         if patch_mask is not None:
@@ -749,16 +777,17 @@ class StandardTransformerTrunk(nnx.Module):
     """Standard causal Transformer baseline trunk (selectable via `global_trunk.type: standard`)."""
 
     def __init__(self, cfg: GlobalTrunkConfig, *, rngs: nnx.Rngs):
+        if cfg.num_layers < 1:
+            raise ValueError(f"global_trunk.num_layers must be >= 1, got {cfg.num_layers}")
         self.cfg = cfg
         self.dtype = parse_dtype(cfg.dtype)
         self.param_dtype = parse_dtype(cfg.param_dtype)
-        self.layers = nnx.List(
-            [
-                StandardTransformerLayer(
-                    cfg, dtype=self.dtype, param_dtype=self.param_dtype, rngs=rngs
-                )
-                for _ in range(cfg.num_layers)
-            ]
+        self.scan_layers = vmap_init_layers(
+            cfg.num_layers,
+            lambda layer_rngs: StandardTransformerLayer(
+                cfg, dtype=self.dtype, param_dtype=self.param_dtype, rngs=layer_rngs
+            ),
+            rngs=rngs,
         )
         self.final_norm = RMSNorm(
             cfg.d_model, eps=cfg.norm_eps, dtype=self.dtype, param_dtype=self.param_dtype
@@ -776,13 +805,14 @@ class StandardTransformerTrunk(nnx.Module):
         x = x.astype(self.dtype)
         if positions is None:
             positions = jnp.broadcast_to(jnp.arange(t, dtype=jnp.int32)[None, :], (b, t))
-        for layer in self.layers:
-            if self.cfg.use_remat:
-                x = remat_module_call(
-                    layer, x, positions, patch_mask=patch_mask, segment_ids=segment_ids
-                )
-            else:
-                x = layer(x, positions, patch_mask=patch_mask, segment_ids=segment_ids)
+        x = scan_module_layers(
+            self.scan_layers,
+            x,
+            lambda layer, carry: layer(
+                carry, positions, patch_mask=patch_mask, segment_ids=segment_ids
+            ),
+            use_remat=self.cfg.use_remat,
+        )
         out = self.final_norm(x)
         if patch_mask is not None:
             out = jnp.where(patch_mask[:, :, None], out, jnp.asarray(0.0, self.dtype))

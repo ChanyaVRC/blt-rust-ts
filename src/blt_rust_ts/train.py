@@ -8,6 +8,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import functools
 import os
 import time
 from pathlib import Path
@@ -134,11 +135,14 @@ def make_train_step(
     mode: str,
     mtp_weights: tuple[float, ...],
     grad_accum_steps: int = 1,
+    donate: bool = True,
 ):
     """Compile a pure `jax.jit` training step (bf16 compute + fp32 master weights).
 
     When `grad_accum_steps > 1`, `batch` leaves have leading microbatch axis `[G, B, ...]`
     and gradients are accumulated via `jax.lax.scan` in fp32 before one optimizer update.
+    When `donate=True`, `params_pure` and `opt_state` (`donate_argnums=(0, 1)`) are donated
+    in-place to avoid doubling parameter + optimizer memory across step boundaries.
     """
     if grad_accum_steps < 1:
         raise ValueError(f"grad_accum_steps must be >= 1, got {grad_accum_steps}")
@@ -165,7 +169,9 @@ def make_train_step(
             mtp_weights=mtp_weights,
         )
 
-    @jax.jit
+    donate_argnums = (0, 1) if donate else ()
+
+    @functools.partial(jax.jit, donate_argnums=donate_argnums)
     def train_step(
         params_pure: dict[str, Any],
         opt_state: Any,
@@ -287,6 +293,7 @@ def run_training(
         mode=cfg.mode,
         mtp_weights=cfg.model.mtp_weights,
         grad_accum_steps=cfg.grad_accum_steps,
+        donate=True,
     )
 
     history: list[dict[str, float]] = []

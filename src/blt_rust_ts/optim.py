@@ -70,17 +70,14 @@ def create_wsd_schedule(
     return schedule
 
 
-def newton_schulz_orthogonalize(
+def _newton_schulz_2d(
     grad: Array,
     *,
     steps: int = 5,
     eps: float = 1e-7,
     ns_dtype: jnp.dtype = jnp.bfloat16,
 ) -> Array:
-    """Quintic Newton-Schulz matrix orthogonalization used by Muon."""
-    if grad.ndim != 2:
-        raise ValueError(f"Newton-Schulz expects a 2D matrix, got shape {grad.shape}")
-
+    """Quintic Newton-Schulz orthogonalization for a single 2D matrix `[M, N]`."""
     a, b, c = 3.4445, -4.7750, 2.0315
     rows, cols = grad.shape
     transposed = rows > cols
@@ -99,6 +96,30 @@ def newton_schulz_orthogonalize(
 
     aspect_scale = math.sqrt(max(1.0, float(rows) / float(cols)))
     return (x.astype(jnp.float32) * aspect_scale).astype(grad.dtype)
+
+
+def newton_schulz_orthogonalize(
+    grad: Array,
+    *,
+    steps: int = 5,
+    eps: float = 1e-7,
+    ns_dtype: jnp.dtype = jnp.bfloat16,
+) -> Array:
+    """Quintic Newton-Schulz matrix orthogonalization used by Muon.
+
+    Accepts either a 2D matrix `[M, N]` or a layer-stacked 3D tensor `[L, M, N]`
+    from scanned blocks (orthogonalizing each layer slice independently via `jax.vmap`).
+    """
+    if grad.ndim == 2:
+        return _newton_schulz_2d(grad, steps=steps, eps=eps, ns_dtype=ns_dtype)
+    if grad.ndim == 3:
+        return jax.vmap(
+            lambda g2d: _newton_schulz_2d(g2d, steps=steps, eps=eps, ns_dtype=ns_dtype),
+            in_axes=0,
+        )(grad)
+    raise ValueError(
+        f"Newton-Schulz expects a 2D matrix or 3D layer-stacked tensor, got shape {grad.shape}"
+    )
 
 
 class MuonState(NamedTuple):
@@ -137,7 +158,7 @@ def muon(
             gf = g.astype(jnp.float32)
             new_buf = momentum * buf + gf
             orth_in = (gf + momentum * new_buf) if nesterov else new_buf
-            if orth_in.ndim == 2:
+            if orth_in.ndim in (2, 3):
                 orth = newton_schulz_orthogonalize(orth_in, steps=ns_steps, ns_dtype=ns_dtype)
             else:
                 orth = orth_in
@@ -176,21 +197,26 @@ def label_params_for_optimizer(params: Any) -> Any:
     """Assign each parameter leaf to `'muon'`, `'adamw_decay'`, or `'adamw_no_decay'`.
 
     Routing policy (Design Doc §3):
-      - `'muon'`: 2D Attention/MLP projection kernels inside `global_trunk`.
-      - `'adamw_no_decay'`: 1D/scalar scales, biases, Loom gates (`b_rg*`, `b_wg`, `b_sg`, `c_qk`, `c_vo`).
-      - `'adamw_decay'`: Byte/Hash embeddings, Local Encoder/Decoder, LM head, `q_bar`, `bos_patches`.
+      - `'muon'`: 2D Attention/MLP projection kernels (`[M, N]`) and scanned 3D
+        layer-stacked kernels (`[L, M, N]`) inside `global_trunk`.
+      - `'adamw_no_decay'`: 1D/scalar scales, biases, Loom gates (`b_rg*`, `b_wg`, `b_sg`,
+        `c_qk`, `c_vo`), including their stacked `[L, ...]` forms inside `scan_layers`.
+      - `'adamw_decay'`: Byte/Hash embeddings, Local Encoder/Decoder, LM head, `q_bar`,
+        `bos_patches`.
     """
 
     def _classify(path: tuple[Any, ...], leaf: Any) -> str:
         names = [_path_key_str(k) for k in path]
         leaf_name = names[-1] if names else ""
         ndim = getattr(leaf, "ndim", 0)
+        is_scanned = "scan_layers" in names
+        eff_ndim = ndim - 1 if is_scanned else ndim
 
-        if ndim < 2 or leaf_name in NO_DECAY_LEAF_NAMES:
+        if eff_ndim < 2 or leaf_name in NO_DECAY_LEAF_NAMES:
             return "adamw_no_decay"
 
         in_global_trunk = "global_trunk" in names
-        if in_global_trunk and ndim == 2 and leaf_name == "kernel":
+        if in_global_trunk and leaf_name == "kernel" and ndim in (2, 3):
             return "muon"
 
         return "adamw_decay"

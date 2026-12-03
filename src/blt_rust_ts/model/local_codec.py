@@ -18,6 +18,8 @@ from blt_rust_ts.model.layers import (
     chunked_causal_attention,
     parse_dtype,
     remat_module_call,
+    scan_module_layers,
+    vmap_init_layers,
 )
 
 Array = jax.Array
@@ -167,9 +169,14 @@ class LocalEncoder(nnx.Module):
 
     def __init__(self, cfg: LocalCodecConfig, *, rngs: nnx.Rngs):
         self.cfg = cfg
-        self.layers = nnx.List(
-            [LocalTransformerBlock(cfg, rngs=rngs) for _ in range(cfg.encoder_layers)]
-        )
+        if cfg.encoder_layers > 0:
+            self.scan_layers: LocalTransformerBlock | None = vmap_init_layers(
+                cfg.encoder_layers,
+                lambda layer_rngs: LocalTransformerBlock(cfg, rngs=layer_rngs),
+                rngs=rngs,
+            )
+        else:
+            self.scan_layers = None
         self.patch_pool = PatchCrossAttentionPool(cfg, rngs=rngs)
 
     def __call__(
@@ -185,11 +192,13 @@ class LocalEncoder(nnx.Module):
         valid_mask = byte_ids != PAD_BYTE
 
         x = byte_embeds
-        for layer in self.layers:
-            if self.cfg.use_remat:
-                x = remat_module_call(layer, x, positions, valid_mask=valid_mask)
-            else:
-                x = layer(x, positions, valid_mask=valid_mask)
+        if self.scan_layers is not None:
+            x = scan_module_layers(
+                self.scan_layers,
+                x,
+                lambda layer, carry: layer(carry, positions, valid_mask=valid_mask),
+                use_remat=self.cfg.use_remat,
+            )
 
         if self.cfg.use_remat:
             patch_latents = remat_module_call(
@@ -387,9 +396,14 @@ class LocalDecoder(nnx.Module):
         self.bos_patches = nnx.Param(
             nnx.initializers.normal(stddev=0.02)(rngs.params(), (2, cfg.d_local), param_dtype)
         )
-        self.layers = nnx.List(
-            [LocalDecoderBlock(cfg, rngs=rngs) for _ in range(cfg.decoder_layers)]
-        )
+        if cfg.decoder_layers > 0:
+            self.scan_layers: LocalDecoderBlock | None = vmap_init_layers(
+                cfg.decoder_layers,
+                lambda layer_rngs: LocalDecoderBlock(cfg, rngs=layer_rngs),
+                rngs=rngs,
+            )
+        else:
+            self.scan_layers = None
         self.mtp_head = MultiByteMTPHead(cfg, rngs=rngs)
 
     def _gather_causal_patch_context(
@@ -427,9 +441,11 @@ class LocalDecoder(nnx.Module):
         patch_ctx = self._gather_causal_patch_context(global_latents, patch_ids)
 
         x = byte_hidden
-        for layer in self.layers:
-            if self.cfg.use_remat:
-                x = remat_module_call(layer, x, patch_ctx, positions, valid_mask=valid_mask)
-            else:
-                x = layer(x, patch_ctx, positions, valid_mask=valid_mask)
+        if self.scan_layers is not None:
+            x = scan_module_layers(
+                self.scan_layers,
+                x,
+                lambda layer, carry: layer(carry, patch_ctx, positions, valid_mask=valid_mask),
+                use_remat=self.cfg.use_remat,
+            )
         return self.mtp_head(x)

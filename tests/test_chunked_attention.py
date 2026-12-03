@@ -252,6 +252,9 @@ def test_smoke_150m_train_step_lowering_fast_and_compact() -> None:
     lowered = train_step.lower(params_pure, opt_state, batch_shape)
     lower_s = time.perf_counter() - t0
     hlo_txt = lowered.as_text("hlo")
+    hlo_lines = hlo_txt.count("\n")
 
-    assert lower_s < 30.0, f"smoke_150m train_step.lower() took too long: {lower_s:.2f}s"
-    assert len(hlo_txt) < 14_000_000, f"smoke_150m HLO too large: {len(hlo_txt):,} bytes"
+    assert lower_s < 15.0, f"smoke_150m train_step.lower() took too long: {lower_s:.2f}s"
+    assert len(hlo_txt) < 3_000_000, f"smoke_150m HLO too large: {len(hlo_txt):,} bytes"
+    assert hlo_lines < 40_000, f"smoke_150m HLO has too many lines: {hlo_lines:,}"
+    assert "input_output_alias" in hlo_txt, "Expected donate_argnums=(0, 1) input_output_alias in HLO"

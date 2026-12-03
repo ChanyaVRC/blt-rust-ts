@@ -30,12 +30,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 def test_all_yaml_configs_load_and_match_param_budgets() -> None:
     expectations = [
-        ("configs/entropy_30m.yaml", "entropy", 28e6, 33e6),
-        ("configs/smoke_150m.yaml", "blt", 140e6, 165e6),
-        ("configs/main_500m.yaml", "blt", 480e6, 530e6),
-        ("configs/main_1b.yaml", "blt", 950e6, 1060e6),
+        ("configs/entropy_30m.yaml", "entropy", 30_057_984),
+        ("configs/smoke_150m.yaml", "blt", 151_027_988),
+        ("configs/main_500m.yaml", "blt", 505_435_936),
+        ("configs/main_1b.yaml", "blt", 1_005_408_424),
     ]
-    for rel_path, expected_mode, lo, hi in expectations:
+    for rel_path, expected_mode, expected_total in expectations:
         cfg = load_train_config(REPO_ROOT / rel_path)
         assert cfg.mode == expected_mode
         if expected_mode == "blt":
@@ -49,7 +49,9 @@ def test_all_yaml_configs_load_and_match_param_budgets() -> None:
         assert cfg.grad_accum_steps >= 1
         counts = count_parameters_eval_shape(cfg)
         total = counts["total"]
-        assert lo <= total <= hi, f"{rel_path}: expected total in [{lo:.0f}, {hi:.0f}], got {total:,}"
+        assert total == expected_total, (
+            f"{rel_path}: expected exact total {expected_total:,}, got {total:,}"
+        )
 
 
 def test_colab_launcher_notebook_valid_json() -> None:

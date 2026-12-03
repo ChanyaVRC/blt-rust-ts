@@ -44,7 +44,8 @@ from blt_rust_ts.model.layers import (
     apply_rotary_embedding,
     chunked_causal_attention,
     parse_dtype,
-    remat_module_call,
+    scan_module_layers,
+    vmap_init_layers,
 )
 
 Array = jax.Array
@@ -119,7 +120,14 @@ class ByteEntropyModel(nnx.Module):
             param_dtype=self.param_dtype,
             rngs=rngs,
         )
-        self.layers = nnx.List([_EntropyBlock(cfg, rngs=rngs) for _ in range(cfg.num_layers)])
+        if cfg.num_layers > 0:
+            self.scan_layers: _EntropyBlock | None = vmap_init_layers(
+                cfg.num_layers,
+                lambda layer_rngs: _EntropyBlock(cfg, rngs=layer_rngs),
+                rngs=rngs,
+            )
+        else:
+            self.scan_layers = None
         self.norm = RMSNorm(
             cfg.d_model, eps=cfg.norm_eps, dtype=self.dtype, param_dtype=self.param_dtype
         )
@@ -138,11 +146,13 @@ class ByteEntropyModel(nnx.Module):
         x = self.embed(byte_ids.astype(jnp.int32))
         positions = jnp.broadcast_to(jnp.arange(seq_len, dtype=jnp.int32)[None, :], (b, seq_len))
         valid_mask = byte_ids != PAD_BYTE
-        for layer in self.layers:
-            if self.cfg.use_remat:
-                x = remat_module_call(layer, x, positions, valid_mask=valid_mask)
-            else:
-                x = layer(x, positions, valid_mask=valid_mask)
+        if self.scan_layers is not None:
+            x = scan_module_layers(
+                self.scan_layers,
+                x,
+                lambda layer, carry: layer(carry, positions, valid_mask=valid_mask),
+                use_remat=self.cfg.use_remat,
+            )
         logits = self.lm_head(self.norm(x))
         return logits.astype(jnp.float32)
 
