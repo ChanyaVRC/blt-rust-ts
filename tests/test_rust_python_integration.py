@@ -24,6 +24,7 @@ from blt_rust_ts.bytes import CONTROL_BYTES, PAD_BYTE, ControlByte, decode_bytes
 from blt_rust_ts.data_pipeline import BltShardReader, ResumableBltShardDataset
 from blt_rust_ts.model.config import (
     BLTConfig,
+    EntropyModelConfig,
     GlobalTrunkConfig,
     HashEmbedConfig,
     LocalCodecConfig,
@@ -398,3 +399,121 @@ def test_rust_cli_verify_real_rust_workspace(blt_cli_bin: Path, tmp_path: Path) 
     raw_diag = diag_path.read_bytes()
     assert raw_diag[0] == ControlByte.DIAG
     assert decode_bytes(raw_diag, keep_control_tokens=True) == payload["diag_protocol_text"]
+
+
+def test_rust_cli_multi_shard_train_val_and_entropy_model_resume(
+    blt_cli_bin: Path, tmp_path: Path
+) -> None:
+    """Verify multi-shard `--output-dir` + `--val-ratio` + directory `inspect` + `ByteEntropyModel` resume."""
+    repos_root = tmp_path / "raw_repos"
+    for idx in range(4):
+        _create_rust_ts_fixture(repos_root / f"repo_{idx}", variant=idx)
+
+    phase0_dir = tmp_path / "phase0"
+    subprocess.run(
+        [
+            str(blt_cli_bin),
+            "pack",
+            "--input",
+            str(repos_root),
+            "--output-dir",
+            str(phase0_dir),
+            "--max-samples-per-shard",
+            "2",
+            "--val-ratio",
+            "0.25",
+            "--l-bytes",
+            "128",
+            "--l-patches",
+            "64",
+            "--max-patch-len",
+            "16",
+            "--fim-ratio",
+            "0.2",
+            "--seed",
+            "42",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    manifest = json.loads((phase0_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["valid"] is True
+    assert manifest["control_boundary_violations"] == 0
+    assert manifest["observed_max_patch_len"] <= 16
+    assert manifest["train"]["num_shards"] >= 2
+    assert manifest["val"]["num_shards"] >= 1
+    assert (phase0_dir / "train" / "manifest.json").is_file()
+    assert (phase0_dir / "val" / "manifest.json").is_file()
+
+    inspect_proc = subprocess.run(
+        [str(blt_cli_bin), "inspect", str(phase0_dir), "--json"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    dir_report = json.loads(inspect_proc.stdout)
+    assert dir_report["valid"] is True
+    assert dir_report["control_boundary_violations"] == 0
+    assert dir_report["observed_max_patch_len"] <= 16
+    assert dir_report["total_samples"] == manifest["total_samples"]
+
+    # Stream both train/ and val/ via ResumableBltShardDataset
+    train_dir = phase0_dir / "train"
+    val_dir = phase0_dir / "val"
+    with ResumableBltShardDataset(train_dir, batch_size=2, shuffle=True, seed=42) as train_ds:
+        assert len(train_ds.shard_paths) == manifest["train"]["num_shards"]
+        batch = train_ds.next_batch()
+        assert batch.byte_ids.shape == (2, 128)
+    with ResumableBltShardDataset(val_dir, batch_size=1, shuffle=False, seed=42) as val_ds:
+        assert len(val_ds.shard_paths) == manifest["val"]["num_shards"]
+        vbatch = val_ds.next_batch()
+        assert vbatch.byte_ids.shape == (1, 128)
+
+    # Train ByteEntropyModel (`mode="entropy"`) with Orbax `--resume latest`
+    ckpt_dir = tmp_path / "ckpt_entropy"
+
+    def _entropy_cfg(max_steps: int) -> TrainConfig:
+        return TrainConfig(
+            name="phase0_entropy_smoke",
+            mode="entropy",
+            batch_size=2,
+            max_steps=max_steps,
+            log_every=1,
+            checkpoint_every=1,
+            max_checkpoints_to_keep=2,
+            checkpoint_dir=str(ckpt_dir),
+            shard_dir=str(train_dir),
+            seed=42,
+            packer=StaticPackerConfig(seq_len=128, max_patches=64, max_patch_len=16),
+            optim=OptimConfig(
+                muon_lr=2e-3,
+                adamw_lr=6e-4,
+                warmup_steps=1,
+                stable_steps=10,
+                decay_steps=4,
+            ),
+            entropy_model=EntropyModelConfig(
+                vocab_size=256,
+                d_model=32,
+                num_layers=1,
+                num_heads=4,
+                mlp_dim=64,
+                window_size=64,
+                dtype="bf16",
+                param_dtype="fp32",
+                use_remat=False,
+            ),
+        )
+
+    res1 = run_training(_entropy_cfg(max_steps=2), resume="none", enable_async_checkpointing=False)
+    assert res1["step"] == 2
+    assert all(np.isfinite(r["loss"]) and r["bpb"] > 0.0 for r in res1["history"])
+
+    res2 = run_training(
+        _entropy_cfg(max_steps=4), resume="latest", enable_async_checkpointing=False
+    )
+    assert res2["step"] == 4
+    assert len(res2["history"]) == 2
+    assert all(np.isfinite(r["loss"]) and r["bpb"] > 0.0 for r in res2["history"])

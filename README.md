@@ -58,20 +58,55 @@ cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D war
 cargo test --manifest-path rust/Cargo.toml --workspace
 cargo build --manifest-path rust/Cargo.toml --release --bin blt-rust-ts
 
-# Pack Rust/TS repositories into static-shape .bltshard binary shards
+# Pack Rust/TS repositories into multi-shard .bltshard files with deterministic repo-level train/val split
 ./rust/target/release/blt-rust-ts pack \
-  --input /path/to/repos \
+  --input /path/to/raw_repos \
+  --output-dir /path/to/phase0 \
+  --max-samples-per-shard 512 --val-ratio 0.1 \
+  --l-bytes 16384 --l-patches 3072 --max-patch-len 16 --fim-ratio 0.2 --seed 42
+
+# Single-shard output is also supported via --output <file.bltshard>
+./rust/target/release/blt-rust-ts pack \
+  --input /path/to/repo \
   --output shards/shard_000000.bltshard \
   --l-bytes 16384 --l-patches 3072 --max-patch-len 16 --fim-ratio 0.2 --seed 42
 
-# Verify all XLA static-shape and control-byte boundary invariants
-./rust/target/release/blt-rust-ts inspect shards/shard_000000.bltshard
+# Verify all XLA static-shape and control-byte boundary invariants (single file or directory)
+./rust/target/release/blt-rust-ts inspect /path/to/phase0
 
 # Run RLVR verification (JSON report + <|diag|> output)
 ./rust/target/release/blt-rust-ts verify --workspace /path/to/project --lang auto
+```
 
-# Upload shards to GCS for Colab TPU v6e-1 training
-gsutil -m cp shards/*.bltshard gs://<bucket>/blt-rust-ts/shards/phase1/
+## Phase 0 Real Corpus `.bltshard` Pipeline & GCS Upload
+
+Build a reproducible balanced Rust + TypeScript `.bltshard` dataset (MIT / Apache-2.0 OSS repositories) for Phase 0 30M entropy-model training (`configs/entropy_30m.yaml`) using `scripts/build_phase0_shards.py`:
+
+```bash
+# Starter corpus (~100 MiB balanced Rust/TS) stored externally on F: (keeps C: & repo clean)
+CARGO_TARGET_DIR=F:/blt-rust-ts-target \
+python scripts/build_phase0_shards.py \
+  --data-root F:/blt-rust-ts-data \
+  --target-mb 100 \
+  --val-ratio 0.1 \
+  --max-samples-per-shard 512
+
+# Scale up toward 300 MiB–3 GiB with a custom repo list (--repos-config repos.json)
+python scripts/build_phase0_shards.py --data-root F:/blt-rust-ts-data --target-mb 3000 --repos-config repos.json
+
+# Verify all generated train/ and val/ shards (0 control-byte violations, max_patch_len <= 16)
+F:/blt-rust-ts-target/release/blt-rust-ts inspect F:/blt-rust-ts-data/phase0 --json
+
+# Upload Phase 0 train/val shards & manifests to GCS for Colab TPU v6e-1 training
+gcloud storage cp -r F:/blt-rust-ts-data/phase0/train F:/blt-rust-ts-data/phase0/val F:/blt-rust-ts-data/phase0/manifest.json \
+  gs://<bucket>/blt-rust-ts/shards/phase0/
+
+# Train Phase 0 30M entropy model from GCS shards with Orbax --resume latest
+python -m blt_rust_ts.train \
+  --config configs/entropy_30m.yaml \
+  --shard-dir gs://<bucket>/blt-rust-ts/shards/phase0/train \
+  --checkpoint-dir gs://<bucket>/blt-rust-ts/checkpoints/entropy_30m \
+  --resume latest
 ```
 
 ## Local Python/JAX Setup & Tests
@@ -82,7 +117,7 @@ uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -e ".[dev]"   # Windows: .venv\Scripts\python.exe
 
 # Lint and run all CPU + Rust-to-Python cross-language integration tests
-.venv/bin/ruff check src tests                         # Windows: .venv\Scripts\ruff.exe check src tests
+.venv/bin/ruff check src tests scripts                 # Windows: .venv\Scripts\ruff.exe check src tests scripts
 .venv/bin/pytest -v                                    # Windows: .venv\Scripts\pytest.exe -v
 
 # Quick synthetic smoke training run on CPU

@@ -74,6 +74,7 @@ version = "0.1.0"
 dependencies = [
  "blt-bytes",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

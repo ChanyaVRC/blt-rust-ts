@@ -1,11 +1,12 @@
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use blt_bytes::{PAD_BYTE, is_control_byte};
 use serde::{Deserialize, Serialize};
 
 use crate::error::PackerError;
+use crate::filter::IGNORED_DIR_NAMES;
 use crate::packer::{PackedSequence, PackerConfig, pack_sequence};
 
 /// 8-byte magic signature identifying `.bltshard` version 1 files.
@@ -311,13 +312,14 @@ impl BltShard {
         let mut control_boundary_violations = 0usize;
         let mut max_patch_len_violations = 0usize;
         let mut mask_consistency_violations = 0usize;
+        let mut patch_counts = vec![0usize; lp];
 
         for s in 0..n {
             let b_slice = &self.byte_ids[s * lb..(s + 1) * lb];
             let p_slice = &self.patch_ids[s * lb..(s + 1) * lb];
             let m_slice = &self.patch_mask[s * lp..(s + 1) * lp];
 
-            let mut patch_counts = vec![0usize; lp];
+            patch_counts.fill(0);
             let mut prev_patch: Option<u16> = None;
             let mut saw_pad = false;
 
@@ -413,4 +415,189 @@ pub struct ShardInspection {
     pub max_patch_len_violations: usize,
     pub mask_consistency_violations: usize,
     pub valid: bool,
+}
+
+/// Per-file inspection entry inside a [`DirectoryInspection`] report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShardFileReport {
+    /// Forward-slash relative path from the inspected directory.
+    pub path: String,
+    pub inspection: ShardInspection,
+}
+
+/// Aggregate inspection report across all `.bltshard` files in a directory tree.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DirectoryInspection {
+    pub directory: String,
+    pub num_shards: usize,
+    pub total_samples: usize,
+    pub l_bytes: u32,
+    pub l_patches: u32,
+    pub max_patch_len: u32,
+    pub total_valid_bytes: usize,
+    pub total_valid_patches: usize,
+    pub avg_patch_len: f64,
+    pub observed_min_patch_len: usize,
+    pub observed_max_patch_len: usize,
+    pub control_boundary_violations: usize,
+    pub max_patch_len_violations: usize,
+    pub mask_consistency_violations: usize,
+    pub shape_mismatch_violations: usize,
+    pub valid: bool,
+    pub shards: Vec<ShardFileReport>,
+}
+
+/// Recursively discover all `.bltshard` files under `dir` in deterministic sorted order.
+pub fn discover_shard_files(dir: &Path) -> Result<Vec<PathBuf>, PackerError> {
+    if !dir.is_dir() {
+        return Err(PackerError::InvalidShard(format!(
+            "not a directory: {}",
+            dir.display()
+        )));
+    }
+    let mut found = Vec::new();
+    walk_shards_recursive(dir, &mut found)?;
+    found.sort_by(|a, b| {
+        let ra = normalized_rel(dir, a);
+        let rb = normalized_rel(dir, b);
+        ra.cmp(&rb)
+    });
+    Ok(found)
+}
+
+fn walk_shards_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), PackerError> {
+    let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(fs::DirEntry::file_name);
+
+    for entry in entries {
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| IGNORED_DIR_NAMES.contains(&name))
+            {
+                continue;
+            }
+            walk_shards_recursive(&path, out)?;
+        } else if file_type.is_file()
+            && path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("bltshard"))
+        {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn normalized_rel(root: &Path, path: &Path) -> String {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    rel.components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Inspect all `.bltshard` files in `dir` (including `train/` / `val/` subdirectories) and aggregate invariants.
+pub fn inspect_directory(dir: &Path) -> Result<DirectoryInspection, PackerError> {
+    let shard_paths = discover_shard_files(dir)?;
+    if shard_paths.is_empty() {
+        return Err(PackerError::InvalidShard(format!(
+            "no .bltshard files found in {}",
+            dir.display()
+        )));
+    }
+
+    let mut total_samples = 0usize;
+    let mut total_valid_bytes = 0usize;
+    let mut total_valid_patches = 0usize;
+    let mut observed_min_patch_len = usize::MAX;
+    let mut observed_max_patch_len = 0usize;
+    let mut control_boundary_violations = 0usize;
+    let mut max_patch_len_violations = 0usize;
+    let mut mask_consistency_violations = 0usize;
+    let mut shape_mismatch_violations = 0usize;
+    let mut expected_dims: Option<(u32, u32, u32)> = None;
+    let mut all_shards_valid = true;
+    let mut reports = Vec::with_capacity(shard_paths.len());
+
+    for path in &shard_paths {
+        let shard = BltShard::read_from_file(path)?;
+        let insp = shard.inspect();
+        let dims = (
+            insp.header.l_bytes,
+            insp.header.l_patches,
+            insp.header.max_patch_len,
+        );
+        if let Some(exp) = expected_dims {
+            if dims != exp {
+                shape_mismatch_violations += 1;
+            }
+        } else {
+            expected_dims = Some(dims);
+        }
+
+        total_samples += insp.header.num_samples as usize;
+        total_valid_bytes += insp.total_valid_bytes;
+        total_valid_patches += insp.total_valid_patches;
+        if insp.total_valid_patches > 0 {
+            if insp.observed_min_patch_len < observed_min_patch_len {
+                observed_min_patch_len = insp.observed_min_patch_len;
+            }
+            if insp.observed_max_patch_len > observed_max_patch_len {
+                observed_max_patch_len = insp.observed_max_patch_len;
+            }
+        }
+        control_boundary_violations += insp.control_boundary_violations;
+        max_patch_len_violations += insp.max_patch_len_violations;
+        mask_consistency_violations += insp.mask_consistency_violations;
+        all_shards_valid &= insp.valid;
+
+        reports.push(ShardFileReport {
+            path: normalized_rel(dir, path),
+            inspection: insp,
+        });
+    }
+
+    if total_valid_patches == 0 {
+        observed_min_patch_len = 0;
+    }
+    let avg_patch_len = if total_valid_patches > 0 {
+        (total_valid_bytes as f64) / (total_valid_patches as f64)
+    } else {
+        0.0
+    };
+    let (l_bytes, l_patches, max_patch_len) = expected_dims.unwrap_or((0, 0, 0));
+    let valid = all_shards_valid
+        && shape_mismatch_violations == 0
+        && control_boundary_violations == 0
+        && max_patch_len_violations == 0
+        && mask_consistency_violations == 0
+        && observed_max_patch_len <= max_patch_len as usize;
+
+    Ok(DirectoryInspection {
+        directory: dir.display().to_string(),
+        num_shards: reports.len(),
+        total_samples,
+        l_bytes,
+        l_patches,
+        max_patch_len,
+        total_valid_bytes,
+        total_valid_patches,
+        avg_patch_len,
+        observed_min_patch_len,
+        observed_max_patch_len,
+        control_boundary_violations,
+        max_patch_len_violations,
+        mask_consistency_violations,
+        shape_mismatch_violations,
+        valid,
+        shards: reports,
+    })
 }

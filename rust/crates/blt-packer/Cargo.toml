@@ -8,6 +8,7 @@ description = "Rust/TS source filtering, XLA static-shape pre-packing, and .blts
 [dependencies]
 blt-bytes.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true
