@@ -215,78 +215,156 @@ def chunked_causal_attention(
     valid_mask: Array | None = None,
     segment_ids: Array | None = None,
     scale: float | None = None,
-    chunk_size: int = 256,
+    chunk_size: int = 512,
     use_remat: bool = False,
 ) -> Array:
-    """Pure-JAX chunked causal (or strictly causal) attention for CPU & TPU XLA.
+    """Pure-JAX fixed-shape `lax.scan` causal (or strictly causal) attention for CPU/GPU/TPU XLA.
+
+    Compiles to a single fixed-shape XLA loop regardless of sequence length,
+    avoiding Python-unrolled multi-shape checkpoint subgraphs during compilation.
 
     Args:
         query: `[B, T, H, D_qk]`
         key: `[B, T, H, D_qk]`
         value: `[B, T, H, D_v]`
-        window_size: Optional sliding attention window length.
+        window_size: Optional sliding attention window length (`src > tgt - win`).
         strict_causal: If True, attend only to `s < t` (row `t = 0` outputs zeros,
             matching LoomFormer Eq. 8). Otherwise attend to `s <= t`.
         valid_mask: Optional boolean mask `[B, T]` marking non-padding positions.
         segment_ids: Optional integer array `[B, T]` preventing cross-segment attention.
         scale: Optional logit scale (defaults to `1 / sqrt(D_qk)`).
-        chunk_size: Query chunk size along sequence axis `T`.
-        use_remat: If True, wrap each query chunk with `jax.checkpoint` so only
+        chunk_size: Query chunk size along sequence axis `T` (default 512).
+        use_remat: If True, wrap the single `lax.scan` body with `jax.checkpoint` so only
             one chunk's softmax probabilities reside in HBM during backward.
     """
-    _, seq_len, _, d_qk = query.shape
+    b, seq_len, h, d_qk = query.shape
+    d_v = value.shape[-1]
+    if seq_len == 0:
+        return jnp.zeros((b, 0, h, d_v), dtype=value.dtype)
+
     eff_scale = (1.0 / math.sqrt(d_qk)) if scale is None else scale
     q_scaled = (query.astype(jnp.float32) * eff_scale).astype(query.dtype)
 
-    cs = min(chunk_size, seq_len)
-    win = seq_len if window_size is None else min(window_size, seq_len)
-    outs: list[Array] = []
+    cs = min(max(1, int(chunk_size)), seq_len)
+    pad_right = (-seq_len) % cs
+    t_pad = seq_len + pad_right
+    num_chunks = t_pad // cs
 
-    for q0 in range(0, seq_len, cs):
-        q1 = min(q0 + cs, seq_len)
-        s0 = max(0, q0 - win) if win < seq_len else 0
-        q_chunk = q_scaled[:, q0:q1]
-        k_chunk = key[:, s0:q1]
-        v_chunk = value[:, s0:q1]
-        vm_chunk = valid_mask[:, s0:q1] if valid_mask is not None else None
-        sq_chunk = segment_ids[:, q0:q1] if segment_ids is not None else None
-        sk_chunk = segment_ids[:, s0:q1] if segment_ids is not None else None
+    if pad_right > 0:
+        q_padded = jnp.pad(q_scaled, ((0, 0), (0, pad_right), (0, 0), (0, 0)))
+    else:
+        q_padded = q_scaled
+    q_chunks = jnp.swapaxes(q_padded.reshape(b, num_chunks, cs, h, d_qk), 0, 1)
 
-        def _run_chunk(
-            q_c: Array,
-            k_c: Array,
-            v_c: Array,
-            vm_c: Array | None,
-            sq_c: Array | None,
-            sk_c: Array | None,
-            _q0: int = q0,
-            _q1: int = q1,
-            _s0: int = s0,
-        ) -> Array:
-            tgt = jnp.arange(_q0, _q1)[:, None]
-            src = jnp.arange(_s0, _q1)[None, :]
-            if strict_causal:
-                valid = (src < tgt)[None, :, :]
-            else:
-                valid = (src <= tgt)[None, :, :]
+    if segment_ids is not None:
+        sq_padded = (
+            jnp.pad(segment_ids, ((0, 0), (0, pad_right))) if pad_right > 0 else segment_ids
+        )
+        sq_chunks: Array | None = jnp.swapaxes(sq_padded.reshape(b, num_chunks, cs), 0, 1)
+    else:
+        sq_chunks = None
 
-            if win < _q1:
-                valid = valid & (src > tgt - win)
+    chunk_indices = jnp.arange(num_chunks, dtype=jnp.int32)
+    neg_inf = jnp.asarray(NEG_INF, jnp.float32)
+    zero_f32 = jnp.asarray(0.0, jnp.float32)
+
+    if window_size is not None and window_size < seq_len:
+        win = max(0, int(window_size))
+        kv_len = cs + win
+        k_padded = jnp.pad(key, ((0, 0), (win, pad_right), (0, 0), (0, 0)))
+        v_padded = jnp.pad(value, ((0, 0), (win, pad_right), (0, 0), (0, 0)))
+        vm_padded = (
+            jnp.pad(valid_mask, ((0, 0), (win, pad_right)), constant_values=False)
+            if valid_mask is not None
+            else None
+        )
+        sk_padded = (
+            jnp.pad(segment_ids, ((0, 0), (win, pad_right)))
+            if segment_ids is not None
+            else None
+        )
+
+        q_off = jnp.arange(cs, dtype=jnp.int32)[:, None]
+        k_off = jnp.arange(kv_len, dtype=jnp.int32)[None, :]
+        # With left-padding of `win`, slice at `q0` covers `src = q0 - win + k_off`:
+        #   `src < tgt` <-> `k_off - win < q_off`
+        #   `src <= tgt` <-> `k_off - win <= q_off`
+        #   `src > tgt - win` <-> `k_off > q_off`
+        if strict_causal:
+            base_mask = (k_off - win < q_off) & (k_off > q_off)
+        else:
+            base_mask = (k_off - win <= q_off) & (k_off > q_off)
+
+        def _window_scan_body(
+            carry: None,
+            xs: tuple[Array, Array, Array | None],
+        ) -> tuple[None, Array]:
+            q_c, chunk_idx, sq_c = xs
+            q0 = chunk_idx * cs
+            k_c = lax.dynamic_slice_in_dim(k_padded, q0, kv_len, axis=1)
+            v_c = lax.dynamic_slice_in_dim(v_padded, q0, kv_len, axis=1)
+            vm_c = (
+                lax.dynamic_slice_in_dim(vm_padded, q0, kv_len, axis=1)
+                if vm_padded is not None
+                else None
+            )
+            sk_c = (
+                lax.dynamic_slice_in_dim(sk_padded, q0, kv_len, axis=1)
+                if sk_padded is not None
+                else None
+            )
+
+            src = (q0 - win) + k_off  # [1, cs + win]
+            in_bounds = (src >= 0) & (src < seq_len)
+            valid = (base_mask & in_bounds)[None, :, :]  # [1, cs, cs + win]
 
             if vm_c is not None:
                 valid = valid & vm_c[:, None, :]
-
             if sq_c is not None and sk_c is not None:
                 valid = valid & (sq_c[:, :, None] == sk_c[:, None, :])
 
             logits = jnp.einsum("bqhd,bshd->bhqs", q_c, k_c, preferred_element_type=jnp.float32)
-            logits = jnp.where(valid[:, None, :, :], logits, jnp.asarray(NEG_INF, jnp.float32))
+            logits = jnp.where(valid[:, None, :, :], logits, neg_inf)
             probs = jax.nn.softmax(logits, axis=-1)
             has_valid = jnp.any(valid[:, None, :, :], axis=-1, keepdims=True)
-            probs = jnp.where(has_valid, probs, jnp.asarray(0.0, jnp.float32))
-            return jnp.einsum("bhqs,bshd->bqhd", probs.astype(value.dtype), v_c)
+            probs = jnp.where(has_valid, probs, zero_f32)
+            out_c = jnp.einsum("bhqs,bshd->bqhd", probs.astype(value.dtype), v_c)
+            return carry, out_c
 
-        chunk_fn = jax.checkpoint(_run_chunk) if use_remat else _run_chunk
-        outs.append(chunk_fn(q_chunk, k_chunk, v_chunk, vm_chunk, sq_chunk, sk_chunk))
+        body_fn = jax.checkpoint(_window_scan_body) if use_remat else _window_scan_body
+        _, out_chunks = lax.scan(body_fn, None, (q_chunks, chunk_indices, sq_chunks))
+    else:
+        q_off = jnp.arange(cs, dtype=jnp.int32)[:, None]
+        src_full = jnp.arange(seq_len, dtype=jnp.int32)[None, :]
 
-    return jnp.concatenate(outs, axis=1)
+        def _full_scan_body(
+            carry: None,
+            xs: tuple[Array, Array, Array | None],
+        ) -> tuple[None, Array]:
+            q_c, chunk_idx, sq_c = xs
+            tgt = chunk_idx * cs + q_off  # [cs, 1]
+            if strict_causal:
+                valid = (src_full < tgt)[None, :, :]
+            else:
+                valid = (src_full <= tgt)[None, :, :]
+
+            if valid_mask is not None:
+                valid = valid & valid_mask[:, None, :]
+            if sq_c is not None and segment_ids is not None:
+                valid = valid & (sq_c[:, :, None] == segment_ids[:, None, :])
+
+            logits = jnp.einsum("bqhd,bshd->bhqs", q_c, key, preferred_element_type=jnp.float32)
+            logits = jnp.where(valid[:, None, :, :], logits, neg_inf)
+            probs = jax.nn.softmax(logits, axis=-1)
+            has_valid = jnp.any(valid[:, None, :, :], axis=-1, keepdims=True)
+            probs = jnp.where(has_valid, probs, zero_f32)
+            out_c = jnp.einsum("bhqs,bshd->bqhd", probs.astype(value.dtype), value)
+            return carry, out_c
+
+        body_fn = jax.checkpoint(_full_scan_body) if use_remat else _full_scan_body
+        _, out_chunks = lax.scan(body_fn, None, (q_chunks, chunk_indices, sq_chunks))
+
+    out = jnp.swapaxes(out_chunks, 0, 1).reshape(b, t_pad, h, d_v)
+    if pad_right > 0:
+        out = out[:, :seq_len]
+    return out

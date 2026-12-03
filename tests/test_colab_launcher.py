@@ -66,11 +66,70 @@ def test_colab_launcher_modes_libtpu_safety_and_resume_verify() -> None:
     assert "libtpu" in joined
     assert "memory_stats" in joined
 
+    # Colab jax 0.11.x x flax auto-repair: verify `from flax import nnx`, upgrade flax/treescope
+    # with `--no-deps --upgrade`, and purge stale `flax.*` entries from `sys.modules`.
+    assert "from flax import nnx" in joined
+    assert "except ImportError" in joined
+    assert '"--upgrade"' in joined
+    assert '"flax"' in joined
+    assert '"treescope"' in joined
+    assert "sys.modules" in joined
+    assert 'startswith("flax.")' in joined
+    assert "importlib.invalidate_caches()" in joined
+
     # Training + `--resume latest` continuity verification (+5 steps)
     assert "blt_rust_ts.train" in joined
     assert "--resume" in joined
     assert '"latest"' in joined
     assert "RESUME_EXTRA_STEPS = 5" in joined
+
+
+def test_colab_launcher_flax_compat_repair_cell_never_touches_jax() -> None:
+    """Verify the `except ImportError` flax repair block upgrades only flax & treescope."""
+    data = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
+    setup_cells = [
+        "".join(c.get("source", []))
+        for c in data["cells"]
+        if c.get("cell_type") == "code" and "from flax import nnx" in "".join(c.get("source", []))
+    ]
+    assert len(setup_cells) == 1
+    setup_src = setup_cells[0]
+    tree = ast.parse(_strip_ipython_magics(setup_src))
+
+    repair_handlers = [
+        handler
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Try)
+        for handler in node.handlers
+        if isinstance(handler.type, ast.Name) and handler.type.id == "ImportError"
+    ]
+    assert len(repair_handlers) == 1
+    handler_src = ast.get_source_segment(setup_src, repair_handlers[0]) or ""
+    assert "--no-deps" in handler_src
+    assert "--upgrade" in handler_src
+    assert "flax" in handler_src
+    assert "treescope" in handler_src
+    assert "sys.modules" in handler_src
+    # Ensure the pip command inside the handler does not pass jax/jaxlib/libtpu as package args.
+    pip_calls = [
+        n
+        for n in ast.walk(repair_handlers[0])
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Attribute)
+        and n.func.attr == "run"
+    ]
+    assert len(pip_calls) == 1
+    pip_args = [
+        elt.value
+        for elt in ast.walk(pip_calls[0].args[0])
+        if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+    ]
+    assert "--no-deps" in pip_args
+    assert "--upgrade" in pip_args
+    assert "flax" in pip_args
+    assert "treescope" in pip_args
+    for forbidden in ("jax", "jaxlib", "libtpu", "libtpu-nightly"):
+        assert forbidden not in pip_args
 
 
 def test_readme_contains_open_in_colab_link() -> None:
