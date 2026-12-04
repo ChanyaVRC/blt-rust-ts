@@ -42,6 +42,7 @@ class LocalTransformerBlock(nnx.Module):
         self.rope_mode = cfg.rope_mode
         self.rope_scale = cfg.rope_scale
         self.use_remat = cfg.use_remat
+        self.attention_impl = cfg.attention_impl
 
         self.ln1 = RMSNorm(cfg.d_local, eps=cfg.norm_eps, dtype=dtype, param_dtype=param_dtype)
         self.q_proj = nnx.Linear(
@@ -81,6 +82,8 @@ class LocalTransformerBlock(nnx.Module):
             strict_causal=False,
             valid_mask=valid_mask,
             use_remat=self.use_remat,
+            attention_impl=self.attention_impl,
+            assume_right_padded=True,
         )
         x = x + self.o_proj(attn.reshape(b, t, d))
         x = x + self.mlp(self.ln2(x))
@@ -155,8 +158,15 @@ class PatchCrossAttentionPool(nnx.Module):
         probs = jax.nn.softmax(logits, axis=-1)
         has_any = jnp.any(patch_byte_mask[:, :, None, :], axis=-1, keepdims=True)
         probs = jnp.where(has_any, probs, jnp.asarray(0.0, jnp.float32))
-        pooled = jnp.einsum("bphw,bpwhd->bphd", probs.astype(self.dtype), v).reshape(
-            b, l_patches, d_local
+        pooled = (
+            jnp.einsum(
+                "bphw,bpwhd->bphd",
+                probs.astype(self.dtype),
+                v,
+                preferred_element_type=jnp.float32,
+            )
+            .astype(self.dtype)
+            .reshape(b, l_patches, d_local)
         )
 
         patch_local = p_init + self.o_proj(pooled)
@@ -224,6 +234,7 @@ class LocalDecoderBlock(nnx.Module):
         self.rope_mode = cfg.rope_mode
         self.rope_scale = cfg.rope_scale
         self.use_remat = cfg.use_remat
+        self.attention_impl = cfg.attention_impl
 
         # Cross-attention from byte stream -> causal completed patch latents
         self.ln_cross_q = RMSNorm(cfg.d_local, eps=cfg.norm_eps, dtype=dtype, param_dtype=param_dtype)
@@ -289,7 +300,16 @@ class LocalDecoderBlock(nnx.Module):
             jnp.einsum("bthd,btkhd->bthk", cq, ck, preferred_element_type=jnp.float32) * self.scale
         )
         c_probs = jax.nn.softmax(c_logits, axis=-1).astype(self.dtype)
-        c_out = jnp.einsum("bthk,btkhd->bthd", c_probs, cv).reshape(b, t, d)
+        c_out = (
+            jnp.einsum(
+                "bthk,btkhd->bthd",
+                c_probs,
+                cv,
+                preferred_element_type=jnp.float32,
+            )
+            .astype(self.dtype)
+            .reshape(b, t, d)
+        )
         x = x + self.cross_o(c_out)
 
         # 2. Local causal self-attention over bytes
@@ -311,6 +331,8 @@ class LocalDecoderBlock(nnx.Module):
             strict_causal=False,
             valid_mask=valid_mask,
             use_remat=self.use_remat,
+            attention_impl=self.attention_impl,
+            assume_right_padded=True,
         )
         x = x + self.o_proj(attn.reshape(b, t, d))
 

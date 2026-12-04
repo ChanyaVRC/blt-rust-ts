@@ -26,6 +26,7 @@ class EntropyModelConfig:
     dtype: str = "bf16"
     param_dtype: str = "fp32"
     use_remat: bool = True
+    attention_impl: str = "auto"
 
     def __post_init__(self) -> None:
         if self.d_model % self.num_heads != 0:
@@ -78,6 +79,7 @@ class LocalCodecConfig:
     dtype: str = "bf16"
     param_dtype: str = "fp32"
     use_remat: bool = True
+    attention_impl: str = "auto"
 
 
 @dataclasses.dataclass
@@ -120,6 +122,7 @@ class GlobalTrunkConfig:
     dtype: str = "bf16"
     param_dtype: str = "fp32"
     use_remat: bool = True
+    attention_impl: str = "auto"
     loom: LoomHyperParams = dataclasses.field(default_factory=LoomHyperParams)
 
     @property
@@ -162,6 +165,12 @@ class OptimConfig:
     decay_steps: int = 4500
     min_lr_ratio: float = 0.1
     decay_type: Literal["cosine", "sqrt"] = "cosine"
+    use_dynamic_loss_scale: bool = False
+    loss_scale_init: float = 32768.0
+    loss_scale_factor: float = 2.0
+    loss_scale_period: int = 200
+    loss_scale_min: float = 1.0
+    loss_scale_max: float = 16777216.0
 
 
 @dataclasses.dataclass

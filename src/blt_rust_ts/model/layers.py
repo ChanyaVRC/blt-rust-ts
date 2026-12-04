@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
-from typing import Any, TypeVar
+import re
+from collections.abc import Callable, Sequence
+from typing import Any, Literal, TypeVar
 
 import jax
 import jax.numpy as jnp
@@ -206,9 +207,18 @@ class SwiGLU(nnx.Module):
         gate = self.gate_proj(x)
         up = self.up_proj(x)
         if self.situ_beta1 > 0.0 and self.situ_beta2 > 0.0:
-            h = situ_gate(gate, self.situ_beta1) * situ_up(up, self.situ_beta2)
+            g_f = gate.astype(jnp.float32)
+            u_f = up.astype(jnp.float32)
+            h_f = (
+                self.situ_beta1
+                * jnp.tanh(g_f / self.situ_beta1)
+                * jax.nn.sigmoid(g_f)
+                * self.situ_beta2
+                * jnp.tanh(u_f / self.situ_beta2)
+            )
+            h = h_f.astype(self.dtype)
         else:
-            h = jax.nn.silu(gate.astype(jnp.float32)).astype(self.dtype) * up
+            h = (jax.nn.silu(gate.astype(jnp.float32)) * up.astype(jnp.float32)).astype(self.dtype)
         return self.down_proj(h)
 
 
@@ -255,6 +265,42 @@ def apply_rotary_embedding(
     return jnp.concatenate([y1, y2], axis=-1).astype(x.dtype)
 
 
+_SM80_PLUS_RE = re.compile(
+    r"\b(?:a100|a800|a40|a30|a10g?|l4|l40s?|h100|h200|h800|b100|b200|gb200|g4)\b"
+    r"|rtx\s*(?:30|40|50)\d*",
+    re.IGNORECASE,
+)
+_PRE_SM80_OR_NON_GPU_RE = re.compile(
+    r"\b(?:t4|p100|v100|k80|p40|p4|tpu|cpu)\b",
+    re.IGNORECASE,
+)
+
+
+def _device_kind_str(dev: Any) -> str:
+    if isinstance(dev, str):
+        return dev
+    return str(getattr(dev, "device_kind", dev))
+
+
+def detect_attention_impl(devices: Sequence[Any] | None = None) -> str:
+    """Select the safest fast attention implementation for the active accelerator.
+
+    NVIDIA cuDNN fused FlashAttention (`"cudnn"`) requires SM80+ GPUs (Ampere A100,
+    Ada L4, Hopper H100, Blackwell B100/G4, RTX 30/40/50). Turing SM75 (Tesla T4),
+    TPUs, and CPUs fall back to `"scan"` (which uses cuBLAS FP16 Tensor Cores on T4).
+    """
+    dev_list = list(jax.devices()) if devices is None else list(devices)
+    if not dev_list:
+        return "scan"
+    for dev in dev_list:
+        kind = _device_kind_str(dev)
+        if _PRE_SM80_OR_NON_GPU_RE.search(kind):
+            return "scan"
+        if not _SM80_PLUS_RE.search(kind):
+            return "scan"
+    return "cudnn"
+
+
 def chunked_causal_attention(
     query: Array,
     key: Array,
@@ -267,11 +313,16 @@ def chunked_causal_attention(
     scale: float | None = None,
     chunk_size: int = 512,
     use_remat: bool = False,
+    attention_impl: str = "auto",
+    assume_right_padded: bool = False,
 ) -> Array:
-    """Pure-JAX fixed-shape `lax.scan` causal (or strictly causal) attention for CPU/GPU/TPU XLA.
+    """Causal (or strictly causal) attention with device-aware dispatch and fixed-shape `lax.scan`.
 
-    Compiles to a single fixed-shape XLA loop regardless of sequence length,
-    avoiding Python-unrolled multi-shape checkpoint subgraphs during compilation.
+    On SM80+ NVIDIA GPUs (A100/L4/H100/etc.), `"auto"` (or explicit `"cudnn"`) dispatches
+    standard causal / sliding-window attention to fused `jax.nn.dot_product_attention(..., implementation="cudnn")`
+    when all safety preconditions are met, falling back cleanly to the pure-JAX `lax.scan`
+    implementation otherwise (including Tesla T4 SM75, TPU, CPU, strict causal, uneven QK/V dims,
+    or segment-masked inputs).
 
     Args:
         query: `[B, T, H, D_qk]`
@@ -286,13 +337,60 @@ def chunked_causal_attention(
         chunk_size: Query chunk size along sequence axis `T` (default 512).
         use_remat: If True, wrap the single `lax.scan` body with `jax.checkpoint` so only
             one chunk's softmax probabilities reside in HBM during backward.
+        attention_impl: One of `"auto"`, `"scan"`, `"cudnn"`, `"xla"`.
+        assume_right_padded: If True, `valid_mask` is guaranteed to be contiguous right-padding,
+            allowing causal `dot_product_attention` without key masking (valid queries only see
+            `s <= t`; padded query outputs are zeroed after attention).
     """
     b, seq_len, h, d_qk = query.shape
     d_v = value.shape[-1]
     if seq_len == 0:
         return jnp.zeros((b, 0, h, d_v), dtype=value.dtype)
 
+    impl = attention_impl.strip().lower()
+    if impl not in ("auto", "scan", "cudnn", "xla"):
+        raise ValueError(
+            f"Unsupported attention_impl: {attention_impl!r}; "
+            "expected one of 'auto', 'scan', 'cudnn', 'xla'"
+        )
+    resolved_impl = detect_attention_impl() if impl == "auto" else impl
+
     eff_scale = (1.0 / math.sqrt(d_qk)) if scale is None else scale
+
+    can_use_dpa_common = (
+        not strict_causal
+        and d_qk == d_v
+        and segment_ids is None
+        and (valid_mask is None or assume_right_padded)
+        and (window_size is None or window_size > 0)
+        and query.dtype == key.dtype == value.dtype
+    )
+    can_use_cudnn = (
+        resolved_impl == "cudnn"
+        and can_use_dpa_common
+        and query.dtype in (jnp.float16, jnp.bfloat16)
+        and jax.default_backend() == "gpu"
+    )
+    can_use_xla = resolved_impl == "xla" and can_use_dpa_common
+
+    if can_use_cudnn or can_use_xla:
+        local_win: tuple[int, int] | None = None
+        if window_size is not None and window_size < seq_len:
+            local_win = (int(window_size) - 1, 0)
+        dpa_impl: Literal["cudnn", "xla"] = "cudnn" if can_use_cudnn else "xla"
+        out = jax.nn.dot_product_attention(
+            query,
+            key,
+            value,
+            scale=eff_scale,
+            is_causal=True,
+            local_window_size=local_win,
+            implementation=dpa_impl,
+        )
+        if valid_mask is not None:
+            out = jnp.where(valid_mask[:, :, None, None], out, jnp.asarray(0.0, out.dtype))
+        return out
+
     q_scaled = (query.astype(jnp.float32) * eff_scale).astype(query.dtype)
 
     cs = min(max(1, int(chunk_size)), seq_len)
@@ -378,7 +476,12 @@ def chunked_causal_attention(
             probs = jax.nn.softmax(logits, axis=-1)
             has_valid = jnp.any(valid[:, None, :, :], axis=-1, keepdims=True)
             probs = jnp.where(has_valid, probs, zero_f32)
-            out_c = jnp.einsum("bhqs,bshd->bqhd", probs.astype(value.dtype), v_c)
+            out_c = jnp.einsum(
+                "bhqs,bshd->bqhd",
+                probs.astype(value.dtype),
+                v_c,
+                preferred_element_type=jnp.float32,
+            ).astype(value.dtype)
             return carry, out_c
 
         body_fn = jax.checkpoint(_window_scan_body) if use_remat else _window_scan_body
@@ -408,7 +511,12 @@ def chunked_causal_attention(
             probs = jax.nn.softmax(logits, axis=-1)
             has_valid = jnp.any(valid[:, None, :, :], axis=-1, keepdims=True)
             probs = jnp.where(has_valid, probs, zero_f32)
-            out_c = jnp.einsum("bhqs,bshd->bqhd", probs.astype(value.dtype), value)
+            out_c = jnp.einsum(
+                "bhqs,bshd->bqhd",
+                probs.astype(value.dtype),
+                value,
+                preferred_element_type=jnp.float32,
+            ).astype(value.dtype)
             return carry, out_c
 
         body_fn = jax.checkpoint(_full_scan_body) if use_remat else _full_scan_body

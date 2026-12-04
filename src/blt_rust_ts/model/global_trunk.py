@@ -111,8 +111,10 @@ class MShift(nnx.Module):
     ) -> Array:
         M_prev = jnp.concatenate([M[:, :1], M[:, :-1]], axis=1)
         logits = self.W_sg(x).astype(jnp.float32) + self.b_sg[...].astype(jnp.float32)
-        z = jax.nn.sigmoid(logits).astype(M.dtype)[..., None]  # [B, T, k, 1]
-        mixed = z * M_prev + (jnp.asarray(1.0, M.dtype) - z) * M
+        z = jax.nn.sigmoid(logits)[..., None]  # [B, T, k, 1]
+        mixed = (z * M_prev.astype(jnp.float32) + (1.0 - z) * M.astype(jnp.float32)).astype(
+            M.dtype
+        )
         valid = m_shift_valid_mask(
             (M.shape[0], M.shape[1]),
             patch_mask=patch_mask,
@@ -200,19 +202,20 @@ class MRead(nnx.Module):
         dyn_logits = self.W_rg(x).astype(jnp.float32) + self.b_rg[...].astype(jnp.float32)
         stat_logits = self.W_rg_bar(x).astype(jnp.float32) + self.b_rg_bar[...].astype(jnp.float32)
 
-        g = jax.nn.sigmoid(dyn_logits).astype(M.dtype)[..., None]  # [B, T, n, 1]
-        g_bar = ((1.1 / self.static_read_gate_init) * jax.nn.sigmoid(stat_logits)).astype(M.dtype)
+        g = jax.nn.sigmoid(dyn_logits)[..., None]  # [B, T, n, 1]
+        g_bar = (1.1 / self.static_read_gate_init) * jax.nn.sigmoid(stat_logits)
 
         qm_dyn = (
-            jnp.asarray(self.read_key_scale, M.dtype)
+            self.read_key_scale
             * g
-            * rms_norm_unit(qm_raw, self.read_key_eps).astype(M.dtype)
+            * rms_norm_unit(qm_raw, self.read_key_eps).astype(jnp.float32)
         )
-        qm_stat = self.q_bar[...].astype(M.dtype)[None, None, :, :] * g_bar[..., None]
+        qm_stat = self.q_bar[...].astype(jnp.float32)[None, None, :, :] * g_bar[..., None]
+        qm = (qm_dyn + qm_stat).astype(M.dtype)
 
         # Contraction over matrix slots k: [B, T, n, k] x [B, T, k, d] -> [B, T, n, d]
-        u = jnp.einsum("btnk,btkd->btnd", qm_dyn + qm_stat, M)
-        return (u.astype(jnp.float32) * scale.astype(jnp.float32)).astype(self.dtype)
+        u = jnp.einsum("btnk,btkd->btnd", qm, M, preferred_element_type=jnp.float32)
+        return (u * scale.astype(jnp.float32)).astype(self.dtype)
 
 
 class MWrite(nnx.Module):
@@ -262,10 +265,11 @@ class MWrite(nnx.Module):
         b, t, _, _ = o.shape
         km_raw = self.W_w2(xw).reshape(b, t, self.num_heads, self.d_k)
         wg_logits = self.W_wg(x).astype(jnp.float32) + self.b_wg[...].astype(jnp.float32)
-        km = rms_norm_unit(km_raw, self.write_eps) * jax.nn.sigmoid(wg_logits).astype(
-            self.dtype
-        )[..., None]
-        dM = jnp.einsum("btnk,btnd->btkd", km, o)
+        km = (
+            rms_norm_unit(km_raw, self.write_eps).astype(jnp.float32)
+            * jax.nn.sigmoid(wg_logits)[..., None]
+        ).astype(self.dtype)
+        dM = jnp.einsum("btnk,btnd->btkd", km, o, preferred_element_type=jnp.float32)
         return dM.astype(self.dtype)
 
 
@@ -501,8 +505,9 @@ class LoomMHA(nnx.Module):
             segment_ids=segment_ids,
             scale=self.attn_scale,
             use_remat=self.cfg.use_remat,
+            attention_impl=self.cfg.attention_impl,
         )
-        o = o_m + horiz  # [B, T, n, d]
+        o = (o_m.astype(jnp.float32) + horiz.astype(jnp.float32)).astype(self.dtype)  # [B, T, n, d]
         dx = self.W_o(o.reshape(b, t, d_model))
 
         if not self.write_M or self.W_w1 is None or self.m_write is None:
@@ -614,7 +619,9 @@ class LoomLayer(nnx.Module):
             o_ffn = self.ffn_m(h2).reshape(b, t, self.num_heads, self.head_dim)
             xw_f = jax.nn.gelu(self.ffn_W_w1(h2).astype(jnp.float32)).astype(self.dtype)
             dM_ffn = self.ffn_m_write(o_ffn, h2, xw_f)
-            M = (M + dM_attn + dM_ffn).astype(self.dtype)
+            M = (
+                M.astype(jnp.float32) + dM_attn.astype(jnp.float32) + dM_ffn.astype(jnp.float32)
+            ).astype(self.dtype)
             if patch_mask is not None:
                 M = jnp.where(patch_mask[:, :, None, None], M, jnp.asarray(0.0, self.dtype))
 
@@ -767,6 +774,8 @@ class StandardTransformerLayer(nnx.Module):
             valid_mask=patch_mask,
             segment_ids=segment_ids,
             use_remat=self.cfg.use_remat,
+            attention_impl=self.cfg.attention_impl,
+            assume_right_padded=True,
         )
         x = x + self.o_proj(attn.reshape(b, t, d))
         x = x + self.mlp(self.ln_2(x))

@@ -61,6 +61,7 @@ class _EntropyBlock(nnx.Module):
         self.rope_base = cfg.rope_base
         self.dtype = dtype
         self.use_remat = cfg.use_remat
+        self.attention_impl = cfg.attention_impl
 
         self.ln1 = RMSNorm(cfg.d_model, eps=cfg.norm_eps, dtype=dtype, param_dtype=param_dtype)
         self.q_proj = nnx.Linear(
@@ -100,6 +101,8 @@ class _EntropyBlock(nnx.Module):
             strict_causal=False,
             valid_mask=valid_mask,
             use_remat=self.use_remat,
+            attention_impl=self.attention_impl,
+            assume_right_padded=True,
         )
         x = x + self.o_proj(attn.reshape(b, t, d))
         x = x + self.mlp(self.ln2(x))
