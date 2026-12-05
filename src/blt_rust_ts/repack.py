@@ -1,0 +1,558 @@
+"""Phase 0 `.npz` weight I/O and GPU-accelerated entropy repacker for `.bltshard` v1 files.
+
+Provides:
+1. `save_params_npz` / `load_params_npz`:
+   Flat dot-separated `.npz` serialization compatible with Phase 0 exported weights
+   (`float16` for >=2D floating arrays, `float32` for 1D normalization/bias vectors),
+   strictly restored back into `template_params_pure` shapes and master dtypes (`fp32`).
+2. `write_bltshard` / `repack_sequence_from_entropies`:
+   Bit-exact BLT boundary repacking (13 control bytes, `H[t] > tau`,
+   `H[t] - H[t-1] > delta_tau`, `max_patch_len <= 16`, safe `max_patches` truncation)
+   and `.bltshard` v1 binary emission (`BLTSH01\\0` 32-byte header).
+3. `repack_bltshard_dir` & CLI (`python -m blt_rust_ts.repack`):
+   Streams `.bltshard` files through a JIT-compiled `ByteEntropyModel.compute_entropies`
+   pass (padded to static `batch_size` to avoid XLA recompilation) and writes repacked
+   `.bltshard` shards with identical filenames.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from flax import nnx
+
+from blt_rust_ts.bytes import _CONTROL_LUT, PAD_BYTE
+from blt_rust_ts.data_pipeline import (
+    _BLTSHARD_HEADER_STRUCT,
+    BLTSHARD_MAGIC,
+    BLTSHARD_VERSION,
+    BltShardReader,
+)
+from blt_rust_ts.model.config import EntropyModelConfig, load_train_config
+from blt_rust_ts.patcher import ByteEntropyModel
+
+Array = jax.Array
+
+
+def _key_entry_to_str(entry: Any) -> str:
+    if isinstance(entry, jax.tree_util.DictKey):
+        return str(entry.key)
+    if isinstance(entry, jax.tree_util.SequenceKey):
+        return str(entry.idx)
+    if isinstance(entry, jax.tree_util.GetAttrKey):
+        return str(entry.name)
+    return str(entry)
+
+
+def _path_to_flat_key(key_path: tuple[Any, ...]) -> str:
+    return ".".join(_key_entry_to_str(entry) for entry in key_path)
+
+
+def _as_pure_dict(params: dict[str, Any] | nnx.State) -> dict[str, Any]:
+    if isinstance(params, nnx.State):
+        return nnx.to_pure_dict(params)
+    return params
+
+
+def save_params_npz(
+    params_pure: dict[str, Any] | nnx.State,
+    path: str | Path,
+    *,
+    compress_2d_fp16: bool = True,
+    compressed: bool = True,
+) -> Path:
+    """Save a pure NNX parameter pytree as a flat dot-separated `.npz` archive.
+
+    By default (`compress_2d_fp16=True`), >=2D floating-point arrays are cast to
+    `float16` while 1D normalization/bias vectors are kept in `float32`, matching
+    the Phase 0 `entropy_30m_weights.npz` export format.
+    """
+    pure = _as_pure_dict(params_pure)
+    flat: dict[str, np.ndarray] = {}
+    for key_path, leaf in jax.tree_util.tree_leaves_with_path(pure):
+        flat_key = _path_to_flat_key(key_path)
+        if flat_key in flat:
+            raise ValueError(f"Duplicate flattened parameter key: {flat_key!r}")
+        arr = np.asarray(leaf)
+        if np.issubdtype(arr.dtype, np.floating):
+            if compress_2d_fp16 and arr.ndim >= 2:
+                arr = arr.astype(np.float16)
+            else:
+                arr = arr.astype(np.float32)
+        flat[flat_key] = arr
+
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    saver = np.savez_compressed if compressed else np.savez
+    with open(out_path, "wb") as f:
+        saver(f, **flat)
+    return out_path
+
+
+def load_params_npz(
+    path: str | Path,
+    template_params_pure: dict[str, Any] | nnx.State,
+) -> dict[str, Any]:
+    """Load flat dot-separated `.npz` weights strictly into `template_params_pure`.
+
+    Verifies exact key set equality and exact per-tensor shape matching, then casts
+    every loaded array to the corresponding template leaf dtype (e.g. `float32`
+    master weights).
+    """
+    template = _as_pure_dict(template_params_pure)
+    expected_leaves: dict[str, Any] = {}
+    for key_path, leaf in jax.tree_util.tree_leaves_with_path(template):
+        flat_key = _path_to_flat_key(key_path)
+        if flat_key in expected_leaves:
+            raise ValueError(f"Duplicate flattened template key: {flat_key!r}")
+        expected_leaves[flat_key] = leaf
+
+    npz_path = Path(path)
+    if not npz_path.is_file():
+        raise FileNotFoundError(f"Weights .npz file not found: {npz_path}")
+
+    with np.load(npz_path, allow_pickle=False) as npz:
+        actual_keys = set(npz.files)
+        expected_keys = set(expected_leaves.keys())
+        if actual_keys != expected_keys:
+            missing = sorted(expected_keys - actual_keys)
+            unexpected = sorted(actual_keys - expected_keys)
+            parts: list[str] = []
+            if missing:
+                parts.append(f"missing keys ({len(missing)}): {missing[:10]}")
+            if unexpected:
+                parts.append(f"unexpected keys ({len(unexpected)}): {unexpected[:10]}")
+            raise ValueError(f"Parameter key mismatch in {npz_path}: " + "; ".join(parts))
+
+        loaded_arrays: dict[str, np.ndarray] = {}
+        for key, template_leaf in expected_leaves.items():
+            arr = npz[key]
+            expected_shape = tuple(template_leaf.shape)
+            if tuple(arr.shape) != expected_shape:
+                raise ValueError(
+                    f"Shape mismatch for parameter {key!r} in {npz_path}: "
+                    f"expected {expected_shape}, got {tuple(arr.shape)}"
+                )
+            loaded_arrays[key] = arr
+
+    def _restore_leaf(key_path: tuple[Any, ...], template_leaf: Any) -> Array:
+        flat_key = _path_to_flat_key(key_path)
+        return jnp.asarray(loaded_arrays[flat_key], dtype=template_leaf.dtype)
+
+    return jax.tree_util.tree_map_with_path(_restore_leaf, template)
+
+
+def write_bltshard(
+    path: str | Path,
+    byte_ids: np.ndarray,
+    patch_ids: np.ndarray,
+    patch_mask: np.ndarray,
+    *,
+    max_patch_len: int = 16,
+    flags: int = 0,
+) -> Path:
+    """Write a `.bltshard` v1 binary file matching the `BLTSH01\\0` 32-byte header spec."""
+    b_arr = np.ascontiguousarray(byte_ids, dtype=np.uint8)
+    p_arr = np.ascontiguousarray(patch_ids, dtype=np.dtype("<u2"))
+    m_arr = np.ascontiguousarray(patch_mask, dtype=np.uint8)
+
+    if b_arr.ndim != 2 or p_arr.ndim != 2 or m_arr.ndim != 2:
+        raise ValueError(
+            f"Expected 2D arrays for byte_ids/patch_ids/patch_mask, got "
+            f"{b_arr.shape}, {p_arr.shape}, {m_arr.shape}"
+        )
+    num_samples, l_bytes = b_arr.shape
+    if p_arr.shape != (num_samples, l_bytes):
+        raise ValueError(
+            f"patch_ids shape {p_arr.shape} does not match byte_ids shape {b_arr.shape}"
+        )
+    if m_arr.shape[0] != num_samples:
+        raise ValueError(
+            f"patch_mask sample count {m_arr.shape[0]} does not match byte_ids ({num_samples})"
+        )
+    l_patches = m_arr.shape[1]
+    if l_bytes <= 0 or l_patches <= 0 or l_patches > 65535:
+        raise ValueError(f"Invalid .bltshard dimensions: l_bytes={l_bytes}, l_patches={l_patches}")
+    if not (1 <= max_patch_len <= 16):
+        raise ValueError(f"Invalid max_patch_len={max_patch_len} (must be in 1..=16)")
+
+    header_bytes = _BLTSHARD_HEADER_STRUCT.pack(
+        BLTSHARD_MAGIC,
+        BLTSHARD_VERSION,
+        int(num_samples),
+        int(l_bytes),
+        int(l_patches),
+        int(max_patch_len),
+        int(flags),
+    )
+
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_path, "wb") as f:
+        f.write(header_bytes)
+        f.write(b_arr.tobytes())
+        f.write(p_arr.tobytes())
+        f.write(m_arr.tobytes())
+    return out_path
+
+
+def repack_sequence_from_entropies(
+    byte_row: np.ndarray,
+    ent_row: np.ndarray,
+    *,
+    max_patches: int = 3072,
+    max_patch_len: int = 16,
+    tau: float = 2.6,
+    delta_tau: float = 1.5,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, int, int, int, bool]:
+    """Repack a single static-length byte row using per-byte entropies.
+
+    Produces arrays bit-for-bit identical to `patcher.pack_sequence`:
+      - Every reserved control byte (`0xC0, 0xC1, 0xF5..0xFF`) starts a new patch.
+      - Splits whenever `H[t] > tau` or `H[t] - H[t-1] > delta_tau`.
+      - Enforces strict `patch_len <= max_patch_len`.
+      - Safely truncates to `max_patches`, padding dropped tail bytes with `PAD_BYTE`.
+
+    Returns:
+        `(out_bytes_u8, out_patch_ids_u16, out_patch_mask_u8,
+          valid_bytes, num_patches, observed_max_patch_len, truncated)`
+    """
+    if max_patches <= 0 or max_patches > 65535:
+        raise ValueError(f"max_patches must be in 1..=65535, got {max_patches}")
+    if not (1 <= max_patch_len <= 16):
+        raise ValueError(f"max_patch_len must be in 1..=16, got {max_patch_len}")
+
+    b_in = np.asarray(byte_row, dtype=np.uint8)
+    l_bytes = int(b_in.shape[0])
+    h_in = np.asarray(ent_row, dtype=np.float32)
+    if h_in.ndim != 1 or h_in.shape[0] < l_bytes:
+        raise ValueError(f"ent_row must be 1D with length >= {l_bytes}, got {h_in.shape}")
+
+    out_bytes = np.full(l_bytes, PAD_BYTE, dtype=np.uint8)
+    out_patch_ids = np.zeros(l_bytes, dtype=np.dtype("<u2"))
+    out_patch_mask = np.zeros(max_patches, dtype=np.uint8)
+
+    pad_positions = np.flatnonzero(b_in == PAD_BYTE)
+    orig_n = int(pad_positions[0]) if pad_positions.size > 0 else l_bytes
+    if orig_n == 0:
+        return out_bytes, out_patch_ids, out_patch_mask, 0, 0, 0, False
+
+    b = b_in[:orig_n]
+    h64 = h_in[:orig_n].astype(np.float64, copy=False)
+
+    primary = np.empty(orig_n, dtype=np.bool_)
+    primary[0] = True
+    if orig_n > 1:
+        primary[1:] = (
+            _CONTROL_LUT[b[1:]]
+            | (h64[1:] > float(tau))
+            | ((h64[1:] - h64[:-1]) > float(delta_tau))
+        )
+
+    starts = np.flatnonzero(primary)
+    ends = np.empty_like(starts)
+    if starts.size > 1:
+        ends[:-1] = starts[1:]
+    ends[-1] = orig_n
+    run_lens = ends - starts
+
+    long_idx = np.flatnonzero(run_lens > max_patch_len)
+    if long_idx.size == 0:
+        all_starts = starts
+    else:
+        extra = [
+            np.arange(int(starts[i]) + max_patch_len, int(ends[i]), max_patch_len, dtype=np.int64)
+            for i in long_idx
+        ]
+        all_starts = np.sort(np.concatenate([starts, *extra]))
+
+    if all_starts.size > max_patches:
+        truncated = True
+        valid_n = int(all_starts[max_patches])
+        all_starts = all_starts[:max_patches]
+    else:
+        truncated = False
+        valid_n = orig_n
+
+    num_patches = int(all_starts.size)
+    patch_lens = np.empty(num_patches, dtype=np.int64)
+    if num_patches > 1:
+        patch_lens[:-1] = all_starts[1:] - all_starts[:-1]
+    patch_lens[-1] = valid_n - int(all_starts[-1])
+
+    out_bytes[:valid_n] = b[:valid_n]
+    out_patch_ids[:valid_n] = np.repeat(
+        np.arange(num_patches, dtype=np.dtype("<u2")),
+        patch_lens,
+    )
+    out_patch_mask[:num_patches] = 1
+    obs_max_len = int(patch_lens.max())
+    return out_bytes, out_patch_ids, out_patch_mask, valid_n, num_patches, obs_max_len, truncated
+
+
+def _count_control_violations(byte_ids: np.ndarray, patch_ids: np.ndarray, valid_n: int) -> int:
+    if valid_n <= 1:
+        return 0
+    is_ctrl = _CONTROL_LUT[byte_ids[1:valid_n]]
+    same_patch = patch_ids[1:valid_n] == patch_ids[: valid_n - 1]
+    return int(np.sum(is_ctrl & same_patch))
+
+
+def repack_bltshard_dir(
+    input_dir: str | Path,
+    output_dir: str | Path,
+    *,
+    entropy_model_cfg: EntropyModelConfig,
+    params_pure: dict[str, Any] | nnx.State,
+    tau: float = 2.6,
+    delta_tau: float = 1.5,
+    max_patch_len: int = 16,
+    max_patches: int = 3072,
+    batch_size: int = 8,
+) -> dict[str, Any]:
+    """Repack all `.bltshard` v1 files in `input_dir` using true 30M model entropies.
+
+    Runs JIT-compiled `ByteEntropyModel.compute_entropies(byte_ids, in_bits=False)`
+    with static `batch_size` padding to minimize XLA compilations, re-applies exact
+    BLT boundary rules, writes repacked `.bltshard` v1 files to `output_dir` with
+    identical filenames, and returns aggregate statistics.
+    """
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be positive, got {batch_size}")
+
+    in_path = Path(input_dir)
+    out_path = Path(output_dir)
+    if in_path.is_file() and in_path.suffix == ".bltshard":
+        shard_paths = [in_path]
+    else:
+        shard_paths = sorted(in_path.glob("*.bltshard"))
+    if not shard_paths:
+        raise FileNotFoundError(f"No *.bltshard files found in {in_path}")
+
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    pure = _as_pure_dict(params_pure)
+    model = ByteEntropyModel(entropy_model_cfg, rngs=nnx.Rngs(0))
+    graphdef, _, rest_state = nnx.split(model, nnx.Param, ...)
+
+    @jax.jit
+    def _compute_entropies(p_pure: dict[str, Any], byte_ids_b: Array) -> Array:
+        m = nnx.merge(graphdef, nnx.State(p_pure), rest_state)
+        return m.compute_entropies(byte_ids_b, in_bits=False)
+
+    total_samples = 0
+    total_bytes = 0
+    total_patches = 0
+    observed_max_patch_len = 0
+    truncated_seqs = 0
+    control_violations = 0
+
+    for shard_file in shard_paths:
+        with BltShardReader(shard_file, use_mmap=False) as reader:
+            n_samples = reader.num_samples
+            l_bytes = reader.l_bytes
+            flags = reader.header.flags
+            in_bytes = np.array(reader.byte_ids, dtype=np.uint8, copy=True)
+
+        out_bytes = np.full((n_samples, l_bytes), PAD_BYTE, dtype=np.uint8)
+        out_patch_ids = np.zeros((n_samples, l_bytes), dtype=np.dtype("<u2"))
+        out_patch_mask = np.zeros((n_samples, max_patches), dtype=np.uint8)
+
+        for start in range(0, n_samples, batch_size):
+            end = min(start + batch_size, n_samples)
+            actual_bs = end - start
+            chunk = in_bytes[start:end]
+            if actual_bs < batch_size:
+                padded = np.full((batch_size, l_bytes), PAD_BYTE, dtype=np.uint8)
+                padded[:actual_bs] = chunk
+                batch_jnp = jnp.asarray(padded, dtype=jnp.int32)
+            else:
+                batch_jnp = jnp.asarray(chunk, dtype=jnp.int32)
+
+            ent_np = np.asarray(_compute_entropies(pure, batch_jnp), dtype=np.float32)[:actual_bs]
+
+            for local_i in range(actual_bs):
+                row_idx = start + local_i
+                b_out, p_out, m_out, valid_n, n_patches, obs_max, is_trunc = (
+                    repack_sequence_from_entropies(
+                        chunk[local_i],
+                        ent_np[local_i],
+                        max_patches=max_patches,
+                        max_patch_len=max_patch_len,
+                        tau=tau,
+                        delta_tau=delta_tau,
+                    )
+                )
+                out_bytes[row_idx] = b_out
+                out_patch_ids[row_idx] = p_out
+                out_patch_mask[row_idx] = m_out
+
+                total_bytes += valid_n
+                total_patches += n_patches
+                if obs_max > observed_max_patch_len:
+                    observed_max_patch_len = obs_max
+                if is_trunc:
+                    truncated_seqs += 1
+                control_violations += _count_control_violations(b_out, p_out, valid_n)
+
+        total_samples += n_samples
+        write_bltshard(
+            out_path / shard_file.name,
+            out_bytes,
+            out_patch_ids,
+            out_patch_mask,
+            max_patch_len=max_patch_len,
+            flags=flags,
+        )
+
+    mean_patch_len = (float(total_bytes) / float(total_patches)) if total_patches > 0 else 0.0
+    truncated_seq_ratio = (
+        float(truncated_seqs) / float(total_samples) if total_samples > 0 else 0.0
+    )
+    return {
+        "shards": len(shard_paths),
+        "samples": total_samples,
+        "total_bytes": total_bytes,
+        "total_patches": total_patches,
+        "mean_patch_len": mean_patch_len,
+        "observed_max_patch_len": observed_max_patch_len,
+        "truncated_seq_ratio": truncated_seq_ratio,
+        "control_boundary_violations": control_violations,
+    }
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Repack `.bltshard` v1 files using a trained 30M ByteEntropyModel (.npz)."
+    )
+    parser.add_argument(
+        "--input-dir",
+        type=Path,
+        required=True,
+        help="Input directory containing `.bltshard` files (or a single `.bltshard` file).",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        required=True,
+        help="Output directory where repacked `.bltshard` files will be written.",
+    )
+    parser.add_argument(
+        "--weights",
+        type=Path,
+        required=True,
+        help="Path to Phase 0 `.npz` weights (e.g. entropy_30m_weights.npz).",
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=Path("configs/entropy_30m.yaml"),
+        help="Path to entropy model YAML config (default: configs/entropy_30m.yaml).",
+    )
+    parser.add_argument(
+        "--tau",
+        type=float,
+        default=None,
+        help="Override absolute entropy threshold tau in nats (default: from config).",
+    )
+    parser.add_argument(
+        "--delta-tau",
+        type=float,
+        default=None,
+        help="Override entropy jump threshold delta_tau in nats (default: from config).",
+    )
+    parser.add_argument(
+        "--max-patch-len",
+        type=int,
+        default=None,
+        help="Override max bytes per patch (default: from config, <= 16).",
+    )
+    parser.add_argument(
+        "--max-patches",
+        type=int,
+        default=None,
+        help="Override max patches per sequence (default: from config).",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=8,
+        help="Static inference batch size for ByteEntropyModel (default: 8).",
+    )
+    parser.add_argument(
+        "--dtype",
+        type=str,
+        choices=("bf16", "fp16", "fp32"),
+        default=None,
+        help="Optional compute dtype override for ByteEntropyModel.",
+    )
+    parser.add_argument(
+        "--attention-impl",
+        type=str,
+        choices=("auto", "scan", "cudnn", "xla"),
+        default=None,
+        help="Optional attention implementation override.",
+    )
+    parser.add_argument(
+        "--json-out",
+        type=Path,
+        default=None,
+        help="Optional path to write repacking statistics as JSON.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> dict[str, Any]:
+    args = parse_args(argv)
+    train_cfg = load_train_config(args.config)
+    entropy_cfg = train_cfg.entropy_model
+    if args.dtype is not None:
+        entropy_cfg.dtype = args.dtype
+    if args.attention_impl is not None:
+        entropy_cfg.attention_impl = args.attention_impl
+
+    tau = train_cfg.packer.entropy_threshold if args.tau is None else args.tau
+    delta_tau = train_cfg.packer.delta_threshold if args.delta_tau is None else args.delta_tau
+    max_patch_len = (
+        train_cfg.packer.max_patch_len if args.max_patch_len is None else args.max_patch_len
+    )
+    max_patches = train_cfg.packer.max_patches if args.max_patches is None else args.max_patches
+
+    abstract_model = nnx.eval_shape(lambda: ByteEntropyModel(entropy_cfg, rngs=nnx.Rngs(0)))
+    template_pure = nnx.to_pure_dict(nnx.state(abstract_model, nnx.Param))
+    params_pure = load_params_npz(args.weights, template_pure)
+
+    t0 = time.perf_counter()
+    stats = repack_bltshard_dir(
+        args.input_dir,
+        args.output_dir,
+        entropy_model_cfg=entropy_cfg,
+        params_pure=params_pure,
+        tau=tau,
+        delta_tau=delta_tau,
+        max_patch_len=max_patch_len,
+        max_patches=max_patches,
+        batch_size=args.batch_size,
+    )
+    elapsed_s = max(time.perf_counter() - t0, 1e-6)
+    stats_out = dict(stats)
+    stats_out["elapsed_s"] = round(elapsed_s, 3)
+    stats_out["bytes_per_s"] = round(stats["total_bytes"] / elapsed_s, 1)
+
+    if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(json.dumps(stats_out, indent=2), encoding="utf-8")
+
+    print(json.dumps(stats_out, indent=2), flush=True)
+    return stats_out
+
+
+if __name__ == "__main__":
+    main()

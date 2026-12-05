@@ -273,8 +273,8 @@ def pack_sequence(
     seq_len: int = 16384,
     max_patches: int = 3072,
     max_patch_len: int = 16,
-    entropy_threshold: float = 1.6,
-    delta_threshold: float = 0.8,
+    entropy_threshold: float = 2.6,
+    delta_threshold: float = 1.5,
 ) -> PackedSequence:
     """Pre-pack a byte sequence into fixed XLA-static shapes.
 

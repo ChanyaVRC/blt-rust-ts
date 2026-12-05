@@ -42,8 +42,9 @@ class StaticPackerConfig:
     seq_len: int = 16384
     max_patches: int = 3072
     max_patch_len: int = 16
-    entropy_threshold: float = 1.6
-    delta_threshold: float = 0.8
+    # Phase 0 calibrated (30M ByteEntropyModel, val_bpb=1.2122, mean_patch_len=5.60B, trunc=0%)
+    entropy_threshold: float = 2.6
+    delta_threshold: float = 1.5
 
 
 @dataclasses.dataclass
