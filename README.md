@@ -139,3 +139,34 @@ python -m blt_rust_ts.train \
   --checkpoint-dir gs://<bucket>/blt-rust-ts/checkpoints/smoke_150m \
   --resume latest
 ```
+
+## Autonomous Multi-Session GCS Relay Training (`scripts/gcs_relay.py`)
+
+For unattended multi-session Colab L4/T4/TPU relay training backed by Google Cloud Storage (`gs://<bucket>/...`), `data_pipeline.py` transparently caches `gs://` `.bltshard` files once onto local SSD (`BLT_SHARD_CACHE_DIR` or `<tempdir>/blt_shard_cache`) with atomic writes and native local `mmap`, while `train.py` supports `--session-steps`, `--init-weights` (skipped automatically once an Orbax checkpoint exists), and `--export-npz`:
+
+```bash
+# 1. Idempotently upload local shards or weights to GCS
+python scripts/gcs_relay.py upload-dir \
+  --local-dir /path/to/phase0 \
+  --gcs-uri gs://<bucket>/blt-rust-ts/shards/phase0
+
+# 2. Repack train/ and val/ splits once with the 30M entropy model and upload to GCS
+python scripts/gcs_relay.py repack-to-gcs \
+  --src-shards gs://<bucket>/blt-rust-ts/shards/phase0 \
+  --entropy-weights gs://<bucket>/blt-rust-ts/weights/entropy_30m_weights.npz \
+  --entropy-config configs/entropy_30m.yaml \
+  --dst-gcs-dir gs://<bucket>/blt-rust-ts/shards/phase1 \
+  --tau 2.6 --delta-tau 1.5
+
+# 3. Run one bounded relay leg (+ val BPB evaluation, ByteGenerator probes, JSON report)
+python scripts/gcs_relay.py train-leg \
+  --config configs/smoke_150m.yaml \
+  --train-shards gs://<bucket>/blt-rust-ts/shards/phase1/train \
+  --val-shards gs://<bucket>/blt-rust-ts/shards/phase1/val \
+  --ckpt-dir gs://<bucket>/blt-rust-ts/checkpoints/smoke_150m \
+  --init-weights gs://<bucket>/blt-rust-ts/weights/smoke_150m_init.npz \
+  --resume latest \
+  --session-steps 500 \
+  --export-npz gs://<bucket>/blt-rust-ts/weights/smoke_150m_latest.npz \
+  --report-gcs-dir gs://<bucket>/blt-rust-ts/reports/smoke_150m
+```

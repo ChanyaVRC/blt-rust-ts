@@ -20,9 +20,11 @@ import jax
 import jax.numpy as jnp
 import optax
 import orbax.checkpoint as ocp
+from etils import epath
 from flax import nnx
 
 from blt_rust_ts.data_pipeline import SyntheticPackedLoader, create_shard_loader
+from blt_rust_ts.gcs_io import ensure_local_file, is_gcs_uri
 from blt_rust_ts.model.blt import (
     BLTModel,
     compute_entropy_lm_loss,
@@ -32,6 +34,7 @@ from blt_rust_ts.model.config import TrainConfig, load_train_config
 from blt_rust_ts.model.layers import detect_attention_impl
 from blt_rust_ts.optim import build_optimizer
 from blt_rust_ts.patcher import ByteEntropyModel
+from blt_rust_ts.repack import load_params_npz, save_params_npz
 
 Array = jax.Array
 _T4_DEVICE_RE = re.compile(r"\bt4\b|tesla\s+t4", re.IGNORECASE)
@@ -63,10 +66,11 @@ def init_loss_scale_state(
     }
 
 
-def _resolve_checkpoint_dir(path: str | Path) -> str | Path:
-    s = str(path)
-    if s.startswith("gs://"):
-        return s.rstrip("/")
+def _resolve_checkpoint_dir(path: str | os.PathLike[str]) -> epath.Path | Path:
+    """Resolve local checkpoint dirs via `Path.resolve()` while keeping `gs://` URIs intact."""
+    s = os.fspath(path)
+    if is_gcs_uri(s):
+        return epath.Path(s.rstrip("/"))
     p = Path(s).resolve()
     p.mkdir(parents=True, exist_ok=True)
     return p
@@ -77,7 +81,7 @@ class OrbaxCheckpointer:
 
     def __init__(
         self,
-        checkpoint_dir: str | Path,
+        checkpoint_dir: str | os.PathLike[str],
         *,
         max_to_keep: int = 3,
         enable_async: bool = True,
@@ -417,10 +421,16 @@ def run_training(
     resume: str = "latest",
     synthetic_data: bool = False,
     enable_async_checkpointing: bool = True,
+    init_weights: str | Path | None = None,
+    session_steps: int | None = None,
+    export_npz: str | Path | None = None,
+    shard_cache_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Execute the training loop and return final state & metric history."""
     if cfg.grad_accum_steps < 1:
         raise ValueError(f"cfg.grad_accum_steps must be >= 1, got {cfg.grad_accum_steps}")
+    if session_steps is not None and session_steps < 0:
+        raise ValueError(f"session_steps must be >= 0, got {session_steps}")
 
     model = build_model(cfg)
     graphdef, params_state, rest_state = nnx.split(model, nnx.Param, ...)
@@ -462,7 +472,13 @@ def run_training(
     if synthetic_data or not cfg.shard_dir:
         loader: Any = SyntheticPackedLoader(cfg.batch_size, cfg.packer, seed=cfg.seed)
     else:
-        loader = create_shard_loader(cfg.shard_dir, cfg.batch_size, shuffle=True, seed=cfg.seed)
+        loader = create_shard_loader(
+            cfg.shard_dir,
+            cfg.batch_size,
+            shuffle=True,
+            seed=cfg.seed,
+            cache_dir=shard_cache_dir,
+        )
 
     checkpointer = OrbaxCheckpointer(
         cfg.checkpoint_dir,
@@ -471,6 +487,7 @@ def run_training(
     )
 
     start_step = 0
+    restored_from_ckpt = False
     if resume and resume.lower() != "none":
         target_step = None if resume.lower() == "latest" else int(resume)
         restored = checkpointer.restore(
@@ -480,6 +497,7 @@ def run_training(
             return_loss_scale=True,
         )
         if restored is not None:
+            restored_from_ckpt = True
             start_step, params_pure, opt_state, data_state, restored_ls = restored
             if data_state:
                 loader.set_state(data_state)
@@ -493,6 +511,19 @@ def run_training(
                 f"[resume] Restored checkpoint at step={start_step} (data={data_state}{ls_msg})",
                 flush=True,
             )
+
+    if init_weights is not None:
+        if restored_from_ckpt:
+            print(
+                f"[resume] Skipping --init-weights ({init_weights}) because Orbax checkpoint "
+                f"at step={start_step} was restored.",
+                flush=True,
+            )
+        else:
+            local_weights = ensure_local_file(init_weights, cache_dir=shard_cache_dir)
+            params_pure = load_params_npz(local_weights, params_pure)
+            opt_state = tx.init(params_pure)
+            print(f"[init-weights] Loaded initial weights from {init_weights}", flush=True)
 
     train_step = make_train_step(
         graphdef,
@@ -513,15 +544,26 @@ def run_training(
     history: list[dict[str, float]] = []
     step = start_step
     seq_bytes_per_step = float(eff_batch * cfg.packer.seq_len)
+    session_end_step = (
+        cfg.max_steps
+        if session_steps is None
+        else min(cfg.max_steps, start_step + int(session_steps))
+    )
+    last_saved_step: int | None = None
 
     if start_step >= cfg.max_steps:
         print(
             f"[resume] Checkpoint step={start_step} already >= max_steps={cfg.max_steps}; nothing to run.",
             flush=True,
         )
+    elif session_end_step <= start_step:
+        print(
+            f"[session] session_steps={session_steps} at step={start_step}; nothing to run.",
+            flush=True,
+        )
 
     try:
-        while step < cfg.max_steps:
+        while step < session_end_step:
             step_t0 = time.perf_counter()
             batch = _next_step_batch(loader, cfg.grad_accum_steps)
             if cfg.optim.use_dynamic_loss_scale:
@@ -565,7 +607,7 @@ def run_training(
             if (
                 step == start_step + 1
                 or step % max(cfg.log_every, 1) == 0
-                or step == cfg.max_steps
+                or step == session_end_step
             ):
                 print(
                     f"step={step:6d}/{cfg.max_steps} | loss={loss_val:.4f} | bpb={bpb_val:.4f} "
@@ -575,7 +617,7 @@ def run_training(
                 )
 
             if cfg.checkpoint_every > 0 and (
-                step % cfg.checkpoint_every == 0 or step == cfg.max_steps
+                step % cfg.checkpoint_every == 0 or step == session_end_step
             ):
                 checkpointer.save(
                     step,
@@ -583,20 +625,45 @@ def run_training(
                     opt_state=opt_state,
                     data_state=loader.get_state(),
                     loss_scale_state=loss_scale_state,
-                    wait=(step == cfg.max_steps),
+                    wait=(step == session_end_step),
                 )
+                last_saved_step = step
+
+        # Guarantee a final checkpoint whenever at least 1 step executed in this session.
+        if step > start_step and last_saved_step != step:
+            checkpointer.save(
+                step,
+                params_pure=params_pure,
+                opt_state=opt_state,
+                data_state=loader.get_state(),
+                loss_scale_state=loss_scale_state,
+                wait=True,
+            )
+            last_saved_step = step
     finally:
         checkpointer.close()
         if hasattr(loader, "close"):
             loader.close()
 
+    exported_path: str | None = None
+    if export_npz is not None:
+        saved_npz = save_params_npz(params_pure, export_npz, compress_2d_fp16=True)
+        exported_path = os.fspath(saved_npz)
+        print(
+            f"[export] Exported fp16 .npz weights at step={step} to {exported_path}",
+            flush=True,
+        )
+
     return {
+        "start_step": start_step,
         "step": step,
+        "steps_executed": step - start_step,
         "params": params_pure,
         "opt_state": opt_state,
         "data_state": loader.get_state(),
         "loss_scale_state": loss_scale_state,
         "history": history,
+        "exported_npz": exported_path,
     }
 
 
@@ -611,15 +678,46 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--checkpoint-dir",
+        "--ckpt-dir",
+        dest="checkpoint_dir",
         type=str,
         default=None,
         help="Override checkpoint directory (local path or gs:// bucket path).",
     )
     parser.add_argument(
         "--shard-dir",
+        "--train-shards",
+        dest="shard_dir",
         type=str,
         default=None,
         help="Override packed shard directory (local path or gs:// bucket path).",
+    )
+    parser.add_argument(
+        "--shard-cache-dir",
+        type=str,
+        default=None,
+        help="Local SSD cache directory for downloaded gs:// shards and weights.",
+    )
+    parser.add_argument(
+        "--init-weights",
+        type=str,
+        default=None,
+        help=(
+            "Optional .npz weights (local path or gs:// URI) used to initialize model "
+            "parameters when no Orbax checkpoint is restored."
+        ),
+    )
+    parser.add_argument(
+        "--session-steps",
+        type=int,
+        default=None,
+        help="Maximum optimizer steps to run in this session before checkpointing and exiting.",
+    )
+    parser.add_argument(
+        "--export-npz",
+        type=str,
+        default=None,
+        help="Optional local path or gs:// URI to export fp16 .npz weights after the session.",
     )
     parser.add_argument("--max-steps", type=int, default=None, help="Override max training steps.")
     parser.add_argument("--batch-size", type=int, default=None, help="Override micro-batch size.")
@@ -715,7 +813,15 @@ def run_from_args(argv: list[str] | None = None) -> dict[str, Any]:
     apply_cli_overrides(cfg, args)
 
     os.environ.setdefault("JAX_PLATFORMS", "")
-    return run_training(cfg, resume=args.resume, synthetic_data=args.synthetic_data)
+    return run_training(
+        cfg,
+        resume=args.resume,
+        synthetic_data=args.synthetic_data,
+        init_weights=args.init_weights,
+        session_steps=args.session_steps,
+        export_npz=args.export_npz,
+        shard_cache_dir=args.shard_cache_dir,
+    )
 
 
 def main(argv: list[str] | None = None) -> None:

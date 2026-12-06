@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -34,7 +36,9 @@ from blt_rust_ts.data_pipeline import (
     BLTSHARD_MAGIC,
     BLTSHARD_VERSION,
     BltShardReader,
+    _discover_bltshard_paths,
 )
+from blt_rust_ts.gcs_io import ensure_local_file, is_gcs_uri, upload_file, uri_basename
 from blt_rust_ts.model.config import EntropyModelConfig, load_train_config
 from blt_rust_ts.patcher import ByteEntropyModel
 
@@ -67,8 +71,8 @@ def save_params_npz(
     *,
     compress_2d_fp16: bool = True,
     compressed: bool = True,
-) -> Path:
-    """Save a pure NNX parameter pytree as a flat dot-separated `.npz` archive.
+) -> Path | str:
+    """Save a pure NNX parameter pytree as a flat dot-separated `.npz` archive (local or `gs://`).
 
     By default (`compress_2d_fp16=True`), >=2D floating-point arrays are cast to
     `float16` while 1D normalization/bias vectors are kept in `float32`, matching
@@ -88,9 +92,18 @@ def save_params_npz(
                 arr = arr.astype(np.float32)
         flat[flat_key] = arr
 
-    out_path = Path(path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
     saver = np.savez_compressed if compressed else np.savez
+    raw_path = os.fspath(path)
+    if is_gcs_uri(raw_path):
+        with tempfile.TemporaryDirectory(prefix="blt_npz_export_") as tmp_dir:
+            tmp_file = Path(tmp_dir) / (uri_basename(raw_path) or "weights.npz")
+            with open(tmp_file, "wb") as f:
+                saver(f, **flat)
+            upload_file(tmp_file, raw_path, overwrite=True)
+        return raw_path
+
+    out_path = Path(raw_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     with open(out_path, "wb") as f:
         saver(f, **flat)
     return out_path
@@ -99,8 +112,10 @@ def save_params_npz(
 def load_params_npz(
     path: str | Path,
     template_params_pure: dict[str, Any] | nnx.State,
+    *,
+    cache_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Load flat dot-separated `.npz` weights strictly into `template_params_pure`.
+    """Load flat dot-separated `.npz` weights (local or `gs://`) strictly into `template_params_pure`.
 
     Verifies exact key set equality and exact per-tensor shape matching, then casts
     every loaded array to the corresponding template leaf dtype (e.g. `float32`
@@ -114,7 +129,7 @@ def load_params_npz(
             raise ValueError(f"Duplicate flattened template key: {flat_key!r}")
         expected_leaves[flat_key] = leaf
 
-    npz_path = Path(path)
+    npz_path = ensure_local_file(path, cache_dir=cache_dir) if is_gcs_uri(path) else Path(path)
     if not npz_path.is_file():
         raise FileNotFoundError(f"Weights .npz file not found: {npz_path}")
 
@@ -316,8 +331,9 @@ def repack_bltshard_dir(
     max_patch_len: int = 16,
     max_patches: int = 3072,
     batch_size: int = 8,
+    cache_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Repack all `.bltshard` v1 files in `input_dir` using true 30M model entropies.
+    """Repack all `.bltshard` v1 files in `input_dir` (local or `gs://`) using true 30M model entropies.
 
     Runs JIT-compiled `ByteEntropyModel.compute_entropies(byte_ids, in_bits=False)`
     with static `batch_size` padding to minimize XLA compilations, re-applies exact
@@ -327,14 +343,11 @@ def repack_bltshard_dir(
     if batch_size <= 0:
         raise ValueError(f"batch_size must be positive, got {batch_size}")
 
-    in_path = Path(input_dir)
+    in_str = os.fspath(input_dir)
     out_path = Path(output_dir)
-    if in_path.is_file() and in_path.suffix == ".bltshard":
-        shard_paths = [in_path]
-    else:
-        shard_paths = sorted(in_path.glob("*.bltshard"))
-    if not shard_paths:
-        raise FileNotFoundError(f"No *.bltshard files found in {in_path}")
+    shard_uris = _discover_bltshard_paths(in_str)
+    if not shard_uris:
+        raise FileNotFoundError(f"No *.bltshard files found in {in_str}")
 
     out_path.mkdir(parents=True, exist_ok=True)
 
@@ -353,9 +366,10 @@ def repack_bltshard_dir(
     observed_max_patch_len = 0
     truncated_seqs = 0
     control_violations = 0
+    written_names: list[str] = []
 
-    for shard_file in shard_paths:
-        with BltShardReader(shard_file, use_mmap=False) as reader:
+    for shard_uri in shard_uris:
+        with BltShardReader(shard_uri, use_mmap=False, cache_dir=cache_dir) as reader:
             n_samples = reader.num_samples
             l_bytes = reader.l_bytes
             flags = reader.header.flags
@@ -403,8 +417,10 @@ def repack_bltshard_dir(
                 control_violations += _count_control_violations(b_out, p_out, valid_n)
 
         total_samples += n_samples
+        shard_name = uri_basename(shard_uri)
+        written_names.append(shard_name)
         write_bltshard(
-            out_path / shard_file.name,
+            out_path / shard_name,
             out_bytes,
             out_patch_ids,
             out_patch_mask,
@@ -417,7 +433,8 @@ def repack_bltshard_dir(
         float(truncated_seqs) / float(total_samples) if total_samples > 0 else 0.0
     )
     return {
-        "shards": len(shard_paths),
+        "shards": len(shard_uris),
+        "shard_names": written_names,
         "samples": total_samples,
         "total_bytes": total_bytes,
         "total_patches": total_patches,
@@ -434,9 +451,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--input-dir",
-        type=Path,
+        type=str,
         required=True,
-        help="Input directory containing `.bltshard` files (or a single `.bltshard` file).",
+        help="Input directory or `.bltshard` file (local path or gs:// URI).",
     )
     parser.add_argument(
         "--output-dir",
@@ -446,9 +463,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--weights",
-        type=Path,
+        type=str,
         required=True,
-        help="Path to Phase 0 `.npz` weights (e.g. entropy_30m_weights.npz).",
+        help="Path or gs:// URI to Phase 0 `.npz` weights (e.g. entropy_30m_weights.npz).",
     )
     parser.add_argument(
         "--config",

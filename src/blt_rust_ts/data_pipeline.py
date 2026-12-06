@@ -28,6 +28,15 @@ from blt_rust_ts.bytes import (
     format_file,
     format_fim,
 )
+from blt_rust_ts.gcs_io import (
+    ensure_local_file,
+    is_gcs_uri,
+    join_uri,
+    list_uris,
+    read_bytes,
+    uri_exists,
+    write_bytes,
+)
 from blt_rust_ts.patcher import (
     PackedBatch,
     StaticPackerConfig,
@@ -215,19 +224,8 @@ def make_diff_sample(
     return format_diff(old_code, new_code, file_path=file_path, diag=diag, add_bos_eos=True)
 
 
-def _open_file(path: str, mode: str):
-    """Open local or `gs://` paths transparently (uses fsspec/gcsfs for GCS)."""
-    if path.startswith("gs://"):
-        import fsspec  # type: ignore[import-untyped]
-
-        return fsspec.open(path, mode)
-    return open(path, mode)
-
-
 def _join_uri(base: str, name: str) -> str:
-    if base.startswith("gs://"):
-        return base.rstrip("/") + "/" + name.lstrip("/")
-    return str(Path(base) / name)
+    return join_uri(base, name)
 
 
 def write_packed_shard(
@@ -236,11 +234,11 @@ def write_packed_shard(
     batch: PackedBatch,
 ) -> str:
     """Write a `PackedBatch` to a compressed `.npz` shard file."""
-    base = str(output_dir)
-    if not base.startswith("gs://"):
+    base = os.fspath(output_dir)
+    if not is_gcs_uri(base):
         os.makedirs(base, exist_ok=True)
     shard_name = f"shard_{shard_index:06d}.npz"
-    shard_path = _join_uri(base, shard_name)
+    shard_path = join_uri(base, shard_name)
     pbi = batch.patch_byte_indices
     pbm = batch.patch_byte_mask
     if pbi is None or pbm is None:
@@ -256,33 +254,33 @@ def write_packed_shard(
         patch_byte_indices=pbi.astype(np.int32),
         patch_byte_mask=pbm.astype(np.bool_),
     )
-    buf.seek(0)
-    with _open_file(shard_path, "wb") as f:
-        f.write(buf.read())
-    return shard_path
+    return write_bytes(shard_path, buf.getvalue())
 
 
-def write_shard_manifest(output_dir: str | Path, shard_names: Sequence[str], metadata: dict[str, Any]) -> str:
+def write_shard_manifest(
+    output_dir: str | Path, shard_names: Sequence[str], metadata: dict[str, Any]
+) -> str:
     """Write a shard manifest JSON listing shard files and packing metadata."""
-    base = str(output_dir)
-    if not base.startswith("gs://"):
+    base = os.fspath(output_dir)
+    if not is_gcs_uri(base):
         os.makedirs(base, exist_ok=True)
-    manifest_path = _join_uri(base, "manifest.json")
+    manifest_path = join_uri(base, "manifest.json")
     payload = {
         "shards": list(shard_names),
         "metadata": metadata,
     }
     raw = json.dumps(payload, indent=2).encode("utf-8")
-    with _open_file(manifest_path, "wb") as f:
-        f.write(raw)
-    return manifest_path
+    return write_bytes(manifest_path, raw)
 
 
-def read_packed_shard(shard_path: str | Path) -> PackedBatch:
-    """Read a packed `.npz` shard from local disk or GCS."""
-    with _open_file(str(shard_path), "rb") as f:
-        data = io.BytesIO(f.read())
-    with np.load(data) as npz:
+def read_packed_shard(
+    shard_path: str | Path,
+    *,
+    cache_dir: str | Path | None = None,
+) -> PackedBatch:
+    """Read a packed `.npz` shard from local disk or GCS (cached locally if `gs://`)."""
+    local_path = ensure_local_file(shard_path, cache_dir=cache_dir)
+    with np.load(local_path) as npz:
         return PackedBatch(
             byte_ids=npz["byte_ids"].astype(np.int32),
             patch_ids=npz["patch_ids"].astype(np.int32),
@@ -308,23 +306,31 @@ class ResumableShardLoader:
         shuffle: bool = False,
         seed: int = 42,
         use_grain_if_available: bool = True,
+        cache_dir: str | Path | None = None,
     ):
-        self.shard_dir = str(shard_dir)
+        self.shard_dir = os.fspath(shard_dir)
         self.batch_size = batch_size
         self.shuffle = shuffle
         self.seed = seed
         self.use_grain = use_grain_if_available and has_grain()
+        self.cache_dir = cache_dir
 
-        manifest_path = _join_uri(self.shard_dir, "manifest.json")
+        manifest_path = join_uri(self.shard_dir, "manifest.json")
         self.shard_paths: list[str] = []
-        if not self.shard_dir.startswith("gs://") and Path(manifest_path).exists():
+        if is_gcs_uri(self.shard_dir):
+            if uri_exists(manifest_path):
+                manifest = json.loads(read_bytes(manifest_path).decode("utf-8"))
+                self.shard_paths = [
+                    join_uri(self.shard_dir, s) for s in manifest.get("shards", []) if s.endswith(".npz")
+                ]
+            if not self.shard_paths:
+                self.shard_paths = list_uris(self.shard_dir, suffix=".npz", recursive=False)
+        elif Path(manifest_path).is_file():
             with open(manifest_path, "r", encoding="utf-8") as f:
                 manifest = json.load(f)
-            self.shard_paths = [_join_uri(self.shard_dir, s) for s in manifest["shards"]]
-        elif self.shard_dir.startswith("gs://"):
-            with _open_file(manifest_path, "rb") as f:
-                manifest = json.loads(f.read().decode("utf-8"))
-            self.shard_paths = [_join_uri(self.shard_dir, s) for s in manifest["shards"]]
+            self.shard_paths = [
+                join_uri(self.shard_dir, s) for s in manifest.get("shards", []) if s.endswith(".npz")
+            ]
         else:
             self.shard_paths = sorted(str(p) for p in Path(self.shard_dir).glob("shard_*.npz"))
 
@@ -347,7 +353,9 @@ class ResumableShardLoader:
 
     def _load_shard(self, physical_idx: int) -> PackedBatch:
         if self._cached_shard_idx != physical_idx or self._cached_shard is None:
-            self._cached_shard = read_packed_shard(self.shard_paths[physical_idx])
+            self._cached_shard = read_packed_shard(
+                self.shard_paths[physical_idx], cache_dir=self.cache_dir
+            )
             self._cached_shard_idx = physical_idx
         return self._cached_shard
 
@@ -578,7 +586,11 @@ class BltShardHeader:
 
 
 class BltShardReader:
-    """Zero-copy reader for Rust-generated `.bltshard` binary files (local mmap or `gs://`).
+    """Zero-copy reader for Rust-generated `.bltshard` binary files (local mmap or cached `gs://`).
+
+    When given a `gs://` URI, the shard is downloaded once to local SSD (`cache_dir`,
+    defaulting to `BLT_SHARD_CACHE_DIR` or `<tempdir>/blt_shard_cache`) using an
+    atomic write (`<name>.tmp` -> `os.replace`) and opened via native local `mmap`.
 
     Exposes contiguous NumPy views directly over the mapped/buffered binary payload:
       - `byte_ids`:   `[N, L_bytes]` (`uint8`)
@@ -586,8 +598,20 @@ class BltShardReader:
       - `patch_mask`: `[N, L_patches]` (`uint8`, `0` or `1`)
     """
 
-    def __init__(self, path: str | Path, *, use_mmap: bool = True):
-        self.path = str(path)
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        use_mmap: bool = True,
+        cache_dir: str | Path | None = None,
+    ):
+        self.path = os.fspath(path)
+        self.cache_dir = cache_dir
+        self.local_path: Path = (
+            ensure_local_file(self.path, cache_dir=cache_dir)
+            if is_gcs_uri(self.path)
+            else Path(self.path)
+        )
         self._file: Any = None
         self._mmap: mmap.mmap | None = None
         self._raw_buf: bytes | None = None
@@ -596,14 +620,13 @@ class BltShardReader:
         self._patch_mask: np.ndarray | None = None
         self._closed: bool = False
 
-        if self.path.startswith("gs://") or not use_mmap:
-            with _open_file(self.path, "rb") as f:
-                raw = f.read()
+        if not use_mmap:
+            raw = self.local_path.read_bytes()
             self._raw_buf = raw
             backing: bytes | mmap.mmap = raw
             total_len = len(raw)
         else:
-            f = open(self.path, "rb")
+            f = open(self.local_path, "rb")
             try:
                 total_len = os.fstat(f.fileno()).st_size
                 if total_len < BLTSHARD_HEADER_SIZE:
@@ -796,44 +819,40 @@ class BltShardReader:
 
 def _discover_bltshard_paths(shard_dir: str) -> list[str]:
     """Discover `.bltshard` file(s) from a single path, directory, or manifest on local/GCS."""
-    if shard_dir.endswith(".bltshard"):
-        if not shard_dir.startswith("gs://") and not Path(shard_dir).is_file():
-            raise FileNotFoundError(f".bltshard file not found: {shard_dir}")
-        return [shard_dir]
+    raw = shard_dir.rstrip("/") if is_gcs_uri(shard_dir) else shard_dir
+    if raw.endswith(".bltshard"):
+        if not is_gcs_uri(raw) and not Path(raw).is_file():
+            raise FileNotFoundError(f".bltshard file not found: {raw}")
+        return [raw]
 
-    manifest_path = _join_uri(shard_dir, "manifest.json")
-    if shard_dir.startswith("gs://"):
-        import fsspec  # type: ignore[import-untyped]
-
-        fs = fsspec.filesystem("gcs")
-        if fs.exists(manifest_path):
-            with _open_file(manifest_path, "rb") as f:
-                manifest = json.loads(f.read().decode("utf-8"))
+    manifest_path = join_uri(raw, "manifest.json")
+    if is_gcs_uri(raw):
+        if uri_exists(manifest_path):
+            manifest = json.loads(read_bytes(manifest_path).decode("utf-8"))
             shards = [
-                _join_uri(shard_dir, s) for s in manifest.get("shards", []) if s.endswith(".bltshard")
+                join_uri(raw, s) for s in manifest.get("shards", []) if s.endswith(".bltshard")
             ]
             if shards:
                 return shards
-        pattern = shard_dir.rstrip("/") + "/*.bltshard"
-        found = sorted(fs.glob(pattern))
-        return [p if p.startswith("gs://") else f"gs://{p}" for p in found]
+        return list_uris(raw, suffix=".bltshard", recursive=False)
 
     if Path(manifest_path).is_file():
         with open(manifest_path, "r", encoding="utf-8") as f:
             manifest = json.load(f)
         shards = [
-            _join_uri(shard_dir, s) for s in manifest.get("shards", []) if s.endswith(".bltshard")
+            join_uri(raw, s) for s in manifest.get("shards", []) if s.endswith(".bltshard")
         ]
         if shards:
             return shards
 
-    return sorted(str(p) for p in Path(shard_dir).glob("*.bltshard"))
+    return sorted(str(p) for p in Path(raw).glob("*.bltshard"))
 
 
 class ResumableBltShardDataset:
     """Deterministic, cursor-resumable dataset streaming Rust-generated `.bltshard` files.
 
-    Supports both local memory-mapped shards and `gs://` shards via `gcsfs`/`fsspec`,
+    Supports both local memory-mapped shards and `gs://` shards (transparently cached
+    once to local SSD via `gcs_io.ensure_local_file` and opened with native `mmap`),
     preserving exact `(epoch, shard_idx, sample_idx, batches_yielded)` cursor state
     for Orbax `--resume latest` checkpointing.
     """
@@ -847,13 +866,15 @@ class ResumableBltShardDataset:
         seed: int = 42,
         derive_gather: bool = False,
         use_mmap: bool = True,
+        cache_dir: str | Path | None = None,
     ):
-        self.shard_dir = str(shard_dir)
+        self.shard_dir = os.fspath(shard_dir)
         self.batch_size = batch_size
         self.shuffle = shuffle
         self.seed = seed
         self.derive_gather = derive_gather
         self.use_mmap = use_mmap
+        self.cache_dir = cache_dir
 
         self.shard_paths = _discover_bltshard_paths(self.shard_dir)
         if not self.shard_paths:
@@ -879,7 +900,9 @@ class ResumableBltShardDataset:
                 self._cached_reader.close()
                 self._cached_reader = None
             self._cached_reader = BltShardReader(
-                self.shard_paths[physical_idx], use_mmap=self.use_mmap
+                self.shard_paths[physical_idx],
+                use_mmap=self.use_mmap,
+                cache_dir=self.cache_dir,
             )
             self._cached_shard_idx = physical_idx
         return self._cached_reader
@@ -987,9 +1010,10 @@ def create_shard_loader(
     shuffle: bool = False,
     seed: int = 42,
     derive_gather: bool = False,
+    cache_dir: str | Path | None = None,
 ) -> ResumableBltShardDataset | ResumableShardLoader:
     """Create a resumable loader, preferring Rust `.bltshard` shards and falling back to `.npz`."""
-    path_str = str(shard_dir)
+    path_str = os.fspath(shard_dir)
     blt_paths = _discover_bltshard_paths(path_str)
     if blt_paths:
         return ResumableBltShardDataset(
@@ -998,5 +1022,12 @@ def create_shard_loader(
             shuffle=shuffle,
             seed=seed,
             derive_gather=derive_gather,
+            cache_dir=cache_dir,
         )
-    return ResumableShardLoader(path_str, batch_size, shuffle=shuffle, seed=seed)
+    return ResumableShardLoader(
+        path_str,
+        batch_size,
+        shuffle=shuffle,
+        seed=seed,
+        cache_dir=cache_dir,
+    )
