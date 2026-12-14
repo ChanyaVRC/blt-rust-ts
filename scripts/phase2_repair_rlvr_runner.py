@@ -136,9 +136,10 @@ def _repack_split_if_needed(
     max_patches: int,
     max_patch_len: int,
     cache_dir: str | Path | None,
+    overwrite: bool = False,
 ) -> dict[str, Any]:
     manifest_uri = join_uri(dst_ent_split, "manifest.json")
-    if is_gcs_uri(dst_ent_split) and uri_exists(manifest_uri):
+    if not overwrite and is_gcs_uri(dst_ent_split) and uri_exists(manifest_uri):
         print(f"[repack] Reusing existing 30M-repacked shards at {dst_ent_split}", flush=True)
         return json.loads(read_bytes(manifest_uri).decode("utf-8"))
 
@@ -351,6 +352,7 @@ def cmd_mid_stage(args: argparse.Namespace) -> dict[str, Any]:
         max_patches=cfg.packer.max_patches,
         max_patch_len=cfg.packer.max_patch_len,
         cache_dir=cache,
+        overwrite=args.overwrite_repack,
     )
     repack_val = _repack_split_if_needed(
         join_uri(args.raw_shards_dir, "val"),
@@ -363,6 +365,7 @@ def cmd_mid_stage(args: argparse.Namespace) -> dict[str, Any]:
         max_patches=cfg.packer.max_patches,
         max_patch_len=cfg.packer.max_patch_len,
         cache_dir=cache,
+        overwrite=args.overwrite_repack,
     )
 
     train_shards_uri = join_uri(args.ent_shards_dir, "train")
@@ -673,6 +676,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_mid.add_argument("--batch-size", type=int, default=None)
     p_mid.add_argument("--grad-accum-steps", type=int, default=None)
     p_mid.add_argument("--prompt-loss-weight", type=float, default=None)
+    p_mid.add_argument("--overwrite-repack", action="store_true")
 
     p_rlvr = sub.add_parser("rlvr-stage", help="Deterministic GRPO RLVR + Stage 2 Eval + 3-Stage Report.")
     _add_common(p_rlvr)

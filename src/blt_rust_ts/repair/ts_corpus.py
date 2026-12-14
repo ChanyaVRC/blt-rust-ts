@@ -169,7 +169,7 @@ if (firstNonNull([null]) !== undefined) throw new Error("bad empty");
 """,
         mutations=(
             MutationSpec("ts_null_narrowing", (("): T | undefined {", "): T {"),)),
-            MutationSpec("ts_return_type", (("  return undefined;\n}", "}"),)),
+            MutationSpec("ts_return_type", (("): T | undefined {", "): string | undefined {"),)),
             MutationSpec("ts_generic_arg_mismatch", (("if (v !== null && v !== undefined) {\n      return v;\n    }", "if (v !== null && v !== undefined) {\n      return String(v);\n    }"),)),
             MutationSpec("ts_readonly_violation", (("for (const v of values) {", "values.pop();\n  for (const v of values) {"),)),
             MutationSpec("ts_multi_bug", (("): T | undefined {", "): T {"), ("for (const v of values) {", "values.pop();\n  for (const v of values) {"))),

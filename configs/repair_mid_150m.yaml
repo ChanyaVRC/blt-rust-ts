@@ -3,7 +3,7 @@ name: repair_mid_150m
 mode: blt
 batch_size: 8
 grad_accum_steps: 2
-max_steps: 300
+max_steps: 400
 log_every: 10
 checkpoint_every: 100
 max_checkpoints_to_keep: 2
@@ -21,8 +21,8 @@ packer:
   delta_threshold: 1.5
 
 optim:
-  muon_lr: 6.0e-4
-  adamw_lr: 1.0e-4
+  muon_lr: 4.0e-4
+  adamw_lr: 8.0e-5
   muon_momentum: 0.95
   muon_ns_steps: 5
   muon_weight_decay: 0.01
@@ -31,9 +31,9 @@ optim:
   adamw_eps: 1.0e-8
   adamw_weight_decay: 0.05
   grad_clip_norm: 1.0
-  warmup_steps: 25
-  stable_steps: 75
-  decay_steps: 200
+  warmup_steps: 30
+  stable_steps: 120
+  decay_steps: 250
   min_lr_ratio: 0.05
   decay_type: cosine
 

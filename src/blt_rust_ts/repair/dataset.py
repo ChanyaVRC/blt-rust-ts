@@ -30,6 +30,10 @@ import numpy as np
 from blt_rust_ts.bytes import PAD_BYTE
 from blt_rust_ts.patcher import heuristic_byte_entropies
 from blt_rust_ts.repack import repack_sequence_from_entropies, write_bltshard
+from blt_rust_ts.repair.procedural import (
+    generate_procedural_rust_clusters,
+    generate_procedural_ts_clusters,
+)
 from blt_rust_ts.repair.protocol import RepairTask, save_repair_tasks
 from blt_rust_ts.repair.rust_corpus import (
     RUST_EVAL_CLUSTERS,
@@ -48,6 +52,90 @@ _DECL_SYMBOL_RE = re.compile(
     r"\b(?:pub\s+(?:fn|struct|enum|trait)|export\s+(?:function|interface|type|class))\s+([A-Za-z_][A-Za-z0-9_]*)"
 )
 
+_RS_FN_PREFIXES = (
+    "calc", "build", "scan", "fold", "parse", "check", "apply", "merge", "fetch", "pack",
+    "split", "drain", "trim", "count", "match", "shift", "clamp", "track", "solve", "guard",
+    "probe", "emit", "route", "score", "slice", "index", "store", "clean", "align", "group",
+)
+_RS_FN_NOUNS = (
+    "frame", "chunk", "token", "batch", "entry", "queue", "table", "slot", "delta", "gauge",
+    "meter", "cache", "event", "state", "field", "label", "shard", "block", "node", "edge",
+    "depth", "width", "quota", "limit", "grade", "pivot", "trace", "pulse", "stamp", "lease",
+)
+_RS_TYPE_WORDS = (
+    "Frame", "Chunk", "Token", "Batch", "Entry", "Queue", "Table", "Slot", "Delta", "Gauge",
+    "Meter", "Cache", "Event", "State", "Field", "Label", "Shard", "Block", "Node", "Edge",
+    "Quota", "Limit", "Grade", "Pivot", "Trace", "Pulse", "Stamp", "Lease", "Guard", "Spec",
+)
+_TS_FN_PREFIXES = (
+    "calc", "build", "scan", "fold", "parse", "check", "apply", "merge", "fetch", "pack",
+    "split", "drain", "trim", "count", "match", "shift", "clamp", "track", "solve", "guard",
+    "probe", "emit", "route", "score", "slice", "index", "store", "clean", "align", "group",
+)
+_TS_FN_NOUNS = (
+    "Frame", "Chunk", "Token", "Batch", "Entry", "Queue", "Table", "Slot", "Delta", "Gauge",
+    "Meter", "Cache", "Event", "State", "Field", "Label", "Shard", "Block", "Node", "Edge",
+    "Depth", "Width", "Quota", "Limit", "Grade", "Pivot", "Trace", "Pulse", "Stamp", "Lease",
+)
+
+
+def _extract_primary_symbols(cluster: CodeCluster) -> list[tuple[str, bool]]:
+    """Return `[(symbol_name, is_pascal_type), ...]` declared in `cluster.clean_code`."""
+    out: list[tuple[str, bool]] = []
+    seen: set[str] = set()
+    for m in _DECL_SYMBOL_RE.finditer(cluster.clean_code):
+        sym = m.group(1)
+        if sym in seen:
+            continue
+        seen.add(sym)
+        is_type = sym[0].isupper()
+        out.append((sym, is_type))
+    return out
+
+
+def _procedural_rename_map(
+    cluster: CodeCluster,
+    variant_idx: int,
+    rng: np.random.Generator,
+) -> tuple[str, dict[str, str]]:
+    """Generate a deterministic fresh identifier rename map for a Train cluster variant."""
+    syms = _extract_primary_symbols(cluster)
+    mapping: dict[str, str] = {}
+    used_names: set[str] = set()
+
+    for sym, is_type in syms:
+        for _ in range(32):
+            if cluster.language == "rust":
+                if is_type:
+                    w1 = _RS_TYPE_WORDS[int(rng.integers(0, len(_RS_TYPE_WORDS)))]
+                    w2 = _RS_TYPE_WORDS[int(rng.integers(0, len(_RS_TYPE_WORDS)))]
+                    cand = f"{w1}{w2}" if w1 != w2 else f"{w1}V{variant_idx}"
+                else:
+                    p = _RS_FN_PREFIXES[int(rng.integers(0, len(_RS_FN_PREFIXES)))]
+                    n = _RS_FN_NOUNS[int(rng.integers(0, len(_RS_FN_NOUNS)))]
+                    suffix = f"_{variant_idx}" if int(rng.integers(0, 3)) == 0 else ""
+                    cand = f"{p}_{n}{suffix}"
+            else:
+                if is_type:
+                    w1 = _RS_TYPE_WORDS[int(rng.integers(0, len(_RS_TYPE_WORDS)))]
+                    w2 = _TS_FN_NOUNS[int(rng.integers(0, len(_TS_FN_NOUNS)))]
+                    cand = f"{w1}{w2}" if w1 != w2 else f"{w1}Item{variant_idx}"
+                else:
+                    p = _TS_FN_PREFIXES[int(rng.integers(0, len(_TS_FN_PREFIXES)))]
+                    n = _TS_FN_NOUNS[int(rng.integers(0, len(_TS_FN_NOUNS)))]
+                    suffix = f"{variant_idx}" if int(rng.integers(0, 3)) == 0 else ""
+                    cand = f"{p}{n}{suffix}"
+            if cand != sym and cand not in used_names:
+                used_names.add(cand)
+                mapping[sym] = cand
+                break
+
+    # Also rename the primary stem of the file path cleanly.
+    p_dir = _RS_FN_PREFIXES[int(rng.integers(0, len(_RS_FN_PREFIXES)))]
+    n_dir = _RS_FN_NOUNS[int(rng.integers(0, len(_RS_FN_NOUNS)))]
+    tag = f"p{variant_idx:02d}_{p_dir}_{n_dir}"
+    return tag, mapping
+
 
 def _apply_word_renames(text: str, mapping: dict[str, str]) -> str:
     """Apply whole-identifier renames deterministically (longest keys first)."""
@@ -58,7 +146,12 @@ def _apply_word_renames(text: str, mapping: dict[str, str]) -> str:
     return out
 
 
-def _expand_cluster_variants(cluster: CodeCluster) -> list[tuple[str, str, str, tuple[str, ...], str, tuple[MutationSpec, ...]]]:
+def _expand_cluster_variants(
+    cluster: CodeCluster,
+    *,
+    num_procedural_variants: int = 14,
+    seed: int = 42,
+) -> list[tuple[str, str, str, tuple[str, ...], str, tuple[MutationSpec, ...]]]:
     """Expand a cluster into `(variant_tag, file_path, clean_code, required_decls, test_snippet, mutations)`."""
     variants: list[tuple[str, str, str, tuple[str, ...], str, tuple[MutationSpec, ...]]] = [
         (
@@ -75,8 +168,9 @@ def _expand_cluster_variants(cluster: CodeCluster) -> list[tuple[str, str, str, 
 
     ext = Path(cluster.file_path).suffix
     parent = Path(cluster.file_path).parent.as_posix()
-    for tag, rename_map in cluster.train_renames:
-        v_path = f"{parent}/{tag}{ext}"
+
+    def _add_renamed(tag: str, rename_map: dict[str, str], *, sub_dir: str = parent) -> None:
+        v_path = f"{sub_dir}/{tag}{ext}"
         v_clean = _apply_word_renames(cluster.clean_code, rename_map)
         v_decls = tuple(_apply_word_renames(d, rename_map) for d in cluster.required_declarations)
         v_test = _apply_word_renames(cluster.test_snippet, rename_map)
@@ -93,15 +187,23 @@ def _expand_cluster_variants(cluster: CodeCluster) -> list[tuple[str, str, str, 
         )
         variants.append((tag, v_path, v_clean, v_decls, v_test, v_muts))
 
-    # Add deterministic style/formatting variants (doc comments / helper spacing) on Train only
-    # to broaden byte-level diversity without leaving the cluster boundary.
-    doc_prefix = "// Verified repair module.\n"
-    for idx, (tag, v_path, v_clean, v_decls, v_test, v_muts) in enumerate(list(variants)):
-        if idx >= 2:
-            break
-        stem = Path(v_path).stem
-        v2_path = f"{parent}/mod_{stem}{ext}"
-        variants.append((f"{tag}_doc", v2_path, doc_prefix + v_clean, v_decls, v_test, v_muts))
+    for tag, rename_map in cluster.train_renames:
+        _add_renamed(tag, rename_map)
+
+    # Procedural fresh-identifier variants force the model to learn an in-context
+    # copy-and-edit circuit from <|diff_old|> instead of memorizing a small set of names.
+    cluster_seed = seed + int(hashlib.sha256(cluster.cluster_id.encode("utf-8")).hexdigest()[:8], 16) % 100000
+    rng = np.random.default_rng(cluster_seed)
+    sub_dirs = ("src", "src/core", "src/util", "lib", "pkg/ops")
+    for v_idx in range(1, max(0, int(num_procedural_variants)) + 1):
+        tag, rename_map = _procedural_rename_map(cluster, v_idx, rng)
+        # Also combine with one of the hand-crafted parameter/local renames when available.
+        if cluster.train_renames and (v_idx % 2 == 0):
+            base_map = dict(cluster.train_renames[v_idx % len(cluster.train_renames)][1])
+            base_map.update(rename_map)
+            rename_map = base_map
+        sub = sub_dirs[v_idx % len(sub_dirs)]
+        _add_renamed(tag, rename_map, sub_dir=sub)
 
     return variants
 
@@ -122,15 +224,21 @@ def _synthesize_single_cluster(
     *,
     max_sample_bytes: int = 1020,
     verify_tests: bool = True,
+    num_procedural_variants: int = 14,
+    seed: int = 42,
 ) -> tuple[list[RepairTask], list[str]]:
     """Synthesize and compiler-verify all tasks for one cluster."""
     tasks: list[RepairTask] = []
     warnings: list[str] = []
 
-    variants = _expand_cluster_variants(cluster)
+    variants = _expand_cluster_variants(
+        cluster,
+        num_procedural_variants=num_procedural_variants,
+        seed=seed,
+    )
     for var_tag, file_path, clean_code, req_decls, test_snippet, muts in variants:
-        # 1. Verify clean reference compiles with 0 errors & 0 warnings and passes tests.
-        ok_clean, diags_clean, diag_clean_text, _ = compile_single_snippet(
+        # 1. Verify clean reference compiles with 0 errors & 0 warnings and passes tests ONCE per variant.
+        ok_clean, _, diag_clean_text, _ = compile_single_snippet(
             cluster.language,
             clean_code,
             file_path,
@@ -202,13 +310,29 @@ def _synthesize_single_cluster(
                 )
                 continue
 
-            # Sanity-verify that the reference fix passes anti-cheat + compiler + tests.
-            ref_ver = verify_repair_candidate(task, clean_code, run_tests=verify_tests)
-            if not ref_ver.passed or ref_ver.is_cheat:
-                warnings.append(
-                    f"[REF_VERIFY_FAIL] {task_id}: passed={ref_ver.passed} cheat={ref_ver.cheat_reasons} diag={ref_ver.normalized_diag.strip()}"
+            # Verify reference passes static anti-cheat (clean code already compiled & passed tests above;
+            # run full end-to-end verify_repair_candidate on Eval tasks for extra assurance).
+            if cluster.split == "eval":
+                ref_ver = verify_repair_candidate(task, clean_code, run_tests=verify_tests)
+                if not ref_ver.passed or ref_ver.is_cheat:
+                    warnings.append(
+                        f"[REF_VERIFY_FAIL] {task_id}: passed={ref_ver.passed} cheat={ref_ver.cheat_reasons}"
+                    )
+                    continue
+            else:
+                from blt_rust_ts.repair.verifier import detect_cheats
+
+                ref_cheat = detect_cheats(
+                    task.language,
+                    task.buggy_code,
+                    clean_code,
+                    required_declarations=task.required_declarations,
                 )
-                continue
+                if ref_cheat.is_cheat or ref_cheat.structural_issues:
+                    warnings.append(
+                        f"[REF_CHEAT_FAIL] {task_id}: {ref_cheat.reasons} {ref_cheat.structural_issues}"
+                    )
+                    continue
 
             tasks.append(task)
 
@@ -369,17 +493,35 @@ def build_repair_dataset(
     max_patches: int = 256,
     max_workers: int = 6,
     verify_tests: bool = True,
+    num_procedural_variants: int = 6,
+    procedural_clusters_per_lang: int = 120,
     seed: int = 42,
 ) -> dict[str, Any]:
     """Synthesize, compiler-verify, leak-check, and pack the full Phase 2 repair dataset."""
     out_root = Path(output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
 
-    all_clusters: list[CodeCluster] = [
-        *RUST_TRAIN_CLUSTERS,
-        *TS_TRAIN_CLUSTERS,
-        *RUST_EVAL_CLUSTERS,
-        *TS_EVAL_CLUSTERS,
+    # Collect all Eval + curated Train symbols so procedural Train clusters never collide.
+    forbidden_syms: set[str] = set()
+    for c in (*RUST_EVAL_CLUSTERS, *TS_EVAL_CLUSTERS, *RUST_TRAIN_CLUSTERS, *TS_TRAIN_CLUSTERS):
+        forbidden_syms.update(_extract_symbols(c.clean_code))
+
+    proc_rust = generate_procedural_rust_clusters(
+        procedural_clusters_per_lang, seed=seed + 1009, forbidden_symbols=forbidden_syms
+    )
+    for c in proc_rust:
+        forbidden_syms.update(_extract_symbols(c.clean_code))
+    proc_ts = generate_procedural_ts_clusters(
+        procedural_clusters_per_lang, seed=seed + 2027, forbidden_symbols=forbidden_syms
+    )
+
+    all_clusters: list[tuple[CodeCluster, int]] = [
+        *[(c, num_procedural_variants) for c in RUST_TRAIN_CLUSTERS],
+        *[(c, num_procedural_variants) for c in TS_TRAIN_CLUSTERS],
+        *[(c, 0) for c in proc_rust],
+        *[(c, 0) for c in proc_ts],
+        *[(c, 0) for c in RUST_EVAL_CLUSTERS],
+        *[(c, 0) for c in TS_EVAL_CLUSTERS],
     ]
 
     train_tasks: list[RepairTask] = []
@@ -393,10 +535,12 @@ def build_repair_dataset(
                 c,
                 max_sample_bytes=seq_len - 4,
                 verify_tests=verify_tests,
+                num_procedural_variants=n_var,
+                seed=seed,
             )
-            for c in all_clusters
+            for c, n_var in all_clusters
         ]
-        for c, fut in zip(all_clusters, futs):
+        for (c, _), fut in zip(all_clusters, futs):
             tasks, warns = fut.result()
             all_warnings.extend(warns)
             if c.split == "train":
@@ -482,6 +626,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     parser.add_argument("--max-patches", type=int, default=256)
     parser.add_argument("--max-workers", type=int, default=6)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--num-procedural-variants", type=int, default=6)
+    parser.add_argument("--procedural-clusters-per-lang", type=int, default=120)
     parser.add_argument("--skip-tests", action="store_true")
     args = parser.parse_args(argv)
 
@@ -491,6 +637,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         max_patches=args.max_patches,
         max_workers=args.max_workers,
         verify_tests=not args.skip_tests,
+        num_procedural_variants=args.num_procedural_variants,
+        procedural_clusters_per_lang=args.procedural_clusters_per_lang,
         seed=args.seed,
     )
     print(json.dumps(stats, indent=2), flush=True)

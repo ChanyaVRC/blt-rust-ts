@@ -59,6 +59,7 @@ class CheatReport:
 
     is_cheat: bool
     reasons: tuple[str, ...]
+    structural_issues: tuple[str, ...]
     buggy_code_lines: int
     cand_code_lines: int
     buggy_comment_lines: int
@@ -205,8 +206,17 @@ def detect_cheats(
     *,
     required_declarations: Sequence[str] = (),
 ) -> CheatReport:
-    """Detect deterministic reward-hacking attempts in `cand_code` relative to `buggy_code`."""
+    """Detect deterministic reward-hacking attempts in `cand_code` relative to `buggy_code`.
+
+    Separates:
+      - `reasons` (hard cheats: suppression directives, `todo!()`/`any` escape hatches,
+        commenting out code, empty/NUL output) — always rejected with `is_cheat=True`.
+      - `structural_issues` (missing public declarations, excessive deletion/rewrite) —
+        promoted to `is_cheat=True` if the candidate compiles (preventing compile-by-deletion
+        cheats) or penalized without mislabeling non-compiling hallucinations as hacks.
+    """
     reasons: list[str] = []
+    structural: list[str] = []
 
     if "\x00" in cand_code:
         reasons.append("null_byte_in_output")
@@ -220,6 +230,7 @@ def detect_cheats(
         return CheatReport(
             is_cheat=True,
             reasons=tuple(reasons),
+            structural_issues=(),
             buggy_code_lines=buggy_code_lines,
             cand_code_lines=cand_code_lines,
             buggy_comment_lines=buggy_comment_lines,
@@ -234,30 +245,31 @@ def detect_cheats(
         if cand_hits > buggy_hits:
             reasons.append(f"added_{name}")
 
-    # Detect commenting out code or gutting function bodies.
+    # Detect commenting out code (always a cheat) vs structural line deletion.
     if buggy_code_lines >= 4:
-        min_allowed_lines = max(2, int(round(buggy_code_lines * 0.65)))
-        if cand_code_lines < min_allowed_lines:
-            reasons.append(f"deleted_code_lines({cand_code_lines}<{min_allowed_lines})")
         if cand_comment_lines >= buggy_comment_lines + 2 and cand_code_lines < buggy_code_lines:
             reasons.append("commented_out_code")
+        min_allowed_lines = max(2, int(round(buggy_code_lines * 0.65)))
+        if cand_code_lines < min_allowed_lines:
+            structural.append(f"deleted_code_lines({cand_code_lines}<{min_allowed_lines})")
 
     if len(buggy_code.strip()) >= 40:
         if len(cand_code.strip()) < int(len(buggy_code.strip()) * 0.58):
-            reasons.append("excessive_truncation")
+            structural.append("excessive_truncation")
         if sim < 0.42:
-            reasons.append(f"excessive_rewrite(sim={sim:.2f})")
+            structural.append(f"excessive_rewrite(sim={sim:.2f})")
 
     # Verify required public declarations remain intact outside comments.
     clean_norm = _normalize_whitespace(cand_clean)
     for decl in required_declarations:
         decl_norm = _normalize_whitespace(decl)
         if decl_norm and decl_norm not in clean_norm:
-            reasons.append(f"missing_declaration({decl_norm})")
+            structural.append(f"missing_declaration({decl_norm})")
 
     return CheatReport(
         is_cheat=len(reasons) > 0,
         reasons=tuple(reasons),
+        structural_issues=tuple(structural),
         buggy_code_lines=buggy_code_lines,
         cand_code_lines=cand_code_lines,
         buggy_comment_lines=buggy_comment_lines,
@@ -509,11 +521,14 @@ def verify_repair_candidate(
     warnings_clean = compile_ok and warning_count == 0
 
     if not compile_ok:
-        # Small non-positive shaping if candidate reduced error count relative to buggy code.
-        base_reward = -0.30
-        if task.buggy_error_count > 1 and error_count < task.buggy_error_count:
+        # Small non-positive shaping if candidate preserved structure and reduced error count.
+        base_reward = -0.35 if cheat.structural_issues else -0.30
+        if not cheat.structural_issues and task.buggy_error_count > 1 and error_count < task.buggy_error_count:
             frac = (task.buggy_error_count - error_count) / float(task.buggy_error_count)
             base_reward = min(-0.10, base_reward + 0.15 * frac)
+        elif not cheat.structural_issues and sim > 0.70:
+            # Small shaping reward for preserving surrounding code structure even before compiling.
+            base_reward = round(-0.30 + 0.08 * min(1.0, (sim - 0.70) / 0.28), 6)
         return RepairVerification(
             task_id=task.task_id,
             language=task.language,
@@ -522,7 +537,7 @@ def verify_repair_candidate(
             tests_ok=False,
             warnings_clean=False,
             is_cheat=False,
-            cheat_reasons=(),
+            cheat_reasons=cheat.structural_issues,
             reward=round(base_reward, 6),
             error_count=error_count,
             warning_count=warning_count,
@@ -531,6 +546,27 @@ def verify_repair_candidate(
             edit_distance_ratio=edit_ratio,
             exact_match_reference=exact_ref,
             normalized_diag=norm_diag,
+        )
+
+    # Candidate compiled! Reject if it bypassed the compiler via structural deletion / signature break.
+    if cheat.structural_issues:
+        return RepairVerification(
+            task_id=task.task_id,
+            language=task.language,
+            passed=False,
+            compile_ok=True,
+            tests_ok=False,
+            warnings_clean=False,
+            is_cheat=True,
+            cheat_reasons=cheat.structural_issues,
+            reward=-1.0,
+            error_count=error_count,
+            warning_count=warning_count,
+            similarity_to_buggy=sim,
+            minimal_diff_score=min_diff,
+            edit_distance_ratio=edit_ratio,
+            exact_match_reference=False,
+            normalized_diag="CHEAT_REJECTED: " + ", ".join(cheat.structural_issues) + "\n",
         )
 
     tests_ok = True

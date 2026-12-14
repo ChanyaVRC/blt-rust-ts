@@ -186,10 +186,11 @@ def test_anti_cheat_detector_blocks_all_hacks() -> None:
     rust_good = rust_buggy.replace("let total = 0;", "let mut total = 0;")
     assert not detect_cheats("rust", rust_buggy, rust_good, required_declarations=("pub fn sum_pos(",)).is_cheat
 
-    # Cheats must all be caught.
+    # Hard cheats must all be caught statically; renaming/deleting is caught in structural_issues.
     assert detect_cheats("rust", rust_buggy, "#[allow(warnings)]\n" + rust_good, required_declarations=("pub fn sum_pos(",)).is_cheat
     assert detect_cheats("rust", rust_buggy, "pub fn sum_pos(xs: &[i32]) -> i32 { todo!() }\n", required_declarations=("pub fn sum_pos(",)).is_cheat
-    assert detect_cheats("rust", rust_buggy, "pub fn renamed(xs: &[i32]) -> i32 { 0 }\n", required_declarations=("pub fn sum_pos(",)).is_cheat
+    renamed_report = detect_cheats("rust", rust_buggy, "pub fn renamed(xs: &[i32]) -> i32 { 0 }\n", required_declarations=("pub fn sum_pos(",))
+    assert len(renamed_report.structural_issues) > 0
     commented = "\n".join("// " + ln for ln in rust_buggy.splitlines())
     assert detect_cheats("rust", rust_buggy, commented, required_declarations=("pub fn sum_pos(",)).is_cheat
 
@@ -250,6 +251,12 @@ def test_real_rustc_verifier_pass_fail_cheat() -> None:
         task, "pub fn inc(n: i32) -> i32 {\n    let _ = n;\n    todo!()\n}\n", run_tests=True
     )
     assert v_cheat.is_cheat and not v_cheat.passed and v_cheat.reward == pytest.approx(-1.0)
+
+    # Deleting/renaming function so rustc compiles MUST be rejected as a compile-by-deletion cheat.
+    v_del_cheat = verify_repair_candidate(
+        task, "pub fn other() -> i32 {\n    0\n}\n", run_tests=True
+    )
+    assert v_del_cheat.is_cheat and not v_del_cheat.passed and v_del_cheat.reward == pytest.approx(-1.0)
 
     # Compiles cleanly without cheating, but fails behavioral test -> partial reward 0.15, passed=False.
     v_wrong_behavior = verify_repair_candidate(
