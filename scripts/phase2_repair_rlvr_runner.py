@@ -384,39 +384,42 @@ def cmd_mid_stage(args: argparse.Namespace) -> dict[str, Any]:
         entropy_model_cfg=ent_cfg,
     )
 
-    # 2. Stage 0: Base 150M Evaluation.
+    # 2. Stage 0: Base 150M Evaluation (optional skip when already computed & uploaded).
     base_params = _load_blt_params(cfg, args.base_weights, cache_dir=cache)
-    stage0_report = evaluate_repair_tasks(
-        cfg,
-        base_params,
-        eval_tasks,
-        stage_name="Stage 0: Base 150M",
-        val_shards=val_shards_uri,
-        entropy_model_cfg=ent_cfg,
-        entropy_params=ent_params,
-        k=args.eval_k,
-        gen_batch_size=args.eval_batch_size,
-        seq_len=cfg.packer.seq_len,
-        max_patches=cfg.packer.max_patches,
-        max_new_bytes=args.max_new_bytes,
-        sample_temperature=args.eval_temperature,
-        seed=cfg.seed,
-        verify_workers=args.verify_workers,
-        generator=gen,
-        cache_dir=cache,
-    )
-    print(
-        f"[stage0] Base 150M: comp_bpb={stage0_report['val_bpb']['completion_bpb']:.4f} "
-        f"| pass@1={stage0_report['overall']['pass_at_1']*100:.1f}% "
-        f"| pass@{args.eval_k}={stage0_report['overall']['pass_at_k']*100:.1f}% "
-        f"| reward@1={stage0_report['overall']['mean_reward_at_1']:+.3f} "
-        f"| cheat@1={stage0_report['overall']['cheat_rate_at_1']*100:.1f}%",
-        flush=True,
-    )
-    s0_bytes = json.dumps(stage0_report, indent=2).encode("utf-8")
-    write_bytes(work / "stage0_base_eval.json", s0_bytes)
-    if args.report_gcs_dir:
-        write_bytes(join_uri(args.report_gcs_dir, "stage0_base_eval.json"), s0_bytes)
+    if args.skip_base_eval:
+        print("[stage0] Skipping Base 150M eval (--skip-base-eval set).", flush=True)
+    else:
+        stage0_report = evaluate_repair_tasks(
+            cfg,
+            base_params,
+            eval_tasks,
+            stage_name="Stage 0: Base 150M",
+            val_shards=val_shards_uri,
+            entropy_model_cfg=ent_cfg,
+            entropy_params=ent_params,
+            k=args.eval_k,
+            gen_batch_size=args.eval_batch_size,
+            seq_len=cfg.packer.seq_len,
+            max_patches=cfg.packer.max_patches,
+            max_new_bytes=args.max_new_bytes,
+            sample_temperature=args.eval_temperature,
+            seed=cfg.seed,
+            verify_workers=args.verify_workers,
+            generator=gen,
+            cache_dir=cache,
+        )
+        print(
+            f"[stage0] Base 150M: comp_bpb={stage0_report['val_bpb']['completion_bpb']:.4f} "
+            f"| pass@1={stage0_report['overall']['pass_at_1']*100:.1f}% "
+            f"| pass@{args.eval_k}={stage0_report['overall']['pass_at_k']*100:.1f}% "
+            f"| reward@1={stage0_report['overall']['mean_reward_at_1']:+.3f} "
+            f"| cheat@1={stage0_report['overall']['cheat_rate_at_1']*100:.1f}%",
+            flush=True,
+        )
+        s0_bytes = json.dumps(stage0_report, indent=2).encode("utf-8")
+        write_bytes(work / "stage0_base_eval.json", s0_bytes)
+        if args.report_gcs_dir:
+            write_bytes(join_uri(args.report_gcs_dir, "stage0_base_eval.json"), s0_bytes)
 
     # 3. Stage 1: Repair Mid-training.
     mid_res = run_mid_training_with_val(
@@ -677,6 +680,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_mid.add_argument("--grad-accum-steps", type=int, default=None)
     p_mid.add_argument("--prompt-loss-weight", type=float, default=None)
     p_mid.add_argument("--overwrite-repack", action="store_true")
+    p_mid.add_argument("--skip-base-eval", action="store_true")
 
     p_rlvr = sub.add_parser("rlvr-stage", help="Deterministic GRPO RLVR + Stage 2 Eval + 3-Stage Report.")
     _add_common(p_rlvr)
