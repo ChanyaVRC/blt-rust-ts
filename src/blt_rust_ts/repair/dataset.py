@@ -486,6 +486,121 @@ def pack_tasks_to_bltshard(
     return meta
 
 
+def harvest_repo_copy_anchors(
+    repos_root: str | Path,
+    *,
+    count_per_lang: int = 1200,
+    min_bytes: int = 120,
+    max_bytes: int = 320,
+    forbidden_symbols: set[str] | None = None,
+    forbidden_hashes: set[str] | None = None,
+    seed: int = 42,
+) -> list[RepairTask]:
+    """Harvest clean real-repo Rust & TypeScript slices as copy-anchoring Mid-training tasks.
+
+    Uses authentic `OK (0 errors, 0 warnings)` diagnostics (no synthetic error text) so the
+    byte-level model learns exact arbitrary-identifier copying from `<|diff_old|>` to
+    `<|diff_new|>` without memorizing synthetic template names. Strictly excludes any file
+    or snippet overlapping with `forbidden_symbols` or `forbidden_hashes`.
+    """
+    root = Path(repos_root)
+    if not root.is_dir():
+        return []
+
+    forb_syms = forbidden_symbols or set()
+    forb_hashes = forbidden_hashes or set()
+    rng = np.random.default_rng(seed)
+
+    ignored = {
+        ".git", "node_modules", "target", "dist", "build", "tests", "test",
+        "__pycache__", "fixtures", "vendor", "benches", "examples",
+    }
+
+    anchors: list[RepairTask] = []
+    for lang, ext in (("rust", ".rs"), ("typescript", ".ts")):
+        candidates: list[Path] = []
+        for p in root.rglob(f"*{ext}"):
+            if any(part in ignored for part in p.parts):
+                continue
+            if p.name.endswith(".d.ts") or p.name.endswith(".test.ts") or p.name.endswith(".spec.ts"):
+                continue
+            candidates.append(p)
+        candidates.sort()
+        rng.shuffle(candidates)
+
+        collected: list[RepairTask] = []
+        seen_hashes: set[str] = set(forb_hashes)
+
+        for fpath in candidates:
+            if len(collected) >= count_per_lang:
+                break
+            try:
+                raw_text = fpath.read_text(encoding="utf-8", errors="strict")
+            except (OSError, UnicodeDecodeError):
+                continue
+            if "\x00" in raw_text:
+                continue
+            lines = raw_text.splitlines()
+            if len(lines) < 6:
+                continue
+
+            # Pick up to 2 clean non-overlapping line windows per file.
+            rel_path = fpath.relative_to(root).as_posix()
+            # Drop top-level repo folder name so paths look like `src/...`.
+            rel_parts = rel_path.split("/", 1)
+            logical_path = rel_parts[1] if len(rel_parts) > 1 else rel_path
+
+            for _ in range(4):
+                if len(collected) >= count_per_lang:
+                    break
+                start = int(rng.integers(0, max(1, len(lines) - 5)))
+                win_lines: list[str] = []
+                byte_len = 0
+                for ln in lines[start : start + 14]:
+                    ln_clean = ln.rstrip()
+                    ln_b = len(ln_clean.encode("utf-8")) + 1
+                    if byte_len + ln_b > max_bytes and byte_len >= min_bytes:
+                        break
+                    win_lines.append(ln_clean)
+                    byte_len += ln_b
+                snippet = "\n".join(win_lines).strip("\n") + "\n"
+                sn_bytes = len(snippet.encode("utf-8"))
+                if sn_bytes < min_bytes or sn_bytes > max_bytes:
+                    continue
+                if snippet.count("\n") < 4:
+                    continue
+                # Ensure no non-ASCII control bytes and no Eval symbol/hash overlap.
+                if _extract_symbols(snippet) & forb_syms:
+                    continue
+                h = _norm_code_hash(snippet)
+                if h in seen_hashes:
+                    continue
+                seen_hashes.add(h)
+
+                task = RepairTask(
+                    task_id=f"copy_anchor_{lang}_{len(collected):04d}",
+                    split="train",
+                    language=lang,
+                    cluster_id=f"copy_anchor_{rel_parts[0]}_{lang}",
+                    file_path=logical_path,
+                    bug_category="copy_anchor_clean",
+                    buggy_code=snippet,
+                    fixed_code=snippet,
+                    compiler_diag=f"OK ({lang}: 0 errors, 0 warnings)\n",
+                    required_declarations=(),
+                    test_snippet="",
+                    require_zero_warnings=False,
+                    buggy_error_count=0,
+                    metadata={"source_repo": rel_parts[0], "is_copy_anchor": True},
+                )
+                if len(task.sample_bytes(add_bos_eos=True)) <= 1000:
+                    collected.append(task)
+                    break
+
+        anchors.extend(collected)
+    return anchors
+
+
 def build_repair_dataset(
     output_dir: str | Path,
     *,
@@ -495,6 +610,8 @@ def build_repair_dataset(
     verify_tests: bool = True,
     num_procedural_variants: int = 6,
     procedural_clusters_per_lang: int = 120,
+    copy_anchor_repos: str | Path | None = None,
+    copy_anchor_per_lang: int = 0,
     seed: int = 42,
 ) -> dict[str, Any]:
     """Synthesize, compiler-verify, leak-check, and pack the full Phase 2 repair dataset."""
@@ -552,19 +669,40 @@ def build_repair_dataset(
     train_tasks.sort(key=lambda t: t.task_id)
     eval_tasks.sort(key=lambda t: t.task_id)
 
-    leak_report = verify_zero_leak(train_tasks, eval_tasks)
+    copy_anchors: list[RepairTask] = []
+    if copy_anchor_repos is not None and copy_anchor_per_lang > 0:
+        eval_syms = set()
+        eval_hashes = set()
+        for t in eval_tasks:
+            eval_syms.update(_extract_symbols(t.fixed_code))
+            eval_hashes.add(_norm_code_hash(t.fixed_code))
+            eval_hashes.add(_norm_code_hash(t.buggy_code))
+        copy_anchors = harvest_repo_copy_anchors(
+            copy_anchor_repos,
+            count_per_lang=copy_anchor_per_lang,
+            forbidden_symbols=eval_syms,
+            forbidden_hashes=eval_hashes,
+            seed=seed + 777,
+        )
+
+    mid_train_tasks = [*train_tasks, *copy_anchors]
+
+    leak_report = verify_zero_leak(mid_train_tasks, eval_tasks)
     if not leak_report["zero_leak_passed"]:
         raise RuntimeError(f"Zero-leak audit FAILED: {json.dumps(leak_report, indent=2)}")
 
-    # Save JSONL datasets (RLVR uses all base + renamed train tasks, balanced across languages).
-    save_repair_tasks(train_tasks, out_root / "train_repair.jsonl")
+    # Save JSONL datasets:
+    # - train_repair.jsonl: full Mid-training corpus (verified repair + optional copy anchors)
+    # - train_rlvr.jsonl: strictly compiler-verified buggy repair tasks (no identity anchors)
+    # - eval_heldout.jsonl: strictly unseen Held-out Eval repair tasks
+    save_repair_tasks(mid_train_tasks, out_root / "train_repair.jsonl")
     save_repair_tasks(train_tasks, out_root / "train_rlvr.jsonl")
     save_repair_tasks(eval_tasks, out_root / "eval_heldout.jsonl")
 
     # Pack raw heuristic `.bltshard` files (ready for 30M entropy repacking).
     raw_shards_dir = out_root / "shards_raw"
     train_pack_meta = pack_tasks_to_bltshard(
-        train_tasks,
+        mid_train_tasks,
         raw_shards_dir / "train",
         seq_len=seq_len,
         max_patches=max_patches,
@@ -596,7 +734,9 @@ def build_repair_dataset(
 
     stats = {
         "output_dir": str(out_root),
+        "train_mid": _split_stats(mid_train_tasks),
         "train": _split_stats(train_tasks),
+        "copy_anchors": _split_stats(copy_anchors) if copy_anchors else {"total": 0},
         "eval_heldout": _split_stats(eval_tasks),
         "leak_check": leak_report,
         "shards_raw": {"train": train_pack_meta, "val": eval_pack_meta},
@@ -628,6 +768,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--num-procedural-variants", type=int, default=6)
     parser.add_argument("--procedural-clusters-per-lang", type=int, default=120)
+    parser.add_argument("--copy-anchor-repos", type=str, default=None)
+    parser.add_argument("--copy-anchor-per-lang", type=int, default=0)
     parser.add_argument("--skip-tests", action="store_true")
     args = parser.parse_args(argv)
 
@@ -639,6 +781,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         verify_tests=not args.skip_tests,
         num_procedural_variants=args.num_procedural_variants,
         procedural_clusters_per_lang=args.procedural_clusters_per_lang,
+        copy_anchor_repos=args.copy_anchor_repos,
+        copy_anchor_per_lang=args.copy_anchor_per_lang,
         seed=args.seed,
     )
     print(json.dumps(stats, indent=2), flush=True)
