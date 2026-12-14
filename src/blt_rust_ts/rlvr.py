@@ -103,7 +103,11 @@ def compute_group_advantages(
             raw_adv = (row - float(np.mean(row))) / (std + eps)
         else:
             raise ValueError(f"Unsupported advantage mode: {mode!r}")
-        adv[g_idx] = np.clip(raw_adv, -abs(adv_clip), abs(adv_clip))
+        clipped = np.clip(raw_adv, -abs(adv_clip), abs(adv_clip))
+        # Guard against reinforcing non-compiling rollouts when a group has no passing sample:
+        # keep negative pressure on cheats/worse failures, but cap positive advantage when r <= 0.
+        clipped = np.where((row <= 0.0) & (clipped > 0.0), np.minimum(clipped, 0.15), clipped)
+        adv[g_idx] = clipped
 
     return adv.reshape(-1)
 
@@ -234,11 +238,17 @@ def compute_grpo_surrogate_loss(
 
 
 def build_rlvr_optimizer(rlvr_cfg: RLVRConfig) -> optax.GradientTransformation:
-    """Build low-LR clipped AdamW optimizer for stable RLVR policy updates."""
+    """Build low-LR warmed-up clipped AdamW optimizer for stable RLVR policy updates."""
+    warmup_updates = max(1, min(3, rlvr_cfg.num_steps // 5)) * max(1, rlvr_cfg.ppo_epochs)
+    sched = optax.linear_schedule(
+        init_value=rlvr_cfg.learning_rate * 0.1,
+        end_value=rlvr_cfg.learning_rate,
+        transition_steps=warmup_updates,
+    )
     return optax.chain(
         optax.clip_by_global_norm(rlvr_cfg.grad_clip_norm),
         optax.adamw(
-            learning_rate=rlvr_cfg.learning_rate,
+            learning_rate=sched,
             b1=0.9,
             b2=0.95,
             eps=1e-8,

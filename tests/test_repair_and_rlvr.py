@@ -348,6 +348,12 @@ def test_group_advantages_grpo_and_rloo_zero_variance_safe() -> None:
     assert np.allclose(adv_rloo[:4], 0.0)
     assert adv_rloo[7] > 0.0 and adv_rloo[4] < 0.0
 
+    # All-failing group: cheat (-1.0) gets strong negative advantage; non-compiling (-0.25) is capped <= 0.15.
+    all_fail = np.array([-1.0, -0.35, -0.35, -0.25], dtype=np.float32)
+    adv_fail = compute_group_advantages(all_fail, group_size=4, mode="grpo")
+    assert adv_fail[0] < -1.0
+    assert float(np.max(adv_fail)) <= 0.15 + 1e-6
+
 
 def test_grpo_step_and_batched_generator_cpu() -> None:
     cfg = _tiny_blt_cfg()
