@@ -238,6 +238,7 @@ def make_train_step(
     *,
     mode: str,
     mtp_weights: tuple[float, ...],
+    prompt_loss_weight: float = 1.0,
     grad_accum_steps: int = 1,
     donate: bool = True,
     use_dynamic_loss_scale: bool = False,
@@ -284,6 +285,7 @@ def make_train_step(
             mtp_logits,
             micro_batch["byte_ids"],
             mtp_weights=mtp_weights,
+            prompt_loss_weight=prompt_loss_weight,
         )
 
     donate_argnums = (0, 1) if donate else ()
@@ -532,6 +534,7 @@ def run_training(
         tx,
         mode=cfg.mode,
         mtp_weights=cfg.model.mtp_weights,
+        prompt_loss_weight=cfg.prompt_loss_weight,
         grad_accum_steps=cfg.grad_accum_steps,
         donate=True,
         use_dynamic_loss_scale=cfg.optim.use_dynamic_loss_scale,
@@ -735,6 +738,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--seed", type=int, default=None, help="Override RNG seed.")
     parser.add_argument(
+        "--prompt-loss-weight",
+        type=float,
+        default=None,
+        help="Optional weight on non-completion prompt bytes (0.0 for completion-only SFT, 1.0 uniform).",
+    )
+    parser.add_argument(
         "--synthetic-data",
         action="store_true",
         help="Use deterministic synthetic Rust/TS packed stream (smoke testing).",
@@ -782,6 +791,8 @@ def apply_cli_overrides(cfg: TrainConfig, args: argparse.Namespace) -> TrainConf
         cfg.checkpoint_every = args.checkpoint_every
     if args.seed is not None:
         cfg.seed = args.seed
+    if getattr(args, "prompt_loss_weight", None) is not None:
+        cfg.prompt_loss_weight = float(args.prompt_loss_weight)
 
     if args.dtype is not None:
         resolved_dtype = detect_recommended_dtype() if args.dtype == "auto" else args.dtype

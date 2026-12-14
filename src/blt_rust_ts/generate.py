@@ -7,8 +7,10 @@ all autoregressive byte steps so 128-byte completions run in seconds on Colab L4
 
 from __future__ import annotations
 
+import copy
 import dataclasses
-from typing import Any
+import time
+from typing import Any, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -265,6 +267,282 @@ class ByteGenerator:
             stopped_on_eos=stopped_on_eos,
             num_generated_bytes=len(gen_bytes),
         )
+
+
+class BatchedByteGenerator:
+    """Static-shape batched JIT byte generator for high-throughput RLVR & pass@k eval.
+
+    Compiles a single `(batch_size, seq_len, max_patches)` forward kernel (with
+    `use_remat=False` for inference speed) and generates `batch_size` completions in
+    lockstep, stopping early as soon as all active slots emit `<|eos|>`.
+    """
+
+    def __init__(
+        self,
+        model_cfg: BLTConfig,
+        *,
+        batch_size: int = 16,
+        seq_len: int = 1024,
+        max_patches: int = 256,
+        entropy_model_cfg: EntropyModelConfig | None = None,
+    ):
+        if batch_size <= 0:
+            raise ValueError(f"batch_size must be positive, got {batch_size}")
+        eff_seq_len, eff_max_patches = _resolve_static_shapes(
+            0, 0, seq_len=seq_len, max_patches=max_patches
+        )
+        infer_cfg = copy.deepcopy(model_cfg)
+        infer_cfg.local_codec.use_remat = False
+        infer_cfg.global_trunk.use_remat = False
+
+        self.model_cfg = infer_cfg
+        self.batch_size = int(batch_size)
+        self.seq_len = eff_seq_len
+        self.max_patches = eff_max_patches
+        self.max_patch_len = int(infer_cfg.local_codec.max_patch_len)
+
+        blt_model = BLTModel(infer_cfg, rngs=nnx.Rngs(0))
+        blt_graphdef, _, blt_rest = nnx.split(blt_model, nnx.Param, ...)
+
+        @jax.jit
+        def _next_byte_logits_batch(
+            p_pure: dict[str, Any],
+            byte_ids: Array,
+            patch_ids: Array,
+            patch_mask: Array,
+            pos_idx: Array,
+        ) -> Array:
+            m = nnx.merge(blt_graphdef, nnx.State(p_pure), blt_rest)
+            mtp_logits = m(byte_ids, patch_ids, patch_mask)
+            batch_arange = jnp.arange(byte_ids.shape[0], dtype=jnp.int32)
+            return mtp_logits[batch_arange, pos_idx, 0, :]
+
+        self._next_byte_logits_batch = _next_byte_logits_batch
+
+        self._entropy_batch_fn: Any = None
+        if entropy_model_cfg is not None:
+            ent_infer_cfg = copy.deepcopy(entropy_model_cfg)
+            ent_infer_cfg.use_remat = False
+            ent_model = ByteEntropyModel(ent_infer_cfg, rngs=nnx.Rngs(0))
+            ent_graphdef, _, ent_rest = nnx.split(ent_model, nnx.Param, ...)
+
+            @jax.jit
+            def _compute_ent_batch(e_pure: dict[str, Any], byte_ids: Array) -> Array:
+                em = nnx.merge(ent_graphdef, nnx.State(e_pure), ent_rest)
+                return em.compute_entropies(byte_ids, in_bits=False)
+
+            self._entropy_batch_fn = _compute_ent_batch
+
+    def generate_batch(
+        self,
+        params_pure: dict[str, Any] | nnx.State,
+        prompts: Sequence[bytes | bytearray],
+        *,
+        max_new_bytes: int = 448,
+        temperature: float | Sequence[float] = 0.0,
+        top_p: float = 0.95,
+        seeds: Sequence[int] | None = None,
+        base_seed: int = 0,
+        entropy_params: dict[str, Any] | nnx.State | None = None,
+        tau: float = 2.6,
+        delta_tau: float = 1.5,
+        forbid_pad: bool = True,
+        log_prefix: str | None = None,
+    ) -> list[GenerationResult]:
+        """Generate completions for an arbitrary list of prompts in static-size chunks."""
+        n_total = len(prompts)
+        if n_total == 0:
+            return []
+        if max_new_bytes < 0:
+            raise ValueError(f"max_new_bytes must be >= 0, got {max_new_bytes}")
+        if entropy_params is not None and self._entropy_batch_fn is None:
+            raise ValueError(
+                "entropy_params provided but BatchedByteGenerator has no entropy_model_cfg"
+            )
+
+        if isinstance(temperature, (int, float)):
+            temps = [float(temperature)] * n_total
+        else:
+            temps = [float(t) for t in temperature]
+            if len(temps) != n_total:
+                raise ValueError(
+                    f"temperature sequence len {len(temps)} != prompts len {n_total}"
+                )
+
+        if seeds is not None:
+            if len(seeds) != n_total:
+                raise ValueError(f"seeds len {len(seeds)} != prompts len {n_total}")
+            seed_list = [int(s) for s in seeds]
+        else:
+            seed_list = [base_seed + i for i in range(n_total)]
+
+        pure_params = _as_pure_dict(params_pure)
+        pure_entropy = _as_pure_dict(entropy_params) if entropy_params is not None else None
+
+        results: list[GenerationResult] = []
+        bs = self.batch_size
+        total_chunks = (n_total + bs - 1) // bs
+        for c_idx, start in enumerate(range(0, n_total, bs), start=1):
+            t_c0 = time.perf_counter()
+            chunk_prompts = [bytes(p) for p in prompts[start : start + bs]]
+            chunk_temps = temps[start : start + bs]
+            chunk_seeds = seed_list[start : start + bs]
+            chunk_res = self._generate_chunk(
+                pure_params,
+                chunk_prompts,
+                max_new_bytes=max_new_bytes,
+                temps=chunk_temps,
+                top_p=top_p,
+                seeds=chunk_seeds,
+                pure_entropy=pure_entropy,
+                tau=tau,
+                delta_tau=delta_tau,
+                forbid_pad=forbid_pad,
+            )
+            results.extend(chunk_res)
+            if log_prefix:
+                eos_n = sum(1 for r in chunk_res if r.stopped_on_eos)
+                avg_b = sum(r.num_generated_bytes for r in chunk_res) / max(len(chunk_res), 1)
+                print(
+                    f"{log_prefix} chunk {c_idx}/{total_chunks} "
+                    f"({len(results)}/{n_total}, eos={eos_n}/{len(chunk_res)}, "
+                    f"avg_bytes={avg_b:.0f}, dt={time.perf_counter() - t_c0:.1f}s)",
+                    flush=True,
+                )
+        return results
+
+    def _generate_chunk(
+        self,
+        pure_params: dict[str, Any],
+        chunk_prompts: list[bytes],
+        *,
+        max_new_bytes: int,
+        temps: list[float],
+        top_p: float,
+        seeds: list[int],
+        pure_entropy: dict[str, Any] | None,
+        tau: float,
+        delta_tau: float,
+        forbid_pad: bool,
+    ) -> list[GenerationResult]:
+        n_active = len(chunk_prompts)
+        bs = self.batch_size
+        cur_bufs = [bytearray(p) for p in chunk_prompts]
+        generated = [bytearray() for _ in range(n_active)]
+        finished = [False] * n_active
+        rngs = [np.random.default_rng(s) for s in seeds]
+
+        padded_u8 = np.full((bs, self.seq_len), PAD_BYTE, dtype=np.uint8)
+        b_batch = np.full((bs, self.seq_len), PAD_BYTE, dtype=np.uint8)
+        p_batch = np.zeros((bs, self.seq_len), dtype=np.dtype("<u2"))
+        m_batch = np.zeros((bs, self.max_patches), dtype=np.uint8)
+        pos_arr = np.zeros((bs,), dtype=np.int32)
+        ent_buf = np.zeros((self.seq_len,), dtype=np.float32)
+
+        for _ in range(max_new_bytes):
+            if all(finished):
+                break
+
+            padded_u8.fill(PAD_BYTE)
+            active_lens = [0] * bs
+            for i in range(n_active):
+                active = cur_bufs[i][-self.seq_len :]
+                alen = len(active)
+                active_lens[i] = alen
+                if alen > 0:
+                    padded_u8[i, :alen] = np.frombuffer(active, dtype=np.uint8)
+            # Pad unused tail slots with slot 0 so static shapes remain valid.
+            for i in range(n_active, bs):
+                padded_u8[i] = padded_u8[0]
+                active_lens[i] = active_lens[0]
+
+            if pure_entropy is not None:
+                ent_batch = np.asarray(
+                    self._entropy_batch_fn(pure_entropy, jnp.asarray(padded_u8, dtype=jnp.int32)),
+                    dtype=np.float32,
+                )
+            else:
+                ent_batch = None
+
+            for i in range(bs):
+                if i >= n_active:
+                    b_batch[i] = b_batch[0]
+                    p_batch[i] = p_batch[0]
+                    m_batch[i] = m_batch[0]
+                    pos_arr[i] = pos_arr[0]
+                    continue
+                if finished[i]:
+                    pos_arr[i] = max(0, pos_arr[i])
+                    continue
+                if ent_batch is not None:
+                    ent_row = ent_batch[i]
+                else:
+                    ent_buf.fill(0.0)
+                    alen = active_lens[i]
+                    if alen > 0:
+                        ent_buf[:alen] = heuristic_byte_entropies(padded_u8[i, :alen])
+                    ent_row = ent_buf
+                b_out, p_out, m_out, valid_n, _, _, _ = repack_sequence_from_entropies(
+                    padded_u8[i],
+                    ent_row,
+                    max_patches=self.max_patches,
+                    max_patch_len=self.max_patch_len,
+                    tau=tau,
+                    delta_tau=delta_tau,
+                )
+                b_batch[i] = b_out
+                p_batch[i] = p_out
+                m_batch[i] = m_out
+                if valid_n <= 0:
+                    finished[i] = True
+                    pos_arr[i] = 0
+                else:
+                    pos_arr[i] = valid_n - 1
+
+            if all(finished):
+                break
+
+            logits_jnp = self._next_byte_logits_batch(
+                pure_params,
+                jnp.asarray(b_batch, dtype=jnp.int32),
+                jnp.asarray(p_batch, dtype=jnp.int32),
+                jnp.asarray(m_batch, dtype=jnp.bool_),
+                jnp.asarray(pos_arr, dtype=jnp.int32),
+            )
+            logits_np = np.asarray(logits_jnp, dtype=np.float32)
+
+            for i in range(n_active):
+                if finished[i]:
+                    continue
+                next_byte = _sample_next_byte(
+                    logits_np[i],
+                    temperature=temps[i],
+                    top_p=top_p,
+                    rng=rngs[i],
+                    forbid_pad=forbid_pad,
+                )
+                if next_byte == EOS_BYTE:
+                    finished[i] = True
+                    continue
+                generated[i].append(next_byte)
+                cur_bufs[i].append(next_byte)
+
+        out: list[GenerationResult] = []
+        for i in range(n_active):
+            gen_bytes = bytes(generated[i])
+            full_bytes = chunk_prompts[i] + gen_bytes
+            out.append(
+                GenerationResult(
+                    prompt_bytes=chunk_prompts[i],
+                    generated_bytes=gen_bytes,
+                    text=decode_bytes(gen_bytes, keep_control_tokens=False, strip_pad=True),
+                    full_bytes=full_bytes,
+                    full_text=decode_bytes(full_bytes, keep_control_tokens=True, strip_pad=True),
+                    stopped_on_eos=finished[i],
+                    num_generated_bytes=len(gen_bytes),
+                )
+            )
+        return out
 
 
 def generate_bytes(

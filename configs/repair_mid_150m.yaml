@@ -1,0 +1,99 @@
+# ~150M BLT + LoomFormer Phase 2 Repair Mid-training (Completion-weighted SFT / Decay)
+name: repair_mid_150m
+mode: blt
+batch_size: 8
+grad_accum_steps: 2
+max_steps: 300
+log_every: 10
+checkpoint_every: 100
+max_checkpoints_to_keep: 2
+checkpoint_dir: checkpoints/repair_mid_150m
+seed: 42
+# Focus 95%+ of loss on <|diff_new|>..<|eos|> repair completions while retaining light prompt anchoring
+prompt_loss_weight: 0.05
+
+packer:
+  seq_len: 1024
+  max_patches: 256
+  max_patch_len: 16
+  # Phase 0 calibrated (30M ByteEntropyModel, val_bpb=1.2122)
+  entropy_threshold: 2.6
+  delta_threshold: 1.5
+
+optim:
+  muon_lr: 6.0e-4
+  adamw_lr: 1.0e-4
+  muon_momentum: 0.95
+  muon_ns_steps: 5
+  muon_weight_decay: 0.01
+  adamw_b1: 0.9
+  adamw_b2: 0.95
+  adamw_eps: 1.0e-8
+  adamw_weight_decay: 0.05
+  grad_clip_norm: 1.0
+  warmup_steps: 25
+  stable_steps: 75
+  decay_steps: 200
+  min_lr_ratio: 0.05
+  decay_type: cosine
+
+model:
+  dtype: bf16
+  param_dtype: fp32
+  mtp_weights: [1.0, 0.5, 0.25, 0.125]
+
+  hash_embed:
+    vocab_size: 256
+    d_local: 512
+    ngram_sizes: [3, 4, 5, 6, 7, 8]
+    num_buckets: 65536
+    hash_dim: 20
+    dtype: bf16
+    param_dtype: fp32
+
+  local_codec:
+    d_local: 512
+    d_global: 768
+    encoder_layers: 2
+    decoder_layers: 4
+    num_heads: 8
+    mlp_dim: 1536
+    window_size: 512
+    max_patch_len: 16
+    mtp_horizon: 4
+    rope_base: 10000.0
+    rope_mode: rope
+    rope_scale: 1.0
+    norm_eps: 1.0e-6
+    dtype: bf16
+    param_dtype: fp32
+    use_remat: true
+
+  global_trunk:
+    type: loomformer
+    d_model: 768
+    num_layers: 16
+    num_heads: 12
+    mlp_dim: 1600
+    rope_base: 10000.0
+    rope_mode: rirope
+    rope_scale: 1.0
+    norm_eps: 1.0e-6
+    dtype: bf16
+    param_dtype: fp32
+    use_remat: true
+    loom:
+      d_k: 32
+      d_r: 192
+      rope_dim: 16
+      ffn_m_dim: 704
+      last_ffn_x_dim: 2304
+      read_gate_init: 0.05
+      static_read_gate_init: 0.99
+      write_gate_init: 0.1
+      m_shift_init: 0.5
+      read_key_scale: 0.1
+      read_key_eps: 1.0e-4
+      qk_scale_dim: head_dim
+      clone_vo_init: true
+      init_std: 0.006

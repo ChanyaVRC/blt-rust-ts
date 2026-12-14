@@ -189,6 +189,7 @@ class TrainConfig:
     checkpoint_dir: str = "checkpoints/smoke_150m"
     shard_dir: str | None = None
     seed: int = 42
+    prompt_loss_weight: float = 1.0
     packer: StaticPackerConfig = dataclasses.field(default_factory=StaticPackerConfig)
     optim: OptimConfig = dataclasses.field(default_factory=OptimConfig)
     model: BLTConfig = dataclasses.field(default_factory=BLTConfig)

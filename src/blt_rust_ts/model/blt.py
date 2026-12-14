@@ -9,7 +9,7 @@ import jax.numpy as jnp
 import optax
 from flax import nnx
 
-from blt_rust_ts.bytes import PAD_BYTE
+from blt_rust_ts.bytes import BOS_BYTE, DIFF_NEW_BYTE, EOS_BYTE, PAD_BYTE
 from blt_rust_ts.model.config import BLTConfig, EntropyModelConfig, TrainConfig
 from blt_rust_ts.model.global_trunk import build_global_trunk
 from blt_rust_ts.model.hash_embed import ByteHashEmbedding
@@ -77,12 +77,50 @@ class BLTModel(nnx.Module):
         return self.local_decoder(byte_hidden, global_latents, byte_ids, patch_ids)
 
 
+def compute_repair_completion_mask(
+    byte_ids: Array,
+    *,
+    diff_new_byte: int = DIFF_NEW_BYTE,
+    eos_byte: int = EOS_BYTE,
+    bos_byte: int = BOS_BYTE,
+    pad_byte: int = PAD_BYTE,
+) -> Array:
+    """Return boolean mask `[B, L]` that is True on repair completion target bytes.
+
+    Marks every non-`<|pad|>` byte strictly after `<|diff_new|>` up to and including
+    the closing `<|eos|>` marker. Works for both single-sample and multi-sample packed
+    sequences using pure vectorized `jax.lax.associative_scan` (no Python loops).
+    """
+    seq_len = byte_ids.shape[1]
+    if seq_len == 0:
+        return jnp.zeros_like(byte_ids, dtype=jnp.bool_)
+
+    positions = jnp.arange(seq_len, dtype=jnp.int32)[None, :]
+    neg_one = jnp.asarray(-1, dtype=jnp.int32)
+
+    is_start = byte_ids == diff_new_byte
+    is_end = (byte_ids == eos_byte) | (byte_ids == bos_byte) | (byte_ids == pad_byte)
+
+    start_pos = jnp.where(is_start, positions, neg_one)
+    end_pos = jnp.where(is_end, positions, neg_one)
+
+    cum_start = jax.lax.associative_scan(jnp.maximum, start_pos, axis=1)
+    cum_end = jax.lax.associative_scan(jnp.maximum, end_pos, axis=1)
+
+    pad_col = jnp.full((byte_ids.shape[0], 1), -1, dtype=jnp.int32)
+    prev_start = jnp.concatenate([pad_col, cum_start[:, :-1]], axis=1)
+    prev_end = jnp.concatenate([pad_col, cum_end[:, :-1]], axis=1)
+
+    return (prev_start > prev_end) & (byte_ids != pad_byte)
+
+
 def compute_mtp_loss(
     mtp_logits: Array,
     byte_ids: Array,
     *,
     pad_byte: int = PAD_BYTE,
     mtp_weights: tuple[float, ...] | None = None,
+    prompt_loss_weight: float = 1.0,
 ) -> tuple[Array, dict[str, Array]]:
     """Compute `<|pad|>`-masked Multi-Token Prediction cross-entropy loss and next-byte BPB.
 
@@ -92,9 +130,14 @@ def compute_mtp_loss(
         pad_byte: Padding byte ID masked out of the loss (`0xF7`).
         mtp_weights: Optional per-horizon weights (defaults to `[1.0, 0.5, 0.25, 0.125]`
             truncated/extended to `H`).
+        prompt_loss_weight: Weight applied to non-completion (prompt) bytes relative to
+            `1.0` on repair completion bytes (`<|diff_new|>..<|eos|>`). Defaults to `1.0`
+            (standard uniform pretraining CE loss). Set to `0.0` for completion-only SFT
+            or e.g. `0.05` for response-weighted repair mid-training.
 
     Returns:
-        `(total_loss, metrics)` where `metrics` includes `loss_h1`, `bpb`, and `valid_bytes`.
+        `(total_loss, metrics)` where `metrics` includes `loss_h1`, `bpb`, `valid_bytes`,
+        and (when `prompt_loss_weight < 1.0`) `completion_bpb` and `completion_bytes`.
     """
     horizon = mtp_logits.shape[2]
     seq_len = byte_ids.shape[1]
@@ -105,6 +148,12 @@ def compute_mtp_loss(
             raise ValueError(f"Expected {horizon} mtp_weights, got {len(mtp_weights)}")
         weights = tuple(float(w) for w in mtp_weights)
 
+    use_response_mask = float(prompt_loss_weight) < 1.0
+    comp_mask_full = (
+        compute_repair_completion_mask(byte_ids, pad_byte=pad_byte) if use_response_mask else None
+    )
+    prompt_w = jnp.asarray(float(prompt_loss_weight), dtype=jnp.float32)
+
     total_weighted = jnp.asarray(0.0, dtype=jnp.float32)
     weight_sum = jnp.asarray(0.0, dtype=jnp.float32)
     metrics: dict[str, Array] = {}
@@ -113,6 +162,8 @@ def compute_mtp_loss(
         if seq_len <= h:
             loss_h = jnp.asarray(0.0, dtype=jnp.float32)
             valid_count = jnp.asarray(0.0, dtype=jnp.float32)
+            comp_bpb = jnp.asarray(0.0, dtype=jnp.float32)
+            comp_count = jnp.asarray(0.0, dtype=jnp.float32)
         else:
             logits_h = mtp_logits[:, :-h, h - 1, :].astype(jnp.float32)
             targets_h = byte_ids[:, h:].astype(jnp.int32)
@@ -120,7 +171,23 @@ def compute_mtp_loss(
             ce_h = optax.softmax_cross_entropy_with_integer_labels(logits_h, targets_h)
             valid_f = valid_h.astype(jnp.float32)
             valid_count = jnp.sum(valid_f)
-            loss_h = jnp.sum(ce_h * valid_f) / jnp.maximum(valid_count, 1.0)
+            if use_response_mask:
+                assert comp_mask_full is not None
+                comp_h = comp_mask_full[:, h:] & valid_h
+                comp_f = comp_h.astype(jnp.float32)
+                token_w = jnp.where(comp_h, 1.0, prompt_w) * valid_f
+                w_denom = jnp.sum(token_w)
+                # Graceful fallback to uniform valid mask if a batch happens to contain 0 completion bytes.
+                loss_weighted = jnp.sum(ce_h * token_w) / jnp.maximum(w_denom, 1.0)
+                loss_uniform = jnp.sum(ce_h * valid_f) / jnp.maximum(valid_count, 1.0)
+                loss_h = jnp.where(w_denom > 0.0, loss_weighted, loss_uniform)
+                comp_count = jnp.sum(comp_f)
+                comp_nll = jnp.sum(ce_h * comp_f) / jnp.maximum(comp_count, 1.0)
+                comp_bpb = comp_nll / LN2
+            else:
+                loss_h = jnp.sum(ce_h * valid_f) / jnp.maximum(valid_count, 1.0)
+                comp_count = valid_count
+                comp_bpb = loss_h / LN2
 
         w = weights[h - 1]
         total_weighted = total_weighted + w * loss_h
@@ -129,6 +196,9 @@ def compute_mtp_loss(
         if h == 1:
             metrics["bpb"] = loss_h / LN2
             metrics["valid_bytes"] = valid_count
+            if use_response_mask:
+                metrics["completion_bpb"] = comp_bpb
+                metrics["completion_bytes"] = comp_count
 
     total_loss = total_weighted / jnp.maximum(weight_sum, 1e-8)
     metrics["loss"] = total_loss
