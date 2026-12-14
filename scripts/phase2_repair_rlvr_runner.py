@@ -648,6 +648,64 @@ def cmd_rlvr_stage(args: argparse.Namespace) -> dict[str, Any]:
     return full_report
 
 
+def cmd_eval_stage(args: argparse.Namespace) -> dict[str, Any]:
+    """Evaluate a single exported `.npz` checkpoint on Held-out Eval + Repair Val BPB."""
+    t0 = time.perf_counter()
+    cfg = load_train_config(args.config)
+    resolved_dtype = _apply_dtype_and_attn(cfg, args.dtype, args.attention_impl)
+
+    work = Path(args.work_dir)
+    work.mkdir(parents=True, exist_ok=True)
+    cache = Path(args.cache_dir)
+    cache.mkdir(parents=True, exist_ok=True)
+
+    ent_cfg, ent_params = _load_entropy_model(
+        args.entropy_config,
+        args.entropy_weights,
+        dtype=resolved_dtype,
+        attention_impl=args.attention_impl,
+        cache_dir=cache,
+    )
+    eval_jsonl = ensure_local_file(args.eval_jsonl, cache_dir=cache)
+    eval_tasks = load_repair_tasks(eval_jsonl)
+    val_shards_uri = join_uri(args.ent_shards_dir, "val")
+    params = _load_blt_params(cfg, args.weights, cache_dir=cache)
+
+    report = evaluate_repair_tasks(
+        cfg,
+        params,
+        eval_tasks,
+        stage_name=args.stage_name,
+        val_shards=val_shards_uri,
+        entropy_model_cfg=ent_cfg,
+        entropy_params=ent_params,
+        k=args.eval_k,
+        gen_batch_size=args.eval_batch_size,
+        seq_len=cfg.packer.seq_len,
+        max_patches=cfg.packer.max_patches,
+        max_new_bytes=args.max_new_bytes,
+        sample_temperature=args.eval_temperature,
+        seed=cfg.seed,
+        verify_workers=args.verify_workers,
+        cache_dir=cache,
+    )
+    print(
+        f"[eval-stage] {args.stage_name}: comp_bpb={report['val_bpb']['completion_bpb']:.4f} "
+        f"| pass@1={report['overall']['pass_at_1']*100:.1f}% "
+        f"| pass@{args.eval_k}={report['overall']['pass_at_k']*100:.1f}% "
+        f"| compile@1={report['overall']['compile_at_1']*100:.1f}% "
+        f"| reward@1={report['overall']['mean_reward_at_1']:+.3f} "
+        f"| cheat@1={report['overall']['cheat_rate_at_1']*100:.1f}% "
+        f"| elapsed={time.perf_counter() - t0:.1f}s",
+        flush=True,
+    )
+    raw = json.dumps(report, indent=2).encode("utf-8")
+    write_bytes(work / args.output_name, raw)
+    if args.report_gcs_dir:
+        write_bytes(join_uri(args.report_gcs_dir, args.output_name), raw)
+    return report
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Phase 2 150M Repair Mid-training & RLVR runner.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -701,6 +759,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_rlvr.add_argument("--top-p", type=float, default=0.95)
     p_rlvr.add_argument("--seed", type=int, default=42)
 
+    p_ev = sub.add_parser("eval-stage", help="Evaluate a single .npz checkpoint on Held-out Eval.")
+    _add_common(p_ev)
+    p_ev.add_argument("--weights", type=str, required=True)
+    p_ev.add_argument("--stage-name", type=str, required=True)
+    p_ev.add_argument("--output-name", type=str, default="stage1_mid_eval.json")
+
     return parser
 
 
@@ -712,6 +776,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         return cmd_mid_stage(args)
     if args.command == "rlvr-stage":
         return cmd_rlvr_stage(args)
+    if args.command == "eval-stage":
+        return cmd_eval_stage(args)
     raise ValueError(f"Unknown command: {args.command!r}")
 
 
