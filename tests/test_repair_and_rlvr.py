@@ -397,8 +397,19 @@ def test_grpo_step_and_batched_generator_cpu() -> None:
         "ref_logprobs": old_lp.reshape(2, 2, 95),
         "advantages": jnp.asarray([[1.0, -1.0], [0.5, -0.5]], dtype=jnp.float32),
     }
+    # Verify a second update step works cleanly with independent host ref copy (no donated buffer alias).
+    params_ref_host = jax.tree_util.tree_map(
+        lambda x: np.array(jax.device_get(x), dtype=np.float32, copy=True), params_pure
+    )
     new_params, new_opt_state, metrics = update_fn(params_pure, opt_state, micro_batches)
     assert np.isfinite(float(metrics["loss"]))
     assert float(metrics["grad_norm"]) > 0.0
     assert all(bool(jnp.all(jnp.isfinite(leaf))) for leaf in jax.tree_util.tree_leaves(new_params))
     assert new_opt_state is not None
+
+    ref_dev = jax.tree_util.tree_map(lambda x: jnp.asarray(x, dtype=jnp.float32), params_ref_host)
+    ref_lp2, _ = logp_fn(ref_dev, b_j, p_j, m_j)
+    assert np.allclose(np.asarray(ref_lp2), np.asarray(old_lp), atol=1e-5)
+    new_params2, _, metrics2 = update_fn(new_params, new_opt_state, micro_batches)
+    assert np.isfinite(float(metrics2["loss"]))
+    assert all(bool(jnp.all(jnp.isfinite(leaf))) for leaf in jax.tree_util.tree_leaves(new_params2))

@@ -441,13 +441,13 @@ def run_rlvr_training(
         )
 
     use_dyn_scale = bool(train_cfg.optim.use_dynamic_loss_scale)
-    params_pure = jax.tree_util.tree_map(lambda x: jnp.asarray(x), _as_pure_dict(params_init))
-    # Frozen reference copy in compact fp16/bf16 on device (or fp32 on CPU) to save VRAM.
-    ref_dtype = jnp.float16 if train_cfg.model.dtype == "fp16" else jnp.bfloat16
-    if jax.default_backend() == "cpu":
-        ref_dtype = jnp.float32
-    params_ref = jax.tree_util.tree_map(
-        lambda x: jnp.asarray(x, dtype=ref_dtype if x.ndim >= 2 else jnp.float32),
+    params_pure = jax.tree_util.tree_map(
+        lambda x: jnp.array(x, copy=True), _as_pure_dict(params_init)
+    )
+    # Frozen reference weights kept in independent host fp32 NumPy RAM (0 GPU VRAM,
+    # exact KL=0.0 at step 1, and zero buffer aliasing with donated policy params).
+    params_ref_host = jax.tree_util.tree_map(
+        lambda x: np.array(jax.device_get(x), dtype=np.float32, copy=True),
         params_pure,
     )
 
@@ -575,17 +575,18 @@ def run_rlvr_training(
 
                 old_lps = []
                 ref_lps = []
-                params_ref_f32 = jax.tree_util.tree_map(
-                    lambda x: x.astype(jnp.float32), params_ref
+                params_ref_dev = jax.tree_util.tree_map(
+                    lambda x: jnp.asarray(x, dtype=jnp.float32), params_ref_host
                 )
                 for m_i in range(num_mb):
                     b_j = jnp.asarray(mb_b[m_i], dtype=jnp.int32)
                     p_j = jnp.asarray(mb_p[m_i], dtype=jnp.int32)
                     m_j = jnp.asarray(mb_m[m_i], dtype=jnp.bool_)
                     olp, _ = compute_logprobs_fn(params_pure, b_j, p_j, m_j)
-                    rlp, _ = compute_logprobs_fn(params_ref_f32, b_j, p_j, m_j)
+                    rlp, _ = compute_logprobs_fn(params_ref_dev, b_j, p_j, m_j)
                     old_lps.append(jax.lax.stop_gradient(olp))
                     ref_lps.append(jax.lax.stop_gradient(rlp))
+                del params_ref_dev
 
                 micro_batches = {
                     "byte_ids": jnp.asarray(mb_b, dtype=jnp.int32),
