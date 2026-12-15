@@ -34,6 +34,30 @@ _LOCAL_VARS = (
     "top", "low", "mid", "gap", "dif", "tot", "rem", "len_v", "hit", "num",
 )
 
+# High-diversity multi-word identifiers used when `use_diverse_local_vars=True`
+# to teach byte-level copying of arbitrary unseen local names inside minimal hunk spans.
+_DIVERSE_RUST_VARS = (
+    "retry_ms", "batch_lim", "cache_key", "slot_id", "chunk_len", "queue_cap",
+    "frame_cnt", "token_buf", "score_sum", "lease_ttl", "packet_sz", "header_val",
+    "query_raw", "input_str", "drift_val", "metric_hi", "quota_rem", "gauge_cur",
+    "shard_idx", "entry_ref", "burst_cap", "stage_num", "probe_cnt", "trace_seq",
+    "pulse_gap", "stamp_ms", "grade_min", "pivot_pos", "width_px", "depth_max",
+    "align_pad", "route_tag", "event_age", "field_off", "label_len", "block_crc",
+    "worker_id", "epoch_seq", "slice_end", "group_key", "table_row", "meter_avg",
+    "range_top", "index_pos", "delta_sum", "ratio_num", "clamp_hi", "guard_cnt",
+)
+
+_DIVERSE_TS_VARS = (
+    "retryMs", "batchLimit", "cacheKey", "slotId", "chunkLen", "queueCap",
+    "frameCount", "tokenBuf", "scoreSum", "leaseTtl", "packetSize", "headerVal",
+    "queryRaw", "inputText", "driftVal", "metricHi", "quotaRem", "gaugeCur",
+    "shardIdx", "entryRef", "burstCap", "stageNum", "probeCount", "traceSeq",
+    "pulseGap", "stampMs", "gradeMin", "pivotPos", "widthPx", "depthMax",
+    "alignPad", "routeTag", "eventAge", "fieldOff", "labelLen", "blockCrc",
+    "workerId", "epochSeq", "sliceEnd", "groupKey", "tableRow", "meterAvg",
+    "rangeTop", "indexPos", "deltaSum", "ratioNum", "clampHi", "guardCount",
+)
+
 
 def _fresh_snake(rng: np.random.Generator, used: set[str]) -> str:
     for _ in range(64):
@@ -77,9 +101,21 @@ def _fresh_pascal(rng: np.random.Generator, used: set[str]) -> str:
     return cand
 
 
-def _pick_distinct_vars(rng: np.random.Generator, k: int) -> list[str]:
-    idxs = rng.choice(len(_LOCAL_VARS), size=k, replace=False)
-    return [_LOCAL_VARS[int(i)] for i in idxs]
+def _pick_distinct_vars(
+    rng: np.random.Generator,
+    k: int,
+    *,
+    pool: tuple[str, ...] = _LOCAL_VARS,
+    forbidden: set[str] | None = None,
+) -> list[str]:
+    if forbidden:
+        avail = [v for v in pool if v not in forbidden]
+        if len(avail) < k:
+            avail = list(pool)
+    else:
+        avail = list(pool)
+    idxs = rng.choice(len(avail), size=k, replace=False)
+    return [avail[int(i)] for i in idxs]
 
 
 def generate_procedural_rust_clusters(
@@ -87,16 +123,21 @@ def generate_procedural_rust_clusters(
     *,
     seed: int = 1009,
     forbidden_symbols: set[str] | None = None,
+    use_diverse_local_vars: bool = False,
+    cluster_prefix: str = "rs_proc",
 ) -> list[CodeCluster]:
     """Generate `count` structurally diverse standalone Rust 2021 Train clusters."""
     rng = np.random.default_rng(seed)
     used: set[str] = set(forbidden_symbols or ())
     clusters: list[CodeCluster] = []
+    var_pool = _DIVERSE_RUST_VARS if use_diverse_local_vars else _LOCAL_VARS
 
     for i in range(count):
         arch = i % 8
         fn_name = _fresh_snake(rng, used)
-        v1, v2, v3 = _pick_distinct_vars(rng, 3)
+        v1, v2, v3 = _pick_distinct_vars(
+            rng, 3, pool=var_pool, forbidden=used if use_diverse_local_vars else None
+        )
         c1 = int(rng.integers(1, 25))
         c2 = int(rng.integers(2, 12))
         fpath = f"src/gen_rs/{fn_name}.rs"
@@ -266,7 +307,7 @@ def generate_procedural_rust_clusters(
 
         clusters.append(
             CodeCluster(
-                cluster_id=f"rs_proc_{i:03d}_{fn_name}",
+                cluster_id=f"{cluster_prefix}_{i:03d}_{fn_name}",
                 split="train",
                 language="rust",
                 file_path=fpath,
@@ -284,17 +325,22 @@ def generate_procedural_ts_clusters(
     *,
     seed: int = 2027,
     forbidden_symbols: set[str] | None = None,
+    use_diverse_local_vars: bool = False,
+    cluster_prefix: str = "ts_proc",
 ) -> list[CodeCluster]:
     """Generate `count` structurally diverse standalone strict TypeScript Train clusters."""
     rng = np.random.default_rng(seed)
     used: set[str] = set(forbidden_symbols or ())
     clusters: list[CodeCluster] = []
+    var_pool = _DIVERSE_TS_VARS if use_diverse_local_vars else _LOCAL_VARS
 
     for i in range(count):
         arch = i % 7
         fn_name = _fresh_camel(rng, used)
         ty_name = _fresh_pascal(rng, used)
-        v1, v2, v3 = _pick_distinct_vars(rng, 3)
+        v1, v2, v3 = _pick_distinct_vars(
+            rng, 3, pool=var_pool, forbidden=used if use_diverse_local_vars else None
+        )
         c1 = int(rng.integers(1, 20))
         c2 = int(rng.integers(2, 10))
         fpath = f"src/gen_ts/{fn_name}.ts"
@@ -438,7 +484,7 @@ def generate_procedural_ts_clusters(
 
         clusters.append(
             CodeCluster(
-                cluster_id=f"ts_proc_{i:03d}_{fn_name}",
+                cluster_id=f"{cluster_prefix}_{i:03d}_{fn_name}",
                 split="train",
                 language="typescript",
                 file_path=fpath,

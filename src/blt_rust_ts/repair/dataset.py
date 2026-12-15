@@ -30,11 +30,17 @@ import numpy as np
 from blt_rust_ts.bytes import PAD_BYTE
 from blt_rust_ts.patcher import heuristic_byte_entropies
 from blt_rust_ts.repack import repack_sequence_from_entropies, write_bltshard
+from blt_rust_ts.repair.hunk import apply_hunk_patch, extract_minimal_hunk_patch
 from blt_rust_ts.repair.procedural import (
     generate_procedural_rust_clusters,
     generate_procedural_ts_clusters,
 )
-from blt_rust_ts.repair.protocol import RepairTask, save_repair_tasks
+from blt_rust_ts.repair.protocol import (
+    RepairFormat,
+    RepairTask,
+    load_repair_tasks,
+    save_repair_tasks,
+)
 from blt_rust_ts.repair.rust_corpus import (
     RUST_EVAL_CLUSTERS,
     RUST_TRAIN_CLUSTERS,
@@ -398,10 +404,50 @@ def verify_zero_leak(
     }
 
 
+def verify_hunk_roundtrip_all(tasks: Sequence[RepairTask]) -> dict[str, Any]:
+    """Verify 100% lossless roundtrip of `extract_minimal_hunk_patch` + `apply_hunk_patch`."""
+    full_bytes: list[int] = []
+    hunk_bytes: list[int] = []
+    ok_count = 0
+    failures: list[str] = []
+
+    for task in tasks:
+        if task.buggy_code == task.fixed_code:
+            failures.append(f"{task.task_id}: identical buggy/fixed")
+            continue
+        try:
+            patch = extract_minimal_hunk_patch(task.buggy_code, task.fixed_code)
+            res = apply_hunk_patch(task.buggy_code, patch)
+        except Exception as exc:
+            failures.append(f"{task.task_id}: exception {exc}")
+            continue
+        if not res.ok or res.patched_code != task.fixed_code:
+            failures.append(f"{task.task_id}: apply_ok={res.ok} err={res.error}")
+            continue
+        ok_count += 1
+        full_bytes.append(len(task.fixed_code.encode("utf-8")))
+        hunk_bytes.append(len(patch.encode("utf-8")))
+
+    mean_full = sum(full_bytes) / max(len(full_bytes), 1)
+    mean_hunk = sum(hunk_bytes) / max(len(hunk_bytes), 1)
+    return {
+        "total": len(tasks),
+        "roundtrip_ok": ok_count,
+        "all_passed": ok_count == len(tasks) and len(failures) == 0,
+        "full_mean_bytes": round(mean_full, 1),
+        "full_max_bytes": max(full_bytes) if full_bytes else 0,
+        "hunk_mean_bytes": round(mean_hunk, 1),
+        "hunk_max_bytes": max(hunk_bytes) if hunk_bytes else 0,
+        "compression_ratio": round(mean_full / max(mean_hunk, 1e-6), 2),
+        "failures": failures[:10],
+    }
+
+
 def pack_tasks_to_bltshard(
     tasks: Sequence[RepairTask],
     output_dir: str | Path,
     *,
+    repair_format: RepairFormat = "full",
     seq_len: int = 1024,
     max_patches: int = 256,
     max_patch_len: int = 16,
@@ -435,7 +481,7 @@ def pack_tasks_to_bltshard(
     max_sample_len = 0
 
     for row_i, task_idx in enumerate(order):
-        raw = tasks[task_idx].sample_bytes(add_bos_eos=True)
+        raw = tasks[task_idx].sample_bytes(add_bos_eos=True, repair_format=repair_format)
         max_sample_len = max(max_sample_len, len(raw))
         u8 = np.full(seq_len, PAD_BYTE, dtype=np.uint8)
         copy_n = min(len(raw), seq_len)
@@ -469,6 +515,7 @@ def pack_tasks_to_bltshard(
         max_patch_len=max_patch_len,
     )
     meta = {
+        "repair_format": repair_format,
         "num_samples": n,
         "seq_len": seq_len,
         "max_patches": max_patches,
@@ -601,9 +648,178 @@ def harvest_repo_copy_anchors(
     return anchors
 
 
+def build_hunk_dataset_from_base(
+    base_train_jsonl: str | Path,
+    base_eval_jsonl: str | Path,
+    output_dir: str | Path,
+    *,
+    extra_diverse_clusters_per_lang: int = 200,
+    seq_len: int = 1024,
+    max_patches: int = 256,
+    max_workers: int = 8,
+    verify_tests: bool = True,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Build a 100%-roundtrip, zero-leak Hunk dataset preserving the exact 64 Held-out Eval tasks.
+
+    Starts from the existing verified `train_rlvr.jsonl` (2,400 tasks) and exact `eval_heldout.jsonl`
+    (64 tasks), optionally appends `extra_diverse_clusters_per_lang` real-compiler-verified Train
+    clusters with high-diversity multi-word local variable names (strictly disjoint from all Eval
+    symbols & identifiers), audits `zero_leak_passed=True` and 100% Hunk roundtrip, and packs
+    `hunk`-formatted `.bltshard` files ready for 30M entropy repacking.
+    """
+    out_root = Path(output_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    base_train = load_repair_tasks(base_train_jsonl)
+    eval_tasks = load_repair_tasks(base_eval_jsonl)
+
+    # Collect all Eval identifiers (exported + local) and existing Train symbols to guarantee
+    # strictly zero overlap in any extra procedural clusters.
+    ident_re = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
+    forbidden_syms: set[str] = set()
+    for t in eval_tasks:
+        forbidden_syms.update(_extract_symbols(t.fixed_code))
+        forbidden_syms.update(_extract_symbols(t.buggy_code))
+        forbidden_syms.update(ident_re.findall(t.fixed_code))
+        forbidden_syms.update(ident_re.findall(t.buggy_code))
+    for t in base_train:
+        forbidden_syms.update(_extract_symbols(t.fixed_code))
+
+    extra_train: list[RepairTask] = []
+    all_warnings: list[str] = []
+    if extra_diverse_clusters_per_lang > 0:
+        div_rs = generate_procedural_rust_clusters(
+            extra_diverse_clusters_per_lang,
+            seed=seed + 5101,
+            forbidden_symbols=forbidden_syms,
+            use_diverse_local_vars=True,
+            cluster_prefix="rs_div",
+        )
+        for c in div_rs:
+            forbidden_syms.update(_extract_symbols(c.clean_code))
+        div_ts = generate_procedural_ts_clusters(
+            extra_diverse_clusters_per_lang,
+            seed=seed + 6203,
+            forbidden_symbols=forbidden_syms,
+            use_diverse_local_vars=True,
+            cluster_prefix="ts_div",
+        )
+        extra_clusters = [*div_rs, *div_ts]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
+            futs = [
+                pool.submit(
+                    _synthesize_single_cluster,
+                    c,
+                    max_sample_bytes=seq_len - 4,
+                    verify_tests=verify_tests,
+                    num_procedural_variants=0,
+                    seed=seed,
+                )
+                for c in extra_clusters
+            ]
+            for fut in futs:
+                tasks_c, warns_c = fut.result()
+                extra_train.extend(tasks_c)
+                all_warnings.extend(warns_c)
+
+    all_train = [*base_train, *extra_train]
+    all_train.sort(key=lambda t: t.task_id)
+    eval_tasks.sort(key=lambda t: t.task_id)
+
+    # 1. Strict 0-leak verification against the exact 64 Held-out Eval tasks.
+    leak_report = verify_zero_leak(all_train, eval_tasks)
+    if not leak_report["zero_leak_passed"]:
+        raise RuntimeError(f"Zero-leak audit FAILED: {json.dumps(leak_report, indent=2)}")
+
+    # 2. Strict 100% Hunk roundtrip verification on every single Train & Eval task.
+    rt_train = verify_hunk_roundtrip_all(all_train)
+    rt_eval = verify_hunk_roundtrip_all(eval_tasks)
+    if not rt_train["all_passed"] or not rt_eval["all_passed"]:
+        raise RuntimeError(
+            f"Hunk roundtrip audit FAILED: train={rt_train['failures']} eval={rt_eval['failures']}"
+        )
+
+    save_repair_tasks(all_train, out_root / "train_repair.jsonl")
+    save_repair_tasks(all_train, out_root / "train_rlvr.jsonl")
+    save_repair_tasks(eval_tasks, out_root / "eval_heldout.jsonl")
+
+    raw_shards_dir = out_root / "shards_raw"
+    train_pack_meta = pack_tasks_to_bltshard(
+        all_train,
+        raw_shards_dir / "train",
+        repair_format="hunk",
+        seq_len=seq_len,
+        max_patches=max_patches,
+        seed=seed,
+        shuffle=True,
+    )
+    eval_pack_meta = pack_tasks_to_bltshard(
+        eval_tasks,
+        raw_shards_dir / "val",
+        repair_format="hunk",
+        seq_len=seq_len,
+        max_patches=max_patches,
+        seed=seed + 1,
+        shuffle=False,
+    )
+
+    def _split_stats(items: Sequence[RepairTask]) -> dict[str, Any]:
+        by_lang = Counter(t.language for t in items)
+        by_cat = Counter(f"{t.language}:{t.bug_category}" for t in items)
+        prompt_lens = [len(t.prompt_bytes(repair_format="hunk")) for t in items]
+        sample_lens = [len(t.sample_bytes(repair_format="hunk")) for t in items]
+        return {
+            "total": len(items),
+            "by_language": dict(sorted(by_lang.items())),
+            "by_category": dict(sorted(by_cat.items())),
+            "prompt_bytes_max": max(prompt_lens) if prompt_lens else 0,
+            "sample_bytes_mean": round(sum(sample_lens) / max(len(sample_lens), 1), 1),
+            "sample_bytes_max": max(sample_lens) if sample_lens else 0,
+        }
+
+    hunk_rt_summary = {
+        "train_total": rt_train["total"],
+        "train_roundtrip_ok": rt_train["roundtrip_ok"],
+        "train_full_mean_bytes": rt_train["full_mean_bytes"],
+        "train_hunk_mean_bytes": rt_train["hunk_mean_bytes"],
+        "train_hunk_max_bytes": rt_train["hunk_max_bytes"],
+        "train_compression_ratio": rt_train["compression_ratio"],
+        "eval_total": rt_eval["total"],
+        "eval_roundtrip_ok": rt_eval["roundtrip_ok"],
+        "eval_full_mean_bytes": rt_eval["full_mean_bytes"],
+        "eval_hunk_mean_bytes": rt_eval["hunk_mean_bytes"],
+        "eval_hunk_max_bytes": rt_eval["hunk_max_bytes"],
+        "eval_compression_ratio": rt_eval["compression_ratio"],
+        "all_passed": True,
+    }
+
+    stats = {
+        "repair_format": "hunk",
+        "output_dir": str(out_root),
+        "base_train_count": len(base_train),
+        "extra_diverse_train_count": len(extra_train),
+        "train": _split_stats(all_train),
+        "eval_heldout": _split_stats(eval_tasks),
+        "hunk_roundtrip": hunk_rt_summary,
+        "leak_check": leak_report,
+        "shards_raw": {"train": train_pack_meta, "val": eval_pack_meta},
+        "warnings_count": len(all_warnings),
+        "warnings": all_warnings[:20],
+    }
+    (out_root / "leak_check_report.json").write_text(
+        json.dumps(leak_report, indent=2), encoding="utf-8"
+    )
+    (out_root / "dataset_stats.json").write_text(
+        json.dumps(stats, indent=2), encoding="utf-8"
+    )
+    return stats
+
+
 def build_repair_dataset(
     output_dir: str | Path,
     *,
+    repair_format: RepairFormat = "full",
     seq_len: int = 1024,
     max_patches: int = 256,
     max_workers: int = 6,
@@ -704,6 +920,7 @@ def build_repair_dataset(
     train_pack_meta = pack_tasks_to_bltshard(
         mid_train_tasks,
         raw_shards_dir / "train",
+        repair_format=repair_format,
         seq_len=seq_len,
         max_patches=max_patches,
         seed=seed,
@@ -712,6 +929,7 @@ def build_repair_dataset(
     eval_pack_meta = pack_tasks_to_bltshard(
         eval_tasks,
         raw_shards_dir / "val",
+        repair_format=repair_format,
         seq_len=seq_len,
         max_patches=max_patches,
         seed=seed + 1,
@@ -721,8 +939,8 @@ def build_repair_dataset(
     def _split_stats(items: Sequence[RepairTask]) -> dict[str, Any]:
         by_lang = Counter(t.language for t in items)
         by_cat = Counter(f"{t.language}:{t.bug_category}" for t in items)
-        prompt_lens = [len(t.prompt_bytes()) for t in items]
-        sample_lens = [len(t.sample_bytes()) for t in items]
+        prompt_lens = [len(t.prompt_bytes(repair_format=repair_format)) for t in items]
+        sample_lens = [len(t.sample_bytes(repair_format=repair_format)) for t in items]
         return {
             "total": len(items),
             "by_language": dict(sorted(by_lang.items())),
@@ -770,21 +988,39 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     parser.add_argument("--procedural-clusters-per-lang", type=int, default=120)
     parser.add_argument("--copy-anchor-repos", type=str, default=None)
     parser.add_argument("--copy-anchor-per-lang", type=int, default=0)
+    parser.add_argument("--repair-format", type=str, choices=("full", "hunk"), default="full")
+    parser.add_argument("--from-base-train", type=str, default=None)
+    parser.add_argument("--from-base-eval", type=str, default=None)
+    parser.add_argument("--extra-diverse-clusters-per-lang", type=int, default=200)
     parser.add_argument("--skip-tests", action="store_true")
     args = parser.parse_args(argv)
 
-    stats = build_repair_dataset(
-        args.output_dir,
-        seq_len=args.seq_len,
-        max_patches=args.max_patches,
-        max_workers=args.max_workers,
-        verify_tests=not args.skip_tests,
-        num_procedural_variants=args.num_procedural_variants,
-        procedural_clusters_per_lang=args.procedural_clusters_per_lang,
-        copy_anchor_repos=args.copy_anchor_repos,
-        copy_anchor_per_lang=args.copy_anchor_per_lang,
-        seed=args.seed,
-    )
+    if args.from_base_train and args.from_base_eval:
+        stats = build_hunk_dataset_from_base(
+            args.from_base_train,
+            args.from_base_eval,
+            args.output_dir,
+            extra_diverse_clusters_per_lang=args.extra_diverse_clusters_per_lang,
+            seq_len=args.seq_len,
+            max_patches=args.max_patches,
+            max_workers=args.max_workers,
+            verify_tests=not args.skip_tests,
+            seed=args.seed,
+        )
+    else:
+        stats = build_repair_dataset(
+            args.output_dir,
+            repair_format=args.repair_format,
+            seq_len=args.seq_len,
+            max_patches=args.max_patches,
+            max_workers=args.max_workers,
+            verify_tests=not args.skip_tests,
+            num_procedural_variants=args.num_procedural_variants,
+            procedural_clusters_per_lang=args.procedural_clusters_per_lang,
+            copy_anchor_repos=args.copy_anchor_repos,
+            copy_anchor_per_lang=args.copy_anchor_per_lang,
+            seed=args.seed,
+        )
     print(json.dumps(stats, indent=2), flush=True)
     return stats
 

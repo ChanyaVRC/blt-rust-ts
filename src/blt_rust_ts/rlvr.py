@@ -32,7 +32,7 @@ from blt_rust_ts.model.blt import BLTModel, compute_repair_completion_mask
 from blt_rust_ts.model.config import BLTConfig, EntropyModelConfig, TrainConfig
 from blt_rust_ts.patcher import heuristic_byte_entropies
 from blt_rust_ts.repack import _as_pure_dict, repack_sequence_from_entropies, save_params_npz
-from blt_rust_ts.repair.protocol import RepairTask, extract_repair_completion
+from blt_rust_ts.repair.protocol import RepairFormat, RepairTask, extract_repair_completion
 from blt_rust_ts.repair.verifier import verify_repair_batch
 from blt_rust_ts.train import apply_dynamic_loss_scale_update, init_loss_scale_state
 
@@ -62,6 +62,7 @@ class RLVRConfig:
     max_new_bytes: int = 448
     verify_workers: int = 8
     run_tests: bool = True
+    repair_format: RepairFormat = "full"
     seed: int = 42
     log_every: int = 1
 
@@ -511,7 +512,7 @@ def run_rlvr_training(
             expanded_prompts: list[bytes] = []
             expanded_seeds: list[int] = []
             for p_i, task in enumerate(step_tasks):
-                p_bytes = task.prompt_bytes()
+                p_bytes = task.prompt_bytes(repair_format=rlvr_cfg.repair_format)
                 for g_i in range(rlvr_cfg.group_size):
                     expanded_tasks.append(task)
                     expanded_prompts.append(p_bytes)
@@ -536,6 +537,7 @@ def run_rlvr_training(
             verifications = verify_repair_batch(
                 expanded_tasks,
                 candidates,
+                repair_format=rlvr_cfg.repair_format,
                 run_tests=rlvr_cfg.run_tests,
                 max_workers=rlvr_cfg.verify_workers,
             )
@@ -549,6 +551,7 @@ def run_rlvr_training(
                 adv_clip=rlvr_cfg.advantage_clip,
             )
 
+            apply_rate = float(np.mean([1.0 if v.patch_applied else 0.0 for v in verifications]))
             pass_rate = float(np.mean([1.0 if v.passed else 0.0 for v in verifications]))
             compile_rate = float(np.mean([1.0 if v.compile_ok else 0.0 for v in verifications]))
             cheat_rate = float(np.mean([1.0 if v.is_cheat else 0.0 for v in verifications]))
@@ -635,6 +638,7 @@ def run_rlvr_training(
             record = {
                 "step": step,
                 "mean_reward": round(mean_reward, 4),
+                "apply_rate": round(apply_rate, 4),
                 "pass_rate": round(pass_rate, 4),
                 "compile_rate": round(compile_rate, 4),
                 "cheat_rate": round(cheat_rate, 4),
@@ -658,7 +662,7 @@ def run_rlvr_training(
             if step == 1 or step % max(rlvr_cfg.log_every, 1) == 0 or step == rlvr_cfg.num_steps:
                 print(
                     f"[rlvr] step={step:3d}/{rlvr_cfg.num_steps} | reward={mean_reward:+.3f} "
-                    f"| pass={pass_rate*100:5.1f}% | comp={compile_rate*100:5.1f}% "
+                    f"| apply={apply_rate*100:5.1f}% | pass={pass_rate*100:5.1f}% | comp={compile_rate*100:5.1f}% "
                     f"| cheat={cheat_rate*100:4.1f}% | kl={kl_val:.4f} | loss={loss_val:+.4f} "
                     f"| gnorm={grad_norm_val:.3f} | t={step_s:.1f}s (g={gen_s:.1f} v={ver_s:.1f} u={upd_s:.1f})",
                     flush=True,

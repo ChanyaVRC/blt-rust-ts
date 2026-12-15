@@ -394,6 +394,7 @@ def cmd_mid_stage(args: argparse.Namespace) -> dict[str, Any]:
             base_params,
             eval_tasks,
             stage_name="Stage 0: Base 150M",
+            repair_format=args.repair_format,
             val_shards=val_shards_uri,
             entropy_model_cfg=ent_cfg,
             entropy_params=ent_params,
@@ -409,7 +410,9 @@ def cmd_mid_stage(args: argparse.Namespace) -> dict[str, Any]:
             cache_dir=cache,
         )
         print(
-            f"[stage0] Base 150M: comp_bpb={stage0_report['val_bpb']['completion_bpb']:.4f} "
+            f"[stage0] Base 150M ({args.repair_format}): comp_bpb={stage0_report['val_bpb']['completion_bpb']:.4f} "
+            f"| apply@1={stage0_report['overall']['apply_at_1']*100:.1f}% "
+            f"| compile@1={stage0_report['overall']['compile_at_1']*100:.1f}% "
             f"| pass@1={stage0_report['overall']['pass_at_1']*100:.1f}% "
             f"| pass@{args.eval_k}={stage0_report['overall']['pass_at_k']*100:.1f}% "
             f"| reward@1={stage0_report['overall']['mean_reward_at_1']:+.3f} "
@@ -447,7 +450,8 @@ def cmd_mid_stage(args: argparse.Namespace) -> dict[str, Any]:
         cfg,
         mid_params,
         eval_tasks,
-        stage_name="Stage 1: Repair Mid-trained 150M",
+        stage_name="Stage 1: Hunk Mid-trained 150M" if args.repair_format == "hunk" else "Stage 1: Repair Mid-trained 150M",
+        repair_format=args.repair_format,
         val_shards=val_shards_uri,
         entropy_model_cfg=ent_cfg,
         entropy_params=ent_params,
@@ -463,7 +467,9 @@ def cmd_mid_stage(args: argparse.Namespace) -> dict[str, Any]:
         cache_dir=cache,
     )
     print(
-        f"[stage1] Mid 150M: comp_bpb={stage1_report['val_bpb']['completion_bpb']:.4f} "
+        f"[stage1] Mid 150M ({args.repair_format}): comp_bpb={stage1_report['val_bpb']['completion_bpb']:.4f} "
+        f"| apply@1={stage1_report['overall']['apply_at_1']*100:.1f}% "
+        f"| compile@1={stage1_report['overall']['compile_at_1']*100:.1f}% "
         f"| pass@1={stage1_report['overall']['pass_at_1']*100:.1f}% "
         f"| pass@{args.eval_k}={stage1_report['overall']['pass_at_k']*100:.1f}% "
         f"| reward@1={stage1_report['overall']['mean_reward_at_1']:+.3f} "
@@ -537,6 +543,7 @@ def cmd_rlvr_stage(args: argparse.Namespace) -> dict[str, Any]:
         max_patches=cfg.packer.max_patches,
         max_new_bytes=args.max_new_bytes,
         verify_workers=args.verify_workers,
+        repair_format=args.repair_format,
         seed=args.seed,
     )
 
@@ -570,7 +577,8 @@ def cmd_rlvr_stage(args: argparse.Namespace) -> dict[str, Any]:
         cfg,
         rlvr_params,
         eval_tasks,
-        stage_name="Stage 2: RLVR 150M",
+        stage_name="Stage 2: Hunk RLVR 150M" if args.repair_format == "hunk" else "Stage 2: RLVR 150M",
+        repair_format=args.repair_format,
         val_shards=val_shards_uri,
         entropy_model_cfg=ent_cfg,
         entropy_params=ent_params,
@@ -586,7 +594,9 @@ def cmd_rlvr_stage(args: argparse.Namespace) -> dict[str, Any]:
         cache_dir=cache,
     )
     print(
-        f"[stage2] RLVR 150M: comp_bpb={stage2_report['val_bpb']['completion_bpb']:.4f} "
+        f"[stage2] RLVR 150M ({args.repair_format}): comp_bpb={stage2_report['val_bpb']['completion_bpb']:.4f} "
+        f"| apply@1={stage2_report['overall']['apply_at_1']*100:.1f}% "
+        f"| compile@1={stage2_report['overall']['compile_at_1']*100:.1f}% "
         f"| pass@1={stage2_report['overall']['pass_at_1']*100:.1f}% "
         f"| pass@{args.eval_k}={stage2_report['overall']['pass_at_k']*100:.1f}% "
         f"| reward@1={stage2_report['overall']['mean_reward_at_1']:+.3f} "
@@ -624,16 +634,25 @@ def cmd_rlvr_stage(args: argparse.Namespace) -> dict[str, Any]:
         ds_local = ensure_local_file(args.dataset_stats_json, cache_dir=cache)
         dataset_stats = json.loads(ds_local.read_text(encoding="utf-8"))
 
+    baseline_full_stages = None
+    if args.full_baseline_report:
+        fb_local = ensure_local_file(args.full_baseline_report, cache_dir=cache)
+        fb_json = json.loads(fb_local.read_text(encoding="utf-8"))
+        baseline_full_stages = fb_json.get("stages")
+
     full_report = {
         "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "repair_format": args.repair_format,
         "dataset_stats": dataset_stats,
         "rlvr_summary": rlvr_summary,
+        "baseline_full_stages": baseline_full_stages,
         "stages": stages,
     }
     md_text = render_three_stage_markdown(
         stages,
         dataset_stats=dataset_stats,
         rlvr_summary=rlvr_summary,
+        baseline_full_stages=baseline_full_stages,
     )
     fr_bytes = json.dumps(full_report, indent=2).encode("utf-8")
     md_bytes = md_text.encode("utf-8")
@@ -676,6 +695,7 @@ def cmd_eval_stage(args: argparse.Namespace) -> dict[str, Any]:
         params,
         eval_tasks,
         stage_name=args.stage_name,
+        repair_format=args.repair_format,
         val_shards=val_shards_uri,
         entropy_model_cfg=ent_cfg,
         entropy_params=ent_params,
@@ -690,7 +710,8 @@ def cmd_eval_stage(args: argparse.Namespace) -> dict[str, Any]:
         cache_dir=cache,
     )
     print(
-        f"[eval-stage] {args.stage_name}: comp_bpb={report['val_bpb']['completion_bpb']:.4f} "
+        f"[eval-stage] {args.stage_name} ({args.repair_format}): comp_bpb={report['val_bpb']['completion_bpb']:.4f} "
+        f"| apply@1={report['overall']['apply_at_1']*100:.1f}% "
         f"| pass@1={report['overall']['pass_at_1']*100:.1f}% "
         f"| pass@{args.eval_k}={report['overall']['pass_at_k']*100:.1f}% "
         f"| compile@1={report['overall']['compile_at_1']*100:.1f}% "
@@ -726,6 +747,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--eval-temperature", type=float, default=0.65)
         p.add_argument("--max-new-bytes", type=int, default=448)
         p.add_argument("--verify-workers", type=int, default=8)
+        p.add_argument("--repair-format", type=str, choices=("full", "hunk"), default="full")
 
     p_mid = sub.add_parser("mid-stage", help="Repack + Stage 0 Base Eval + Mid-training + Stage 1 Eval.")
     _add_common(p_mid)
@@ -745,6 +767,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rlvr.add_argument("--mid-weights", type=str, required=True)
     p_rlvr.add_argument("--train-rlvr-jsonl", type=str, required=True)
     p_rlvr.add_argument("--dataset-stats-json", type=str, default=None)
+    p_rlvr.add_argument("--full-baseline-report", type=str, default=None)
     p_rlvr.add_argument("--export-rlvr-npz", type=str, required=True)
     p_rlvr.add_argument("--rlvr-steps", type=int, default=40)
     p_rlvr.add_argument("--prompts-per-step", type=int, default=4)

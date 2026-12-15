@@ -9,7 +9,7 @@ from __future__ import annotations
 import dataclasses
 import json
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Literal, Sequence
 
 from blt_rust_ts.bytes import (
     DIFF_NEW_BYTE,
@@ -18,6 +18,12 @@ from blt_rust_ts.bytes import (
     decode_bytes,
     encode_segments,
 )
+from blt_rust_ts.repair.hunk import (
+    extract_minimal_hunk_patch,
+    format_numbered_source,
+)
+
+RepairFormat = Literal["full", "hunk"]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -39,20 +45,27 @@ class RepairTask:
     buggy_error_count: int = 1
     metadata: dict[str, Any] = dataclasses.field(default_factory=dict)
 
-    def prompt_bytes(self) -> bytes:
+    def prompt_bytes(self, *, repair_format: RepairFormat = "full") -> bytes:
         return format_repair_prompt(
             self.file_path,
             self.buggy_code,
             self.compiler_diag,
+            repair_format=repair_format,
         )
 
-    def sample_bytes(self, *, add_bos_eos: bool = True) -> bytes:
+    def sample_bytes(
+        self,
+        *,
+        add_bos_eos: bool = True,
+        repair_format: RepairFormat = "full",
+    ) -> bytes:
         return format_repair_sample(
             self.file_path,
             self.buggy_code,
             self.compiler_diag,
             self.fixed_code,
             add_bos_eos=add_bos_eos,
+            repair_format=repair_format,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -99,8 +112,20 @@ def format_repair_prompt(
     compiler_diag: str,
     *,
     add_bos: bool = True,
+    repair_format: RepairFormat = "full",
 ) -> bytes:
-    """Format the repair prompt ending right after `<|diff_new|>`."""
+    """Format the repair prompt ending right after `<|diff_new|>`.
+
+    - `repair_format="full"`: raw `buggy_code` inside `<|diff_old|>`.
+    - `repair_format="hunk"`: 1-based line-numbered source (`01| ...`) inside `<|diff_old|>`.
+    """
+    if repair_format == "hunk":
+        old_payload = format_numbered_source(buggy_code)
+    elif repair_format == "full":
+        old_payload = buggy_code
+    else:
+        raise ValueError(f"Unsupported repair_format: {repair_format!r}")
+
     parts: list[str | ControlByte] = []
     if add_bos:
         parts.append(ControlByte.BOS)
@@ -109,7 +134,7 @@ def format_repair_prompt(
             ControlByte.FILE,
             f"{file_path}\n",
             ControlByte.DIFF_OLD,
-            buggy_code,
+            old_payload,
             ControlByte.DIAG,
             compiler_diag,
             ControlByte.DIFF_NEW,
@@ -125,11 +150,25 @@ def format_repair_sample(
     fixed_code: str,
     *,
     add_bos_eos: bool = True,
+    repair_format: RepairFormat = "full",
 ) -> bytes:
     """Format a complete code-repair training sequence in UTF-8 control protocol."""
+    if repair_format == "hunk":
+        completion_payload = extract_minimal_hunk_patch(buggy_code, fixed_code)
+    elif repair_format == "full":
+        completion_payload = fixed_code
+    else:
+        raise ValueError(f"Unsupported repair_format: {repair_format!r}")
+
     parts: list[str | ControlByte | bytes] = [
-        format_repair_prompt(file_path, buggy_code, compiler_diag, add_bos=add_bos_eos),
-        fixed_code,
+        format_repair_prompt(
+            file_path,
+            buggy_code,
+            compiler_diag,
+            add_bos=add_bos_eos,
+            repair_format=repair_format,
+        ),
+        completion_payload,
     ]
     if add_bos_eos:
         parts.append(ControlByte.EOS)

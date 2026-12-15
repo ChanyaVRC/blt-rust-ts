@@ -1,0 +1,585 @@
+"""Generic line-anchored minimal Hunk / Search-Replace diff protocol and strict applier.
+
+Numbered source input (`<|diff_old|>`):
+    01| pub fn compute_backoff_ms(attempt: u32, base_ms: u64, cap_ms: u64) -> u64 {
+    02|     let delay = base_ms;
+    ...
+
+Generic patch output (`<|diff_new|>`), supporting 1..N hunks in original 1-based line coordinates:
+    1. Intra-line minimal unique Search/Replace (`s`):
+           @L02 s
+           -let delay
+           +let mut delay
+       Matches `old_span` strictly once (`line.count(old_span) == 1`) on original line `n`
+       and replaces it with `new_span` without touching unrelated identifiers on that line.
+
+    2. Line-range Replace (`r`):
+           @L07-L08 r
+           +  const next = state.remaining > 0 ? state.remaining - 1 : 0;
+           +  return { remaining: next, label: state.label };
+       (Single-line replace uses `@L07 r`.)
+
+    3. Insert lines after line `n` (`i`, where `@L00 i` inserts before line 1):
+           @L00 i
+           +use std::collections::HashSet;
+           +
+
+    4. Delete lines (`d`):
+           @L02 d
+       (Multi-line delete uses `@L02-L03 d`.)
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import difflib
+import re
+from typing import Literal
+
+HunkOp = Literal["s", "r", "i", "d"]
+
+_HEADER_RE = re.compile(r"^@L(\d+)(?:-L(\d+))?\s+([srid])$")
+_SPAN_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|\s+|[^\w\s]")
+
+
+@dataclasses.dataclass(frozen=True)
+class HunkEdit:
+    """Single parsed line-anchored hunk operation in original 1-based coordinates."""
+
+    op: HunkOp
+    start_line: int
+    end_line: int
+    old_span: str = ""
+    new_lines: tuple[str, ...] = ()
+
+
+@dataclasses.dataclass(frozen=True)
+class HunkApplyResult:
+    """Deterministic result of validating and applying a hunk patch to `buggy_code`."""
+
+    ok: bool
+    patched_code: str
+    error: str = ""
+    num_hunks: int = 0
+    patch_bytes: int = 0
+
+
+def format_numbered_source(code: str) -> str:
+    """Prefix every line of `code` with 1-based zero-padded line numbers (`01| ...`).
+
+    Line numbers match `rustc` and `tsc` 1-based diagnostic line numbers exactly, while
+    fixed-width prefixes preserve visual indentation across lines 9 and 10.
+    """
+    if not code:
+        return ""
+    lines = code.splitlines()
+    width = max(2, len(str(len(lines))))
+    numbered = [f"{idx:0{width}d}| {line}" for idx, line in enumerate(lines, start=1)]
+    trailing = "\n" if code.endswith("\n") else ""
+    return "\n".join(numbered) + trailing
+
+
+def _fmt_line_tag(line_no: int, width: int) -> str:
+    return f"L{line_no:0{width}d}"
+
+
+def _extract_minimal_line_span(old_line: str, new_line: str) -> tuple[str, str] | None:
+    """Find a short, token-aligned, strictly unique `(old_span, new_span)` on a single line.
+
+    Returns `None` if no unique intra-line span exists or if the span is not meaningfully
+    shorter than replacing the whole line.
+    """
+    if old_line == new_line or not old_line:
+        return None
+
+    old_toks = _SPAN_TOKEN_RE.findall(old_line)
+    new_toks = _SPAN_TOKEN_RE.findall(new_line)
+    if not old_toks:
+        return None
+
+    # Common prefix tokens
+    prefix = 0
+    max_pref = min(len(old_toks), len(new_toks))
+    while prefix < max_pref and old_toks[prefix] == new_toks[prefix]:
+        prefix += 1
+
+    # Common suffix tokens (strictly non-overlapping with prefix)
+    suffix = 0
+    max_suff = min(len(old_toks) - prefix, len(new_toks) - prefix)
+    while (
+        suffix < max_suff
+        and old_toks[len(old_toks) - 1 - suffix] == new_toks[len(new_toks) - 1 - suffix]
+    ):
+        suffix += 1
+
+    left = prefix
+    right_old = len(old_toks) - suffix
+    right_new = len(new_toks) - suffix
+
+    def _cur_spans() -> tuple[str, str]:
+        return (
+            "".join(old_toks[left:right_old]),
+            "".join(new_toks[left:right_new]),
+        )
+
+    def _is_good(o_span: str, n_span: str) -> bool:
+        if not o_span or o_span == n_span:
+            return False
+        if old_line.count(o_span) != 1:
+            return False
+        # Avoid invisible leading/trailing whitespace edges whenever neighboring tokens exist.
+        if o_span[0].isspace() and left > 0:
+            return False
+        if o_span[-1].isspace() and right_old < len(old_toks):
+            return False
+        # Require either at least 3 non-whitespace chars or full-line span.
+        if len(o_span.strip()) >= 3:
+            return True
+        if left == 0 and right_old == len(old_toks):
+            return True
+        return False
+
+    # Expand outward cleanly (grabbing non-whitespace tokens together with intervening spaces)
+    # until the old span is strictly unique in `old_line` and has visible non-whitespace edges.
+    expand_left_next = True
+    while True:
+        o_span, n_span = _cur_spans()
+        if _is_good(o_span, n_span):
+            break
+        if left == 0 and right_old == len(old_toks):
+            break
+
+        # If one edge currently ends/starts in whitespace, fix that edge first!
+        if o_span and o_span[-1].isspace() and right_old < len(old_toks):
+            right_old += 1
+            right_new += 1
+            continue
+        if o_span and o_span[0].isspace() and left > 0:
+            left -= 1
+            continue
+
+        if expand_left_next and left > 0:
+            left -= 1
+            if left > 0 and old_toks[left].isspace() and not old_toks[left - 1].isspace():
+                left -= 1
+            expand_left_next = False
+        elif right_old < len(old_toks):
+            right_old += 1
+            right_new += 1
+            if (
+                right_old < len(old_toks)
+                and old_toks[right_old - 1].isspace()
+                and not old_toks[right_old].isspace()
+            ):
+                right_old += 1
+                right_new += 1
+            expand_left_next = True
+        elif left > 0:
+            left -= 1
+            expand_left_next = False
+        else:
+            break
+
+    o_span, n_span = _cur_spans()
+    if not o_span or o_span == n_span or old_line.count(o_span) != 1:
+        return None
+
+    # Strip matching leading/trailing whitespace if the trimmed span remains strictly unique.
+    lead_ws = len(o_span) - len(o_span.lstrip(" \t"))
+    if lead_ws > 0 and n_span.startswith(o_span[:lead_ws]):
+        cand_o = o_span[lead_ws:]
+        cand_n = n_span[lead_ws:]
+        if cand_o and cand_o != cand_n and len(cand_o.strip()) >= 3 and old_line.count(cand_o) == 1:
+            o_span, n_span = cand_o, cand_n
+    trail_ws = len(o_span) - len(o_span.rstrip(" \t"))
+    if trail_ws > 0 and n_span.endswith(o_span[-trail_ws:]):
+        cand_o = o_span[:-trail_ws]
+        cand_n = n_span[:-trail_ws]
+        if cand_o and cand_o != cand_n and len(cand_o.strip()) >= 3 and old_line.count(cand_o) == 1:
+            o_span, n_span = cand_o, cand_n
+
+    return o_span, n_span
+
+
+def _format_single_line_replace_or_span(
+    line_no: int,
+    old_line: str,
+    new_line: str,
+    width: int,
+) -> list[str]:
+    """Emit either `@Lxx s` (minimal span) or `@Lxx r` (full line), picking the more compact."""
+    tag = _fmt_line_tag(line_no, width)
+    r_lines = [f"@{tag} r", f"+{new_line}"]
+    r_bytes = len("\n".join(r_lines).encode("utf-8"))
+
+    span = _extract_minimal_line_span(old_line, new_line)
+    if span is not None:
+        o_span, n_span = span
+        # Prefer `s` whenever it meaningfully avoids copying unrelated parts of `old_line`
+        # (even if `s` has a tiny 2-6B overhead for the `-` line on medium lines, avoiding
+        # copying an unseen function/struct name or indentation pays off massively).
+        s_lines = [f"@{tag} s", f"-{o_span}", f"+{n_span}"]
+        s_bytes = len("\n".join(s_lines).encode("utf-8"))
+        old_coverage = len(o_span) / float(max(len(old_line), 1))
+        if old_coverage <= 0.72 and s_bytes <= r_bytes + 12:
+            return s_lines
+    return r_lines
+
+
+def extract_minimal_hunk_patch(buggy_code: str, fixed_code: str) -> str:
+    """Automatically extract a minimal, unambiguous, 100%-roundtrip hunk patch.
+
+    Works on arbitrary Rust/TypeScript (or any UTF-8 text) files using original 1-based
+    line coordinates. Raises `ValueError` if `buggy_code == fixed_code`.
+    """
+    if buggy_code == fixed_code:
+        raise ValueError("buggy_code and fixed_code are identical; no hunk patch to extract")
+
+    buggy_lines = buggy_code.splitlines()
+    fixed_lines = fixed_code.splitlines()
+    width = max(2, len(str(max(len(buggy_lines), 1))))
+
+    sm = difflib.SequenceMatcher(None, buggy_lines, fixed_lines, autojunk=False)
+    out_lines: list[str] = []
+
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            continue
+        if tag == "delete":
+            s_tag = _fmt_line_tag(i1 + 1, width)
+            if i2 - i1 == 1:
+                out_lines.append(f"@{s_tag} d")
+            else:
+                e_tag = _fmt_line_tag(i2, width)
+                out_lines.append(f"@{s_tag}-{e_tag} d")
+        elif tag == "insert":
+            # 0-based `i1` equals the 1-based line immediately preceding the insertion point
+            # (`i1 == 0` -> `@L00 i` inserts before line 1).
+            anchor_tag = _fmt_line_tag(i1, width)
+            out_lines.append(f"@{anchor_tag} i")
+            for ln in fixed_lines[j1:j2]:
+                out_lines.append(f"+{ln}")
+        elif tag == "replace":
+            old_n = i2 - i1
+            new_n = j2 - j1
+            if old_n == 1 and new_n == 1:
+                out_lines.extend(
+                    _format_single_line_replace_or_span(
+                        i1 + 1, buggy_lines[i1], fixed_lines[j1], width
+                    )
+                )
+            elif old_n == new_n:
+                # Compare per-line minimal `s`/`r` hunks vs a single range `@Lstart-Lend r`.
+                per_line_out: list[str] = []
+                all_span_friendly = True
+                for offset in range(old_n):
+                    o_ln = buggy_lines[i1 + offset]
+                    n_ln = fixed_lines[j1 + offset]
+                    if o_ln == n_ln:
+                        continue
+                    chunk = _format_single_line_replace_or_span(i1 + offset + 1, o_ln, n_ln, width)
+                    if not chunk[0].endswith(" s"):
+                        all_span_friendly = False
+                    per_line_out.extend(chunk)
+
+                s_tag = _fmt_line_tag(i1 + 1, width)
+                e_tag = _fmt_line_tag(i2, width)
+                range_out = [f"@{s_tag}-{e_tag} r", *(f"+{ln}" for ln in fixed_lines[j1:j2])]
+                per_bytes = len("\n".join(per_line_out).encode("utf-8"))
+                rng_bytes = len("\n".join(range_out).encode("utf-8"))
+                if all_span_friendly and per_bytes <= rng_bytes + 8:
+                    out_lines.extend(per_line_out)
+                else:
+                    out_lines.extend(range_out)
+            else:
+                s_tag = _fmt_line_tag(i1 + 1, width)
+                if old_n == 1:
+                    out_lines.append(f"@{s_tag} r")
+                else:
+                    e_tag = _fmt_line_tag(i2, width)
+                    out_lines.append(f"@{s_tag}-{e_tag} r")
+                for ln in fixed_lines[j1:j2]:
+                    out_lines.append(f"+{ln}")
+
+    if not out_lines:
+        # Only trailing newline differed (extremely rare edge case).
+        raise ValueError("buggy_code and fixed_code differ only by trailing newline")
+
+    return "\n".join(out_lines) + "\n"
+
+
+def parse_hunk_patch(patch_text: str) -> tuple[list[HunkEdit], str]:
+    """Parse `patch_text` into a list of `HunkEdit` records.
+
+    Returns `(edits, error)`. On any syntax violation, `error` is a non-empty string.
+    """
+    if not patch_text or not patch_text.strip():
+        return [], "empty_patch"
+
+    raw_lines = patch_text.splitlines()
+    edits: list[HunkEdit] = []
+    idx = 0
+    n = len(raw_lines)
+
+    while idx < n:
+        line = raw_lines[idx]
+        # Skip blank separator lines between hunks.
+        if not line.strip():
+            idx += 1
+            continue
+
+        m = _HEADER_RE.match(line.strip())
+        if m is None:
+            return [], f"invalid_header(line={idx + 1})"
+
+        start_line = int(m.group(1))
+        end_str = m.group(2)
+        op: HunkOp = m.group(3)  # type: ignore[assignment]
+        end_line = int(end_str) if end_str is not None else start_line
+        if end_line < start_line:
+            return [], f"invalid_line_range(L{start_line}-L{end_line})"
+        idx += 1
+
+        if op == "d":
+            # Delete takes zero body lines.
+            if idx < n and raw_lines[idx].startswith(("+", "-")):
+                return [], f"unexpected_body_for_delete(L{start_line})"
+            edits.append(HunkEdit(op="d", start_line=start_line, end_line=end_line))
+            continue
+
+        if op == "s":
+            if end_str is not None:
+                return [], f"span_op_disallows_range(L{start_line}-L{end_line})"
+            if idx + 1 >= n:
+                return [], f"truncated_span_hunk(L{start_line})"
+            minus_line = raw_lines[idx]
+            plus_line = raw_lines[idx + 1]
+            if not minus_line.startswith("-") or not plus_line.startswith("+"):
+                return [], f"malformed_span_body(L{start_line})"
+            old_span = minus_line[1:]
+            new_span = plus_line[1:]
+            idx += 2
+            if idx < n and raw_lines[idx].startswith(("+", "-")):
+                return [], f"extra_body_for_span(L{start_line})"
+            if not old_span:
+                return [], f"empty_old_span(L{start_line})"
+            if old_span == new_span:
+                return [], f"noop_span(L{start_line})"
+            edits.append(
+                HunkEdit(
+                    op="s",
+                    start_line=start_line,
+                    end_line=start_line,
+                    old_span=old_span,
+                    new_lines=(new_span,),
+                )
+            )
+            continue
+
+        if op == "i":
+            if end_str is not None:
+                return [], f"insert_op_disallows_range(L{start_line}-L{end_line})"
+            plus_payloads: list[str] = []
+            while idx < n and raw_lines[idx].startswith("+"):
+                plus_payloads.append(raw_lines[idx][1:])
+                idx += 1
+            if idx < n and raw_lines[idx].startswith("-"):
+                return [], f"unexpected_minus_in_insert(L{start_line})"
+            if not plus_payloads:
+                return [], f"empty_insert_body(L{start_line})"
+            edits.append(
+                HunkEdit(
+                    op="i",
+                    start_line=start_line,
+                    end_line=start_line,
+                    new_lines=tuple(plus_payloads),
+                )
+            )
+            continue
+
+        # op == "r"
+        plus_payloads = []
+        while idx < n and raw_lines[idx].startswith("+"):
+            plus_payloads.append(raw_lines[idx][1:])
+            idx += 1
+        if idx < n and raw_lines[idx].startswith("-"):
+            return [], f"unexpected_minus_in_replace(L{start_line})"
+        if not plus_payloads:
+            return [], f"empty_replace_body(L{start_line})"
+        edits.append(
+            HunkEdit(
+                op="r",
+                start_line=start_line,
+                end_line=end_line,
+                new_lines=tuple(plus_payloads),
+            )
+        )
+
+    if not edits:
+        return [], "empty_patch"
+    return edits, ""
+
+
+def apply_hunk_patch(buggy_code: str, patch_text: str) -> HunkApplyResult:
+    """Strictly validate and deterministically apply `patch_text` to `buggy_code`.
+
+    All line indices refer to original 1-based line numbers in `buggy_code`.
+    Fails cleanly (`ok=False`) on malformed syntax, out-of-range lines, overlapping edits,
+    missing or non-unique search spans (`count != 1`), or no-op patches.
+    """
+    patch_bytes = len(patch_text.encode("utf-8", errors="replace"))
+    edits, parse_err = parse_hunk_patch(patch_text)
+    if parse_err:
+        return HunkApplyResult(
+            ok=False,
+            patched_code="",
+            error=parse_err,
+            num_hunks=0,
+            patch_bytes=patch_bytes,
+        )
+
+    orig_lines = buggy_code.splitlines()
+    num_lines = len(orig_lines)
+    trailing_nl = buggy_code.endswith("\n")
+
+    # Organize edits by original 1-based coordinates and validate bounds + non-overlap.
+    span_edits_by_line: dict[int, list[HunkEdit]] = {}
+    range_ops_by_start: dict[int, HunkEdit] = {}
+    covered_by_range: set[int] = set()
+    strictly_inside_range: set[int] = set()
+    inserts_after: dict[int, tuple[str, ...]] = {}
+
+    for ed in edits:
+        if ed.op == "i":
+            if ed.start_line < 0 or ed.start_line > num_lines:
+                return HunkApplyResult(
+                    ok=False,
+                    patched_code="",
+                    error=f"line_out_of_range(L{ed.start_line}, max={num_lines})",
+                    num_hunks=len(edits),
+                    patch_bytes=patch_bytes,
+                )
+            if ed.start_line in inserts_after:
+                return HunkApplyResult(
+                    ok=False,
+                    patched_code="",
+                    error=f"overlapping_insert(L{ed.start_line})",
+                    num_hunks=len(edits),
+                    patch_bytes=patch_bytes,
+                )
+            inserts_after[ed.start_line] = ed.new_lines
+        elif ed.op == "s":
+            if ed.start_line < 1 or ed.start_line > num_lines:
+                return HunkApplyResult(
+                    ok=False,
+                    patched_code="",
+                    error=f"line_out_of_range(L{ed.start_line}, max={num_lines})",
+                    num_hunks=len(edits),
+                    patch_bytes=patch_bytes,
+                )
+            span_edits_by_line.setdefault(ed.start_line, []).append(ed)
+        else:
+            # "r" or "d"
+            if ed.start_line < 1 or ed.end_line > num_lines:
+                return HunkApplyResult(
+                    ok=False,
+                    patched_code="",
+                    error=f"line_out_of_range(L{ed.start_line}-L{ed.end_line}, max={num_lines})",
+                    num_hunks=len(edits),
+                    patch_bytes=patch_bytes,
+                )
+            for ln in range(ed.start_line, ed.end_line + 1):
+                if ln in covered_by_range:
+                    return HunkApplyResult(
+                        ok=False,
+                        patched_code="",
+                        error=f"overlapping_hunks(L{ln})",
+                        num_hunks=len(edits),
+                        patch_bytes=patch_bytes,
+                    )
+                covered_by_range.add(ln)
+            for ln in range(ed.start_line, ed.end_line):
+                strictly_inside_range.add(ln)
+            range_ops_by_start[ed.start_line] = ed
+
+    # Reject any `s` targeting a line covered by `r`/`d`, or any `i` strictly inside a range.
+    for ln in span_edits_by_line:
+        if ln in covered_by_range:
+            return HunkApplyResult(
+                ok=False,
+                patched_code="",
+                error=f"overlapping_span_and_range(L{ln})",
+                num_hunks=len(edits),
+                patch_bytes=patch_bytes,
+            )
+    for anc in inserts_after:
+        if anc in strictly_inside_range:
+            return HunkApplyResult(
+                ok=False,
+                patched_code="",
+                error=f"overlapping_insert_in_range(L{anc})",
+                num_hunks=len(edits),
+                patch_bytes=patch_bytes,
+            )
+
+    # Apply in ascending original 1-based line order.
+    out_lines: list[str] = []
+    if 0 in inserts_after:
+        out_lines.extend(inserts_after[0])
+
+    cur_line_no = 1
+    while cur_line_no <= num_lines:
+        if cur_line_no in range_ops_by_start:
+            ed = range_ops_by_start[cur_line_no]
+            if ed.op == "r":
+                out_lines.extend(ed.new_lines)
+            # For "d", emit nothing.
+            if ed.end_line in inserts_after:
+                out_lines.extend(inserts_after[ed.end_line])
+            cur_line_no = ed.end_line + 1
+            continue
+
+        line_text = orig_lines[cur_line_no - 1]
+        if cur_line_no in span_edits_by_line:
+            for ed in span_edits_by_line[cur_line_no]:
+                hits = line_text.count(ed.old_span)
+                if hits == 0:
+                    return HunkApplyResult(
+                        ok=False,
+                        patched_code="",
+                        error=f"span_not_found(L{cur_line_no})",
+                        num_hunks=len(edits),
+                        patch_bytes=patch_bytes,
+                    )
+                if hits > 1:
+                    return HunkApplyResult(
+                        ok=False,
+                        patched_code="",
+                        error=f"span_not_unique(L{cur_line_no}, count={hits})",
+                        num_hunks=len(edits),
+                        patch_bytes=patch_bytes,
+                    )
+                line_text = line_text.replace(ed.old_span, ed.new_lines[0], 1)
+
+        out_lines.append(line_text)
+        if cur_line_no in inserts_after:
+            out_lines.extend(inserts_after[cur_line_no])
+        cur_line_no += 1
+
+    patched_code = "\n".join(out_lines) + ("\n" if (trailing_nl and out_lines) else "")
+    if patched_code == buggy_code:
+        return HunkApplyResult(
+            ok=False,
+            patched_code="",
+            error="noop_patch",
+            num_hunks=len(edits),
+            patch_bytes=patch_bytes,
+        )
+
+    return HunkApplyResult(
+        ok=True,
+        patched_code=patched_code,
+        error="",
+        num_hunks=len(edits),
+        patch_bytes=patch_bytes,
+    )
