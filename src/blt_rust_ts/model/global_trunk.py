@@ -504,7 +504,7 @@ class LoomMHA(nnx.Module):
             valid_mask=patch_mask,
             segment_ids=segment_ids,
             scale=self.attn_scale,
-            use_remat=self.cfg.use_remat,
+            use_remat=self.cfg.effective_use_remat,
             attention_impl=self.cfg.attention_impl,
         )
         o = (o_m.astype(jnp.float32) + horiz.astype(jnp.float32)).astype(self.dtype)  # [B, T, n, d]
@@ -680,7 +680,8 @@ class LoomFormerTrunk(nnx.Module):
         if positions is None:
             positions = jnp.broadcast_to(jnp.arange(t, dtype=jnp.int32)[None, :], (b, t))
 
-        if self.cfg.use_remat:
+        remat_global = self.cfg.effective_use_remat
+        if remat_global:
             M = remat_module_call(self.embed_write, x)
         else:
             M = self.embed_write(x)
@@ -698,10 +699,10 @@ class LoomFormerTrunk(nnx.Module):
                     patch_mask=patch_mask,
                     segment_ids=segment_ids,
                 ),
-                use_remat=self.cfg.use_remat,
+                use_remat=remat_global,
             )
 
-        if self.cfg.use_remat:
+        if remat_global:
             x, M = remat_module_call(
                 self.last_layer, x, M, positions, patch_mask=patch_mask, segment_ids=segment_ids
             )
@@ -773,7 +774,7 @@ class StandardTransformerLayer(nnx.Module):
             strict_causal=False,
             valid_mask=patch_mask,
             segment_ids=segment_ids,
-            use_remat=self.cfg.use_remat,
+            use_remat=self.cfg.effective_use_remat,
             attention_impl=self.cfg.attention_impl,
             assume_right_padded=True,
         )
@@ -820,7 +821,7 @@ class StandardTransformerTrunk(nnx.Module):
             lambda layer, carry: layer(
                 carry, positions, patch_mask=patch_mask, segment_ids=segment_ids
             ),
-            use_remat=self.cfg.use_remat,
+            use_remat=self.cfg.effective_use_remat,
         )
         out = self.final_norm(x)
         if patch_mask is not None:

@@ -18,10 +18,12 @@ Provides:
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import os
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -320,6 +322,113 @@ def _count_control_violations(byte_ids: np.ndarray, patch_ids: np.ndarray, valid
     return int(np.sum(is_ctrl & same_patch))
 
 
+def make_entropy_compute_fn(
+    entropy_model_cfg: EntropyModelConfig,
+) -> Callable[[dict[str, Any], Array], Array]:
+    """Build a JIT-compiled `ByteEntropyModel.compute_entropies` function with `use_remat=False`."""
+    infer_cfg = dataclasses.replace(entropy_model_cfg, use_remat=False)
+    model = ByteEntropyModel(infer_cfg, rngs=nnx.Rngs(0))
+    graphdef, _, rest_state = nnx.split(model, nnx.Param, ...)
+
+    @jax.jit
+    def _compute_entropies(p_pure: dict[str, Any], byte_ids_b: Array) -> Array:
+        m = nnx.merge(graphdef, nnx.State(p_pure), rest_state)
+        return m.compute_entropies(byte_ids_b, in_bits=False)
+
+    return _compute_entropies
+
+
+def repack_single_bltshard(
+    shard_uri: str | Path,
+    output_path: str | Path,
+    *,
+    compute_entropies_fn: Callable[[dict[str, Any], Array], Array],
+    params_pure: dict[str, Any],
+    tau: float = 2.6,
+    delta_tau: float = 1.5,
+    max_patch_len: int = 16,
+    max_patches: int = 3072,
+    batch_size: int = 8,
+    cache_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Repack one `.bltshard` file using a pre-compiled `compute_entropies_fn`."""
+    with BltShardReader(shard_uri, use_mmap=False, cache_dir=cache_dir) as reader:
+        n_samples = reader.num_samples
+        l_bytes = reader.l_bytes
+        flags = reader.header.flags
+        in_bytes = np.array(reader.byte_ids, dtype=np.uint8, copy=True)
+
+    out_bytes = np.full((n_samples, l_bytes), PAD_BYTE, dtype=np.uint8)
+    out_patch_ids = np.zeros((n_samples, l_bytes), dtype=np.dtype("<u2"))
+    out_patch_mask = np.zeros((n_samples, max_patches), dtype=np.uint8)
+
+    total_bytes = 0
+    total_patches = 0
+    observed_max_patch_len = 0
+    truncated_seqs = 0
+    control_violations = 0
+
+    for start in range(0, n_samples, batch_size):
+        end = min(start + batch_size, n_samples)
+        actual_bs = end - start
+        chunk = in_bytes[start:end]
+        if actual_bs < batch_size:
+            padded = np.full((batch_size, l_bytes), PAD_BYTE, dtype=np.uint8)
+            padded[:actual_bs] = chunk
+            batch_jnp = jnp.asarray(padded, dtype=jnp.int32)
+        else:
+            batch_jnp = jnp.asarray(chunk, dtype=jnp.int32)
+
+        ent_np = np.asarray(compute_entropies_fn(params_pure, batch_jnp), dtype=np.float32)[
+            :actual_bs
+        ]
+
+        for local_i in range(actual_bs):
+            row_idx = start + local_i
+            b_out, p_out, m_out, valid_n, n_patches, obs_max, is_trunc = (
+                repack_sequence_from_entropies(
+                    chunk[local_i],
+                    ent_np[local_i],
+                    max_patches=max_patches,
+                    max_patch_len=max_patch_len,
+                    tau=tau,
+                    delta_tau=delta_tau,
+                )
+            )
+            out_bytes[row_idx] = b_out
+            out_patch_ids[row_idx] = p_out
+            out_patch_mask[row_idx] = m_out
+
+            total_bytes += valid_n
+            total_patches += n_patches
+            if obs_max > observed_max_patch_len:
+                observed_max_patch_len = obs_max
+            if is_trunc:
+                truncated_seqs += 1
+            control_violations += _count_control_violations(b_out, p_out, valid_n)
+
+    out_file = write_bltshard(
+        output_path,
+        out_bytes,
+        out_patch_ids,
+        out_patch_mask,
+        max_patch_len=max_patch_len,
+        flags=flags,
+    )
+    return {
+        "shard_name": out_file.name,
+        "samples": n_samples,
+        "total_bytes": total_bytes,
+        "total_patches": total_patches,
+        "mean_patch_len": (float(total_bytes) / float(total_patches)) if total_patches > 0 else 0.0,
+        "observed_max_patch_len": observed_max_patch_len,
+        "truncated_seqs": truncated_seqs,
+        "truncated_seq_ratio": (float(truncated_seqs) / float(n_samples)) if n_samples > 0 else 0.0,
+        "control_boundary_violations": control_violations,
+        "file_size_bytes": int(out_file.stat().st_size),
+    }
+
+
 def repack_bltshard_dir(
     input_dir: str | Path,
     output_dir: str | Path,
@@ -352,13 +461,7 @@ def repack_bltshard_dir(
     out_path.mkdir(parents=True, exist_ok=True)
 
     pure = _as_pure_dict(params_pure)
-    model = ByteEntropyModel(entropy_model_cfg, rngs=nnx.Rngs(0))
-    graphdef, _, rest_state = nnx.split(model, nnx.Param, ...)
-
-    @jax.jit
-    def _compute_entropies(p_pure: dict[str, Any], byte_ids_b: Array) -> Array:
-        m = nnx.merge(graphdef, nnx.State(p_pure), rest_state)
-        return m.compute_entropies(byte_ids_b, in_bits=False)
+    _compute_entropies = make_entropy_compute_fn(entropy_model_cfg)
 
     total_samples = 0
     total_bytes = 0
@@ -369,64 +472,27 @@ def repack_bltshard_dir(
     written_names: list[str] = []
 
     for shard_uri in shard_uris:
-        with BltShardReader(shard_uri, use_mmap=False, cache_dir=cache_dir) as reader:
-            n_samples = reader.num_samples
-            l_bytes = reader.l_bytes
-            flags = reader.header.flags
-            in_bytes = np.array(reader.byte_ids, dtype=np.uint8, copy=True)
-
-        out_bytes = np.full((n_samples, l_bytes), PAD_BYTE, dtype=np.uint8)
-        out_patch_ids = np.zeros((n_samples, l_bytes), dtype=np.dtype("<u2"))
-        out_patch_mask = np.zeros((n_samples, max_patches), dtype=np.uint8)
-
-        for start in range(0, n_samples, batch_size):
-            end = min(start + batch_size, n_samples)
-            actual_bs = end - start
-            chunk = in_bytes[start:end]
-            if actual_bs < batch_size:
-                padded = np.full((batch_size, l_bytes), PAD_BYTE, dtype=np.uint8)
-                padded[:actual_bs] = chunk
-                batch_jnp = jnp.asarray(padded, dtype=jnp.int32)
-            else:
-                batch_jnp = jnp.asarray(chunk, dtype=jnp.int32)
-
-            ent_np = np.asarray(_compute_entropies(pure, batch_jnp), dtype=np.float32)[:actual_bs]
-
-            for local_i in range(actual_bs):
-                row_idx = start + local_i
-                b_out, p_out, m_out, valid_n, n_patches, obs_max, is_trunc = (
-                    repack_sequence_from_entropies(
-                        chunk[local_i],
-                        ent_np[local_i],
-                        max_patches=max_patches,
-                        max_patch_len=max_patch_len,
-                        tau=tau,
-                        delta_tau=delta_tau,
-                    )
-                )
-                out_bytes[row_idx] = b_out
-                out_patch_ids[row_idx] = p_out
-                out_patch_mask[row_idx] = m_out
-
-                total_bytes += valid_n
-                total_patches += n_patches
-                if obs_max > observed_max_patch_len:
-                    observed_max_patch_len = obs_max
-                if is_trunc:
-                    truncated_seqs += 1
-                control_violations += _count_control_violations(b_out, p_out, valid_n)
-
-        total_samples += n_samples
         shard_name = uri_basename(shard_uri)
-        written_names.append(shard_name)
-        write_bltshard(
+        st = repack_single_bltshard(
+            shard_uri,
             out_path / shard_name,
-            out_bytes,
-            out_patch_ids,
-            out_patch_mask,
+            compute_entropies_fn=_compute_entropies,
+            params_pure=pure,
+            tau=tau,
+            delta_tau=delta_tau,
             max_patch_len=max_patch_len,
-            flags=flags,
+            max_patches=max_patches,
+            batch_size=batch_size,
+            cache_dir=cache_dir,
         )
+        total_samples += st["samples"]
+        total_bytes += st["total_bytes"]
+        total_patches += st["total_patches"]
+        if st["observed_max_patch_len"] > observed_max_patch_len:
+            observed_max_patch_len = st["observed_max_patch_len"]
+        truncated_seqs += st["truncated_seqs"]
+        control_violations += st["control_boundary_violations"]
+        written_names.append(shard_name)
 
     mean_patch_len = (float(total_bytes) / float(total_patches)) if total_patches > 0 else 0.0
     truncated_seq_ratio = (

@@ -43,19 +43,24 @@ from blt_rust_ts.data_pipeline import (  # noqa: E402
 )
 from blt_rust_ts.eval.bpb import LN2, BPBReport  # noqa: E402
 from blt_rust_ts.gcs_io import (  # noqa: E402
+    cache_path_for_uri,
     ensure_local_file,
     is_gcs_uri,
     join_uri,
-    list_uris,
     list_uris_with_sizes,
     upload_file,
+    uri_basename,
     uri_exists,
     write_bytes,
 )
 from blt_rust_ts.generate import ByteGenerator  # noqa: E402
 from blt_rust_ts.model.config import TrainConfig, load_train_config  # noqa: E402
 from blt_rust_ts.patcher import ByteEntropyModel  # noqa: E402
-from blt_rust_ts.repack import load_params_npz, repack_bltshard_dir  # noqa: E402
+from blt_rust_ts.repack import (  # noqa: E402
+    load_params_npz,
+    make_entropy_compute_fn,
+    repack_single_bltshard,
+)
 from blt_rust_ts.train import (  # noqa: E402
     apply_cli_overrides,
     build_model,
@@ -138,9 +143,9 @@ def _safe_discover_bltshards(uri: str) -> list[str]:
 
 
 def _resolve_repack_splits(src_shards: str, dst_gcs_dir: str) -> tuple[bool, list[tuple[str, str, str]]]:
-    """Detect `(train, val)` split layout vs single-directory layout."""
+    """Detect `(train, val, val_compat)` split layout vs single-directory layout."""
     split_entries: list[tuple[str, str, str]] = []
-    for split_name in ("train", "val"):
+    for split_name in ("train", "val", "val_compat"):
         src_split = join_uri(src_shards, split_name)
         if _safe_discover_bltshards(src_split):
             split_entries.append((split_name, src_split, join_uri(dst_gcs_dir, split_name)))
@@ -187,25 +192,27 @@ def repack_to_gcs(
     is_multi_split, splits = _resolve_repack_splits(src_shards, dst_gcs_dir)
 
     params_pure: dict[str, Any] | None = None
+    compute_entropies_fn: Any = None
     split_reports: dict[str, Any] = {}
     any_repacked = False
+    cleanup_ephemeral = work_dir is None
 
     def _run_in_root(staging_root: Path) -> None:
-        nonlocal params_pure, any_repacked
+        nonlocal params_pure, compute_entropies_fn, any_repacked
         for split_name, src_split_uri, dst_split_uri in splits:
             dst_manifest_uri = join_uri(dst_split_uri, "manifest.json")
-            existing_shards = list_uris(dst_split_uri, suffix=".bltshard", recursive=False)
-            if not overwrite and uri_exists(dst_manifest_uri) and existing_shards:
+            existing_remote = list_uris_with_sizes(dst_split_uri, suffix=".bltshard", recursive=False)
+            if not overwrite and uri_exists(dst_manifest_uri) and existing_remote:
                 print(
                     f"[repack-to-gcs] Skipping split={split_name!r}: already populated at "
-                    f"{dst_split_uri} ({len(existing_shards)} shards).",
+                    f"{dst_split_uri} ({len(existing_remote)} shards).",
                     flush=True,
                 )
                 split_reports[split_name] = {
                     "status": "skipped",
                     "src": src_split_uri,
                     "dst": dst_split_uri,
-                    "existing_shards": len(existing_shards),
+                    "existing_shards": len(existing_remote),
                 }
                 continue
 
@@ -214,24 +221,99 @@ def repack_to_gcs(
                 abstract_model = nnx.eval_shape(lambda: ByteEntropyModel(ent_cfg, rngs=nnx.Rngs(0)))
                 template_pure = nnx.to_pure_dict(nnx.state(abstract_model, nnx.Param))
                 params_pure = load_params_npz(local_weights, template_pure)
+                compute_entropies_fn = make_entropy_compute_fn(ent_cfg)
 
+            shard_uris = _discover_bltshard_paths(src_split_uri)
             local_split_out = staging_root / split_name
+            local_split_out.mkdir(parents=True, exist_ok=True)
             t0 = time.perf_counter()
-            stats = repack_bltshard_dir(
-                src_split_uri,
-                local_split_out,
-                entropy_model_cfg=ent_cfg,
-                params_pure=params_pure,
-                tau=eff_tau,
-                delta_tau=eff_delta_tau,
-                max_patch_len=eff_max_patch_len,
-                max_patches=eff_max_patches,
-                batch_size=batch_size,
-                cache_dir=cache_dir,
-            )
-            elapsed_s = max(time.perf_counter() - t0, 1e-6)
 
-            shard_names = list(stats.get("shard_names", []))
+            total_samples = 0
+            total_bytes = 0
+            total_patches = 0
+            observed_max_patch_len = 0
+            truncated_seqs = 0
+            control_violations = 0
+            shard_names: list[str] = []
+            uploaded = 0
+            skipped = 0
+            uploaded_bytes = 0
+            skipped_bytes = 0
+
+            for idx, shard_uri in enumerate(shard_uris, start=1):
+                shard_name = uri_basename(shard_uri)
+                shard_names.append(shard_name)
+                target_uri = join_uri(dst_split_uri, shard_name)
+                if not overwrite and target_uri in existing_remote and existing_remote[target_uri] > 32:
+                    skipped += 1
+                    skipped_bytes += existing_remote[target_uri]
+                    print(
+                        f"[repack-to-gcs] [{split_name} {idx}/{len(shard_uris)}] "
+                        f"skip existing {shard_name}",
+                        flush=True,
+                    )
+                    continue
+
+                t_sh = time.perf_counter()
+                out_file = local_split_out / shard_name
+                st = repack_single_bltshard(
+                    shard_uri,
+                    out_file,
+                    compute_entropies_fn=compute_entropies_fn,
+                    params_pure=params_pure,
+                    tau=eff_tau,
+                    delta_tau=eff_delta_tau,
+                    max_patch_len=eff_max_patch_len,
+                    max_patches=eff_max_patches,
+                    batch_size=batch_size,
+                    cache_dir=cache_dir,
+                )
+                upload_file(out_file, target_uri, overwrite=True)
+                uploaded += 1
+                uploaded_bytes += int(st["file_size_bytes"])
+
+                total_samples += int(st["samples"])
+                total_bytes += int(st["total_bytes"])
+                total_patches += int(st["total_patches"])
+                if int(st["observed_max_patch_len"]) > observed_max_patch_len:
+                    observed_max_patch_len = int(st["observed_max_patch_len"])
+                truncated_seqs += int(st["truncated_seqs"])
+                control_violations += int(st["control_boundary_violations"])
+
+                sh_dt = max(time.perf_counter() - t_sh, 1e-6)
+                print(
+                    f"[repack-to-gcs] [{split_name} {idx}/{len(shard_uris)}] {shard_name} "
+                    f"bytes={st['total_bytes']:,} mean_plen={st['mean_patch_len']:.2f} "
+                    f"trunc={st['truncated_seq_ratio']*100:.2f}% ctrl_viol={st['control_boundary_violations']} "
+                    f"rate={st['total_bytes']/sh_dt/1e3:.1f}KB/s ({sh_dt:.1f}s)",
+                    flush=True,
+                )
+
+                if cleanup_ephemeral:
+                    if out_file.exists():
+                        out_file.unlink()
+                    if is_gcs_uri(shard_uri):
+                        cached_raw = cache_path_for_uri(shard_uri, cache_dir=cache_dir)
+                        if cached_raw.exists():
+                            cached_raw.unlink()
+
+            elapsed_s = max(time.perf_counter() - t0, 1e-6)
+            mean_patch_len = (float(total_bytes) / float(total_patches)) if total_patches > 0 else 0.0
+            truncated_seq_ratio = (
+                float(truncated_seqs) / float(total_samples) if total_samples > 0 else 0.0
+            )
+            stats = {
+                "shards": len(shard_uris),
+                "shard_names": shard_names,
+                "samples": total_samples,
+                "total_bytes": total_bytes,
+                "total_patches": total_patches,
+                "mean_patch_len": mean_patch_len,
+                "observed_max_patch_len": observed_max_patch_len,
+                "truncated_seq_ratio": truncated_seq_ratio,
+                "control_boundary_violations": control_violations,
+            }
+
             manifest_payload = {
                 "shards": shard_names,
                 "metadata": {
@@ -244,13 +326,21 @@ def repack_to_gcs(
                     "stats": {k: v for k, v in stats.items() if k != "shard_names"},
                 },
             }
-            (local_split_out / "manifest.json").write_text(
-                json.dumps(manifest_payload, indent=2), encoding="utf-8"
-            )
+            manifest_bytes = json.dumps(manifest_payload, indent=2).encode("utf-8")
+            write_bytes(dst_manifest_uri, manifest_bytes)
+            if not cleanup_ephemeral:
+                (local_split_out / "manifest.json").write_bytes(manifest_bytes)
 
-            upload_summary = upload_dir_to_gcs(
-                local_split_out, dst_split_uri, overwrite=overwrite
-            )
+            upload_summary = {
+                "local_dir": str(local_split_out),
+                "gcs_uri": dst_split_uri.rstrip("/"),
+                "total_files": len(shard_names) + 1,
+                "uploaded": uploaded + 1,
+                "skipped": skipped,
+                "uploaded_bytes": uploaded_bytes + len(manifest_bytes),
+                "skipped_bytes": skipped_bytes,
+                "overwrite": overwrite,
+            }
             any_repacked = True
             split_reports[split_name] = {
                 "status": "repacked",
@@ -442,6 +532,7 @@ def run_train_leg(args: argparse.Namespace) -> dict[str, Any]:
 
     step = int(train_res["step"])
     history = train_res["history"]
+    first_record = history[0] if history else None
     last_record = history[-1] if history else None
 
     val_report_dict: dict[str, Any] | None = None
@@ -462,6 +553,27 @@ def run_train_leg(args: argparse.Namespace) -> dict[str, Any]:
                 f"[val] step={step} val_bpb={val_report.bpb:.4f} "
                 f"(mean_nll={val_report.mean_nll:.4f}, bytes={val_report.total_bytes:,}, "
                 f"batches={val_report.num_batches})",
+                flush=True,
+            )
+
+    val_compat_report_dict: dict[str, Any] | None = None
+    if getattr(args, "val_compat_shards", None):
+        vc_report = evaluate_val_bpb_jitted(
+            cfg,
+            train_res["params"],
+            args.val_compat_shards,
+            num_batches=args.val_batches,
+            batch_size=args.val_batch_size,
+            cache_dir=args.shard_cache_dir,
+        )
+        val_compat_report_dict = dataclasses.asdict(vc_report)
+        if not math.isfinite(vc_report.bpb):
+            print(f"[val_compat] WARNING: non-finite val_compat_bpb={vc_report.bpb}", flush=True)
+        else:
+            print(
+                f"[val_compat] step={step} val_compat_bpb={vc_report.bpb:.4f} "
+                f"(mean_nll={vc_report.mean_nll:.4f}, bytes={vc_report.total_bytes:,}, "
+                f"batches={vc_report.num_batches})",
                 flush=True,
             )
 
@@ -491,11 +603,18 @@ def run_train_leg(args: argparse.Namespace) -> dict[str, Any]:
         "session_steps": args.session_steps,
         "train_shards": cfg.shard_dir,
         "val_shards": args.val_shards,
+        "val_compat_shards": getattr(args, "val_compat_shards", None),
         "ckpt_dir": cfg.checkpoint_dir,
         "exported_npz": train_res["exported_npz"],
         "data_state": train_res["data_state"],
+        "non_finite_steps": int(train_res.get("non_finite_steps", 0)),
+        "peak_memory_bytes": int(train_res.get("peak_memory_bytes", 0)),
+        "memory_stats": train_res.get("memory_stats", {}),
+        "device_info": train_res.get("device_info", {}),
+        "train_first": first_record,
         "train_last": last_record,
         "val_bpb": val_report_dict,
+        "val_compat_bpb": val_compat_report_dict,
         "probes": probes,
     }
 
@@ -614,6 +733,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional held-out validation shards directory (local path or gs:// URI).",
     )
     p_tr.add_argument(
+        "--val-compat-shards",
+        type=str,
+        default=None,
+        help="Optional Phase 0/1 compatible validation shards directory (serde + tanstack-query).",
+    )
+    p_tr.add_argument(
         "--ckpt-dir",
         "--checkpoint-dir",
         dest="checkpoint_dir",
@@ -648,6 +773,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Override compute dtype.",
     )
     p_tr.add_argument("--no-remat", action="store_true", help="Disable activation rematerialization.")
+    rg_group = p_tr.add_mutually_exclusive_group()
+    rg_group.add_argument(
+        "--remat-global",
+        dest="remat_global",
+        action="store_true",
+        default=None,
+        help="Explicitly enable Global LoomFormer activation checkpointing.",
+    )
+    rg_group.add_argument(
+        "--no-remat-global",
+        dest="remat_global",
+        action="store_false",
+        default=None,
+        help="Disable Global LoomFormer activation checkpointing only.",
+    )
+    p_tr.add_argument("--seq-len", type=int, default=None, help="Override packer.seq_len.")
+    p_tr.add_argument("--max-patches", type=int, default=None, help="Override packer.max_patches.")
     p_tr.add_argument(
         "--attention-impl",
         type=str,

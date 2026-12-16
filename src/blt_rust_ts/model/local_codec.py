@@ -470,4 +470,6 @@ class LocalDecoder(nnx.Module):
                 lambda layer, carry: layer(carry, patch_ctx, positions, valid_mask=valid_mask),
                 use_remat=self.cfg.use_remat,
             )
+        if self.cfg.use_remat:
+            return remat_module_call(self.mtp_head, x)
         return self.mtp_head(x)

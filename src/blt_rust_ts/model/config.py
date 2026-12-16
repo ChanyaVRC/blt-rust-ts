@@ -123,8 +123,20 @@ class GlobalTrunkConfig:
     dtype: str = "bf16"
     param_dtype: str = "fp32"
     use_remat: bool = True
+    remat_global: bool | None = None
     attention_impl: str = "auto"
     loom: LoomHyperParams = dataclasses.field(default_factory=LoomHyperParams)
+
+    def __post_init__(self) -> None:
+        if self.remat_global is not None:
+            self.use_remat = bool(self.remat_global)
+
+    @property
+    def effective_use_remat(self) -> bool:
+        """Resolved activation checkpointing flag (`remat_global` overrides `use_remat` if set)."""
+        if self.remat_global is not None:
+            return bool(self.remat_global)
+        return bool(self.use_remat)
 
     @property
     def head_dim(self) -> int:
@@ -145,6 +157,12 @@ class BLTConfig:
     mtp_weights: tuple[float, ...] = (1.0, 0.5, 0.25, 0.125)
     dtype: str = "bf16"
     param_dtype: str = "fp32"
+    remat_global: bool | None = None
+
+    def __post_init__(self) -> None:
+        if self.remat_global is not None:
+            self.global_trunk.use_remat = bool(self.remat_global)
+            self.global_trunk.remat_global = bool(self.remat_global)
 
 
 @dataclasses.dataclass

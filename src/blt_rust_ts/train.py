@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import functools
+import math
 import os
 import re
 import time
@@ -53,6 +54,31 @@ def detect_recommended_dtype(devices: Sequence[Any] | None = None) -> str:
         if _T4_DEVICE_RE.search(kind):
             return "fp16"
     return "bf16"
+
+
+def get_device_memory_stats(devices: Sequence[Any] | None = None) -> dict[str, int]:
+    """Return peak/live accelerator HBM/VRAM statistics in bytes (empty dict on CPU)."""
+    dev_list = list(jax.devices()) if devices is None else list(devices)
+    if not dev_list:
+        return {}
+    try:
+        stats = dev_list[0].memory_stats()
+    except Exception:
+        return {}
+    if not isinstance(stats, dict):
+        return {}
+    out: dict[str, int] = {}
+    for key in (
+        "bytes_in_use",
+        "peak_bytes_in_use",
+        "bytes_limit",
+        "largest_alloc_size",
+        "num_allocs",
+    ):
+        val = stats.get(key)
+        if isinstance(val, (int, float)):
+            out[key] = int(val)
+    return out
 
 
 def init_loss_scale_state(
@@ -444,7 +470,7 @@ def run_training(
     use_remat_desc = (
         f"entropy={cfg.entropy_model.use_remat}"
         if cfg.mode == "entropy"
-        else f"local={cfg.model.local_codec.use_remat},global={cfg.model.global_trunk.use_remat}"
+        else f"local={cfg.model.local_codec.use_remat},global={cfg.model.global_trunk.effective_use_remat}"
     )
     active_dtype = cfg.entropy_model.dtype if cfg.mode == "entropy" else cfg.model.local_codec.dtype
     active_attn = (
@@ -546,7 +572,7 @@ def run_training(
 
     history: list[dict[str, float]] = []
     step = start_step
-    seq_bytes_per_step = float(eff_batch * cfg.packer.seq_len)
+    non_finite_steps = 0
     session_end_step = (
         cfg.max_steps
         if session_steps is None
@@ -569,6 +595,8 @@ def run_training(
         while step < session_end_step:
             step_t0 = time.perf_counter()
             batch = _next_step_batch(loader, cfg.grad_accum_steps)
+            actual_seq_len = int(batch["byte_ids"].shape[-1])
+            seq_bytes_per_step = float(eff_batch * actual_seq_len)
             if cfg.optim.use_dynamic_loss_scale:
                 assert loss_scale_state is not None
                 params_pure, opt_state, metrics, loss_scale_state = train_step(
@@ -582,6 +610,12 @@ def run_training(
 
             bpb_val = float(metrics["bpb"])
             grad_norm_val = float(metrics["grad_norm"])
+            if not (
+                math.isfinite(loss_val)
+                and math.isfinite(bpb_val)
+                and math.isfinite(grad_norm_val)
+            ):
+                non_finite_steps += 1
             lr_muon = float(schedules["muon"](step - 1))
             lr_adamw = float(schedules["adamw"](step - 1))
             bytes_per_s = seq_bytes_per_step / step_s
@@ -657,16 +691,26 @@ def run_training(
             flush=True,
         )
 
+    mem_stats = get_device_memory_stats(devices)
+    dev_kind = str(getattr(devices[0], "device_kind", devices[0])) if devices else "unknown"
     return {
         "start_step": start_step,
         "step": step,
         "steps_executed": step - start_step,
+        "non_finite_steps": non_finite_steps,
         "params": params_pure,
         "opt_state": opt_state,
         "data_state": loader.get_state(),
         "loss_scale_state": loss_scale_state,
         "history": history,
         "exported_npz": exported_path,
+        "peak_memory_bytes": mem_stats.get("peak_bytes_in_use", 0),
+        "memory_stats": mem_stats,
+        "device_info": {
+            "backend": jax.default_backend(),
+            "device_kind": dev_kind,
+            "num_devices": len(devices),
+        },
     }
 
 
@@ -763,6 +807,33 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Disable activation rematerialization (use_remat=False) across all blocks.",
     )
+    remat_global_group = parser.add_mutually_exclusive_group()
+    remat_global_group.add_argument(
+        "--remat-global",
+        dest="remat_global",
+        action="store_true",
+        default=None,
+        help="Explicitly enable activation checkpointing on the Global LoomFormer trunk.",
+    )
+    remat_global_group.add_argument(
+        "--no-remat-global",
+        dest="remat_global",
+        action="store_false",
+        default=None,
+        help="Disable activation checkpointing on the Global LoomFormer trunk only.",
+    )
+    parser.add_argument(
+        "--seq-len",
+        type=int,
+        default=None,
+        help="Override packer.seq_len (useful for synthetic benchmarks).",
+    )
+    parser.add_argument(
+        "--max-patches",
+        type=int,
+        default=None,
+        help="Override packer.max_patches (useful for synthetic benchmarks).",
+    )
     parser.add_argument(
         "--attention-impl",
         type=str,
@@ -808,6 +879,19 @@ def apply_cli_overrides(cfg: TrainConfig, args: argparse.Namespace) -> TrainConf
         cfg.entropy_model.use_remat = False
         cfg.model.local_codec.use_remat = False
         cfg.model.global_trunk.use_remat = False
+        cfg.model.global_trunk.remat_global = False
+        cfg.model.remat_global = False
+
+    if getattr(args, "remat_global", None) is not None:
+        rg_val = bool(args.remat_global)
+        cfg.model.remat_global = rg_val
+        cfg.model.global_trunk.remat_global = rg_val
+        cfg.model.global_trunk.use_remat = rg_val
+
+    if getattr(args, "seq_len", None) is not None:
+        cfg.packer.seq_len = int(args.seq_len)
+    if getattr(args, "max_patches", None) is not None:
+        cfg.packer.max_patches = int(args.max_patches)
 
     if args.attention_impl is not None:
         cfg.entropy_model.attention_impl = args.attention_impl
