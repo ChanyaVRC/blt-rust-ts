@@ -83,22 +83,22 @@ cargo build --manifest-path rust/Cargo.toml --release --bin blt-rust-ts
 Build a reproducible balanced Rust + TypeScript `.bltshard` dataset (MIT / Apache-2.0 OSS repositories) for Phase 0 30M entropy-model training (`configs/entropy_30m.yaml`) using `scripts/build_phase0_shards.py`:
 
 ```bash
-# Starter corpus (~100 MiB balanced Rust/TS) stored externally on F: (keeps C: & repo clean)
-CARGO_TARGET_DIR=F:/blt-rust-ts-target \
+# Starter corpus (~100 MiB balanced Rust/TS) stored under F:/blt-rust-ts/data (gitignored; Cargo target cached on F:/cache)
+CARGO_TARGET_DIR=F:/cache/blt-rust-ts/cargo-target \
 python scripts/build_phase0_shards.py \
-  --data-root F:/blt-rust-ts-data \
+  --data-root F:/blt-rust-ts/data \
   --target-mb 100 \
   --val-ratio 0.1 \
   --max-samples-per-shard 512
 
 # Scale up toward 300 MiB–3 GiB with a custom repo list (--repos-config repos.json)
-python scripts/build_phase0_shards.py --data-root F:/blt-rust-ts-data --target-mb 3000 --repos-config repos.json
+python scripts/build_phase0_shards.py --data-root F:/blt-rust-ts/data --target-mb 3000 --repos-config repos.json
 
 # Verify all generated train/ and val/ shards (0 control-byte violations, max_patch_len <= 16)
-F:/blt-rust-ts-target/release/blt-rust-ts inspect F:/blt-rust-ts-data/phase0 --json
+F:/cache/blt-rust-ts/cargo-target/release/blt-rust-ts inspect F:/blt-rust-ts/data/phase0 --json
 
 # Upload Phase 0 train/val shards & manifests to GCS for Colab TPU v6e-1 training
-gcloud storage cp -r F:/blt-rust-ts-data/phase0/train F:/blt-rust-ts-data/phase0/val F:/blt-rust-ts-data/phase0/manifest.json \
+gcloud storage cp -r F:/blt-rust-ts/data/phase0/train F:/blt-rust-ts/data/phase0/val F:/blt-rust-ts/data/phase0/manifest.json \
   gs://<bucket>/blt-rust-ts/shards/phase0/
 
 # Train Phase 0 30M entropy model from GCS shards with Orbax --resume latest

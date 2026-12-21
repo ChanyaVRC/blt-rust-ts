@@ -977,8 +977,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     parser.add_argument(
         "--output-dir",
         type=str,
-        default="F:/blt-rust-ts-data/phase2_repair_150m/dataset",
-        help="Output directory under F:/blt-rust-ts-data.",
+        default="F:/blt-rust-ts/data/phase2_repair_150m/dataset",
+        help="Output directory under F:/blt-rust-ts/data.",
     )
     parser.add_argument("--seq-len", type=int, default=1024)
     parser.add_argument("--max-patches", type=int, default=256)

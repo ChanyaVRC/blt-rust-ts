@@ -69,8 +69,8 @@ from blt_rust_ts.repair.hunk import (  # noqa: E402
 from blt_rust_ts.repair.rust_corpus import RUST_EVAL_CLUSTERS  # noqa: E402
 from blt_rust_ts.repair.ts_corpus import TS_EVAL_CLUSTERS  # noqa: E402
 
-DEFAULT_DATA_ROOT = Path("F:/blt-rust-ts-data/phase2_500m")
-EXISTING_RAW_REPOS = Path("F:/blt-rust-ts-data/raw_repos")
+DEFAULT_DATA_ROOT = Path("F:/blt-rust-ts/data/phase2_500m")
+EXISTING_RAW_REPOS = Path("F:/blt-rust-ts/data/raw_repos")
 
 IGNORED_DIRS = frozenset(
     {
@@ -318,7 +318,7 @@ def ensure_repo_cloned(
     dest = repos_dir / spec.name
     reused_existing = existing_raw_repos / spec.name
 
-    # Reuse from F:/blt-rust-ts-data/raw_repos if it exists AND we don't need deeper history
+    # Reuse from F:/blt-rust-ts/data/raw_repos if it exists AND we don't need deeper history
     if not dest.is_dir() and reused_existing.is_dir() and not spec.extract_diffs:
         return spec, reused_existing, get_repo_head_sha(reused_existing)
 

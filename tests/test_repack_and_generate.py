@@ -41,7 +41,7 @@ from blt_rust_ts.repack import (
 from blt_rust_ts.repack import main as repack_main
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-PHASE0_WEIGHTS_PATH = Path("F:/blt-rust-ts-data/phase0/entropy_30m_weights.npz")
+PHASE0_WEIGHTS_PATH = Path("F:/blt-rust-ts/data/phase0/entropy_30m_weights.npz")
 
 
 def _tiny_entropy_cfg() -> EntropyModelConfig:

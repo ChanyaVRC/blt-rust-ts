@@ -22,13 +22,16 @@ htmlcov/
 # Rust build artifacts
 rust/target/
 
-# Local data / checkpoints / scratch
+# Local data / checkpoints / scratch / secrets
 checkpoints/
 data/
+.data/
 shards/
 logs/
 tmp/
 *.ckpt
+**/secrets/
+*sa.json
 
 # OS / IDE
 .DS_Store

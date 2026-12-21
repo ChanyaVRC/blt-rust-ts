@@ -3,12 +3,12 @@
 
 Clones MIT / Apache-2.0 Rust & TypeScript OSS repositories (shallow `--depth 1`,
 reusing existing clones under `--data-root/raw_repos`), builds the Rust `blt-rust-ts`
-release binary (with `CARGO_TARGET_DIR=F:/blt-rust-ts-target` by default), packs
+release binary (with `CARGO_TARGET_DIR=F:/cache/blt-rust-ts/cargo-target` by default), packs
 deterministic repo-level `train/` and `val/` multi-shard `.bltshard` files, and
 runs full `blt-rust-ts inspect` invariant verification.
 
 Examples:
-    # Build ~100 MiB balanced Rust/TS starter dataset under F:/blt-rust-ts-data/phase0
+    # Build ~100 MiB balanced Rust/TS starter dataset under F:/blt-rust-ts/data/phase0
     python scripts/build_phase0_shards.py --target-mb 100
 
     # Scale up toward 300 MiB or 3 GiB using custom repo catalog
@@ -29,8 +29,8 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_DATA_ROOT = Path("F:/blt-rust-ts-data")
-DEFAULT_CARGO_TARGET_DIR = Path("F:/blt-rust-ts-target")
+DEFAULT_DATA_ROOT = Path("F:/blt-rust-ts/data")
+DEFAULT_CARGO_TARGET_DIR = Path("F:/cache/blt-rust-ts/cargo-target")
 
 IGNORED_DIRS = frozenset(
     {

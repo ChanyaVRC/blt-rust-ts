@@ -98,7 +98,7 @@ def _default_temp_base() -> str | None:
     if env_tmp:
         Path(env_tmp).mkdir(parents=True, exist_ok=True)
         return env_tmp
-    f_root = Path("F:/blt-rust-ts-data")
+    f_root = Path("F:/blt-rust-ts/data")
     if os.name == "nt" and f_root.is_dir():
         tmp = f_root / "tmp_verify"
         tmp.mkdir(parents=True, exist_ok=True)
@@ -126,8 +126,8 @@ def find_tsc_command() -> list[str]:
     if env_bin and Path(env_bin).is_file():
         return [env_bin]
     candidates = [
-        Path("F:/blt-rust-ts-data/tools/ts/node_modules/.bin/tsc.cmd"),
-        Path("F:/blt-rust-ts-data/tools/ts/node_modules/.bin/tsc"),
+        Path("F:/blt-rust-ts/data/tools/ts/node_modules/.bin/tsc.cmd"),
+        Path("F:/blt-rust-ts/data/tools/ts/node_modules/.bin/tsc"),
         Path("/tmp/ts_tools/node_modules/.bin/tsc"),
         Path("/usr/local/bin/tsc"),
     ]
