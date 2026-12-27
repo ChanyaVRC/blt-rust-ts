@@ -415,7 +415,7 @@ def cmd_mid_stage(args: argparse.Namespace) -> dict[str, Any]:
             cache_dir=cache,
         )
         print(
-            f"[stage0] Base 150M ({args.repair_format}): comp_bpb={stage0_report['val_bpb']['completion_bpb']:.4f} "
+            f"[stage0] Base {model_label} ({args.repair_format}): comp_bpb={stage0_report['val_bpb']['completion_bpb']:.4f} "
             f"| apply@1={stage0_report['overall']['apply_at_1']*100:.1f}% "
             f"| compile@1={stage0_report['overall']['compile_at_1']*100:.1f}% "
             f"| pass@1={stage0_report['overall']['pass_at_1']*100:.1f}% "
@@ -476,7 +476,7 @@ def cmd_mid_stage(args: argparse.Namespace) -> dict[str, Any]:
         cache_dir=cache,
     )
     print(
-        f"[stage1] Mid 150M ({args.repair_format}): comp_bpb={stage1_report['val_bpb']['completion_bpb']:.4f} "
+        f"[stage1] Mid {model_label} ({args.repair_format}): comp_bpb={stage1_report['val_bpb']['completion_bpb']:.4f} "
         f"| apply@1={stage1_report['overall']['apply_at_1']*100:.1f}% "
         f"| compile@1={stage1_report['overall']['compile_at_1']*100:.1f}% "
         f"| pass@1={stage1_report['overall']['pass_at_1']*100:.1f}% "
@@ -609,7 +609,7 @@ def cmd_rlvr_stage(args: argparse.Namespace) -> dict[str, Any]:
         cache_dir=cache,
     )
     print(
-        f"[stage2] RLVR 150M ({args.repair_format}): comp_bpb={stage2_report['val_bpb']['completion_bpb']:.4f} "
+        f"[stage2] RLVR {model_label} ({args.repair_format}): comp_bpb={stage2_report['val_bpb']['completion_bpb']:.4f} "
         f"| apply@1={stage2_report['overall']['apply_at_1']*100:.1f}% "
         f"| compile@1={stage2_report['overall']['compile_at_1']*100:.1f}% "
         f"| pass@1={stage2_report['overall']['pass_at_1']*100:.1f}% "
