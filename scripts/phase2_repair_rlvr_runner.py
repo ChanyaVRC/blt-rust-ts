@@ -221,6 +221,7 @@ def run_mid_training_with_val(
 
     history: list[dict[str, Any]] = []
     val_curve: list[dict[str, Any]] = []
+    non_finite_steps = 0
 
     best_comp_bpb = math.inf
     best_step = 0
@@ -251,6 +252,8 @@ def run_mid_training_with_val(
             bpb_val = float(metrics["bpb"])
             comp_bpb_val = float(metrics.get("completion_bpb", bpb_val))
             gnorm = float(metrics["grad_norm"])
+            if not (math.isfinite(loss_val) and math.isfinite(bpb_val) and math.isfinite(gnorm)):
+                non_finite_steps += 1
             step_s = max(time.perf_counter() - t0, 1e-6)
             lr_m = float(schedules["muon"](step - 1))
             lr_a = float(schedules["adamw"](step - 1))
@@ -306,6 +309,7 @@ def run_mid_training_with_val(
         "params": final_params,
         "best_step": best_step,
         "best_completion_bpb": round(best_comp_bpb, 5),
+        "non_finite_steps": non_finite_steps,
         "val_curve": val_curve,
         "history": history,
     }
@@ -384,16 +388,17 @@ def cmd_mid_stage(args: argparse.Namespace) -> dict[str, Any]:
         entropy_model_cfg=ent_cfg,
     )
 
-    # 2. Stage 0: Base 150M Evaluation (optional skip when already computed & uploaded).
+    # 2. Stage 0: Base Evaluation (optional skip when already computed & uploaded).
+    model_label = args.model_label
     base_params = _load_blt_params(cfg, args.base_weights, cache_dir=cache)
     if args.skip_base_eval:
-        print("[stage0] Skipping Base 150M eval (--skip-base-eval set).", flush=True)
+        print(f"[stage0] Skipping Base {model_label} eval (--skip-base-eval set).", flush=True)
     else:
         stage0_report = evaluate_repair_tasks(
             cfg,
             base_params,
             eval_tasks,
-            stage_name="Stage 0: Base 150M",
+            stage_name=f"Stage 0: Base {model_label}",
             repair_format=args.repair_format,
             val_shards=val_shards_uri,
             entropy_model_cfg=ent_cfg,
@@ -445,12 +450,16 @@ def cmd_mid_stage(args: argparse.Namespace) -> dict[str, Any]:
         flush=True,
     )
 
-    # 4. Stage 1: Mid-trained 150M Evaluation.
+    # 4. Stage 1: Mid-trained Evaluation.
     stage1_report = evaluate_repair_tasks(
         cfg,
         mid_params,
         eval_tasks,
-        stage_name="Stage 1: Hunk Mid-trained 150M" if args.repair_format == "hunk" else "Stage 1: Repair Mid-trained 150M",
+        stage_name=(
+            f"Stage 1: Hunk Mid-trained {model_label}"
+            if args.repair_format == "hunk"
+            else f"Stage 1: Repair Mid-trained {model_label}"
+        ),
         repair_format=args.repair_format,
         val_shards=val_shards_uri,
         entropy_model_cfg=ent_cfg,
@@ -483,6 +492,7 @@ def cmd_mid_stage(args: argparse.Namespace) -> dict[str, Any]:
         "max_steps": cfg.max_steps,
         "best_step": mid_res["best_step"],
         "best_completion_bpb": mid_res["best_completion_bpb"],
+        "non_finite_steps": mid_res["non_finite_steps"],
         "val_curve": mid_res["val_curve"],
         "repack_train": repack_train,
         "repack_val": repack_val,
@@ -572,12 +582,17 @@ def cmd_rlvr_stage(args: argparse.Namespace) -> dict[str, Any]:
     if bad != 0:
         raise RuntimeError(f"RLVR weights contain {bad} non-finite values!")
 
-    # Stage 2: RLVR 150M Held-out Eval.
+    # Stage 2: RLVR Held-out Eval.
+    model_label = args.model_label
     stage2_report = evaluate_repair_tasks(
         cfg,
         rlvr_params,
         eval_tasks,
-        stage_name="Stage 2: Hunk RLVR 150M" if args.repair_format == "hunk" else "Stage 2: RLVR 150M",
+        stage_name=(
+            f"Stage 2: Hunk RLVR {model_label}"
+            if args.repair_format == "hunk"
+            else f"Stage 2: RLVR {model_label}"
+        ),
         repair_format=args.repair_format,
         val_shards=val_shards_uri,
         entropy_model_cfg=ent_cfg,
@@ -748,6 +763,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--max-new-bytes", type=int, default=448)
         p.add_argument("--verify-workers", type=int, default=8)
         p.add_argument("--repair-format", type=str, choices=("full", "hunk"), default="full")
+        p.add_argument("--model-label", type=str, default="150M")
 
     p_mid = sub.add_parser("mid-stage", help="Repack + Stage 0 Base Eval + Mid-training + Stage 1 Eval.")
     _add_common(p_mid)

@@ -292,8 +292,10 @@ class BatchedByteGenerator:
             0, 0, seq_len=seq_len, max_patches=max_patches
         )
         infer_cfg = copy.deepcopy(model_cfg)
+        infer_cfg.remat_global = False
         infer_cfg.local_codec.use_remat = False
         infer_cfg.global_trunk.use_remat = False
+        infer_cfg.global_trunk.remat_global = False
 
         self.model_cfg = infer_cfg
         self.batch_size = int(batch_size)

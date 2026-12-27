@@ -385,11 +385,13 @@ def render_three_stage_markdown(
 ) -> str:
     """Render a clean 3-stage comparison Markdown report (Base -> Mid -> RLVR)."""
     is_hunk = any(st.get("repair_format") == "hunk" for st in stages)
+    is_500m = any("500M" in str(st.get("stage", "")) for st in stages)
+    size_tag = "500M Phase 3" if is_500m else "150M Phase 2"
     lines: list[str] = []
     if is_hunk:
-        lines.append("# BLT-RustTS 150M Phase 2: Local Hunk Diff Repair Mid-training & RLVR Evaluation\n")
+        lines.append(f"# BLT-RustTS {size_tag}: Local Hunk Diff Repair Mid-training & RLVR Evaluation\n")
     else:
-        lines.append("# BLT-RustTS 150M Phase 2: Repair Mid-training & Deterministic RLVR Evaluation\n")
+        lines.append(f"# BLT-RustTS {size_tag}: Repair Mid-training & Deterministic RLVR Evaluation\n")
 
     if dataset_stats:
         tr = dataset_stats.get("train", {})

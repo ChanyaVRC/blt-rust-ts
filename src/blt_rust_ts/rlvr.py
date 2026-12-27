@@ -16,6 +16,7 @@ import copy
 import dataclasses
 import functools
 import json
+import math
 import time
 from pathlib import Path
 from typing import Any, Literal, Sequence
@@ -271,8 +272,10 @@ def make_rlvr_fns(
     graphdef, _, rest_state = nnx.split(train_model, nnx.Param, ...)
 
     infer_cfg = copy.deepcopy(model_cfg)
+    infer_cfg.remat_global = False
     infer_cfg.local_codec.use_remat = False
     infer_cfg.global_trunk.use_remat = False
+    infer_cfg.global_trunk.remat_global = False
     infer_model = BLTModel(infer_cfg, rngs=nnx.Rngs(0))
     infer_graphdef, _, infer_rest = nnx.split(infer_model, nnx.Param, ...)
 
@@ -493,6 +496,7 @@ def run_rlvr_training(
 
     history: list[dict[str, Any]] = []
     skipped_zero_var_steps = 0
+    non_finite_steps = 0
     num_mb = total_rollouts // rlvr_cfg.micro_batch_size
 
     log_file = None
@@ -628,6 +632,12 @@ def run_rlvr_training(
                 kl_val = float(np.mean([m["kl"] for m in epoch_metrics]))
                 clip_frac_val = float(np.mean([m["clip_frac"] for m in epoch_metrics]))
                 grad_norm_val = float(np.mean([m["grad_norm"] for m in epoch_metrics]))
+                if not (
+                    math.isfinite(loss_val)
+                    and math.isfinite(kl_val)
+                    and math.isfinite(grad_norm_val)
+                ):
+                    non_finite_steps += 1
                 updated = True
             else:
                 skipped_zero_var_steps += 1
@@ -683,6 +693,7 @@ def run_rlvr_training(
         "num_steps": rlvr_cfg.num_steps,
         "updated_steps": rlvr_cfg.num_steps - skipped_zero_var_steps,
         "skipped_zero_var_steps": skipped_zero_var_steps,
+        "non_finite_steps": non_finite_steps,
         "mean_reward_first5": round(
             float(np.mean([h["mean_reward"] for h in history[:5]])), 4
         )
