@@ -451,4 +451,134 @@ def test_configure_jax_compilation_cache_persists_and_respects_disable(
             jax.config.update("jax_compilation_cache_dir", prev_dir)
 
 
+def test_windows_wsl_path_conversion() -> None:
+    from blt_rust_ts.repair.local_engine import windows_to_wsl_path, wsl_to_windows_path
+
+    assert (
+        windows_to_wsl_path(r"F:\source\blt-rust-ts\data\w.npz")
+        == "/mnt/f/source/blt-rust-ts/data/w.npz"
+    )
+    assert windows_to_wsl_path("c:/Users/alice/a.rs") == "/mnt/c/Users/alice/a.rs"
+    assert windows_to_wsl_path("/mnt/f/already/wsl") == "/mnt/f/already/wsl"
+
+    assert wsl_to_windows_path("/mnt/f/cache/blt-rust-ts/wsl-gpu-venv/bin/python") == Path(
+        "F:/cache/blt-rust-ts/wsl-gpu-venv/bin/python"
+    )
+    assert wsl_to_windows_path("/usr/bin/python3") is None
+
+
+def test_wsl_gpu_repair_model_delegates_and_repairs_end_to_end(tmp_path: Path) -> None:
+    import base64
+    import json
+
+    from blt_rust_ts.repair.local_engine import (
+        WSL_WORKER_JSON_PREFIX,
+        ResolvedModelPaths,
+        WslGpuRepairModel,
+    )
+
+    weights = tmp_path / "model.npz"
+    weights.write_bytes(b"w")
+    cfg = tmp_path / "main.yaml"
+    cfg.write_text("name: test\n", encoding="utf-8")
+    paths = ResolvedModelPaths(
+        preset="rft-r2",
+        weights_path=weights,
+        entropy_weights_path=None,
+        config_path=cfg,
+        entropy_config_path=cfg,
+    )
+
+    captured: dict[str, object] = {}
+
+    def _fake_wsl_runner(cmd: list[str], stdin_text: str) -> tuple[int, str, str]:
+        captured["cmd"] = cmd
+        captured["payload"] = json.loads(stdin_text)
+        resp = {
+            "device": "gpu:NVIDIA GeForce RTX 3090 Ti",
+            "load_weights_s": 1.25,
+            "jit_compile_s": 0.45,
+            "generate_s": 0.80,
+            "peak_vram_mib": 2345.6,
+            "full_steps": 5,
+            "cached_steps": 12,
+            "candidates": [
+                {
+                    "index": 0,
+                    "temperature": 0.0,
+                    "seed": 42,
+                    "patch_text": "@L02 s\n-let total\n+let mut total\n",
+                    "stopped_on_eos": True,
+                    "num_generated_bytes": 31,
+                }
+            ],
+        }
+        stdout = "XLA GPU info banner\n" + WSL_WORKER_JSON_PREFIX + json.dumps(resp) + "\n"
+        return 0, stdout, ""
+
+    wsl_model = WslGpuRepairModel(
+        paths,
+        wsl_distro="Ubuntu",
+        wsl_python="/mnt/f/cache/blt-rust-ts/wsl-gpu-venv/bin/python",
+        cache_dir=Path("F:/cache/blt-rust-ts/jax-cache"),
+        wsl_runner=_fake_wsl_runner,
+    )
+
+    src = tmp_path / "quota.rs"
+    buggy = "pub fn f(n: u32) -> u32 {\n    let total = 0;\n    total += n;\n    total\n}\n"
+    src.write_text(buggy, encoding="utf-8", newline="\n")
+
+    outcome = repair_file(
+        src,
+        model=wsl_model,
+        k=1,
+        apply=True,
+        backup=True,
+        runner=_make_fake_rust_runner(),
+    )
+    assert outcome.status == "applied"
+    assert outcome.repaired is True
+    assert outcome.applied is True
+    assert outcome.device == "wsl-gpu:gpu:NVIDIA GeForce RTX 3090 Ti"
+    assert outcome.timing.load_weights_s == pytest.approx(1.25)
+    assert outcome.timing.jit_compile_s == pytest.approx(0.45)
+    assert outcome.timing.generate_s == pytest.approx(0.80)
+    assert outcome.timing.peak_vram_mib == pytest.approx(2345.6)
+    assert "let mut total = 0;" in src.read_text(encoding="utf-8")
+    assert (tmp_path / "quota.rs.bak").read_text(encoding="utf-8") == buggy
+
+    cmd = captured["cmd"]
+    assert isinstance(cmd, list)
+    assert cmd[:4] == ["wsl", "-d", "Ubuntu", "--"]
+    assert "XLA_PYTHON_CLIENT_PREALLOCATE=false" in cmd
+    payload = captured["payload"]
+    assert isinstance(payload, dict)
+    assert payload["cache_dir"] == "/mnt/f/cache/blt-rust-ts/jax-cache"
+    assert base64.b64decode(payload["prompt_b64"]).startswith(b"\xf5")
+
+
+def test_resolve_backend_modes_and_auto_detection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+
+    from blt_rust_ts.repair.local_engine import resolve_backend, windows_to_wsl_path
+
+    assert resolve_backend("cpu") == "cpu"
+    if Path("C:/").exists():
+        assert resolve_backend("wsl-gpu") == "wsl-gpu"
+        fake_py = tmp_path / "python"
+        fake_py.write_bytes(b"")
+        wsl_py = windows_to_wsl_path(fake_py)
+        monkeypatch.setattr(shutil, "which", lambda name: "C:/Windows/System32/wsl.exe")
+        assert resolve_backend("auto", wsl_python=wsl_py) == "wsl-gpu"
+        assert resolve_backend("auto", wsl_python="/mnt/f/nonexistent_venv/bin/python") == "cpu"
+        monkeypatch.setattr(shutil, "which", lambda name: None)
+        assert resolve_backend("auto", wsl_python=wsl_py) == "cpu"
+
+    with pytest.raises(ValueError, match="Unsupported backend"):
+        resolve_backend("tpu")
+
+
+
 

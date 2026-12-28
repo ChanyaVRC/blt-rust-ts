@@ -10,12 +10,16 @@ Combines:
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import dataclasses
 import difflib
+import json
 import os
 import re
 import shlex
+import shutil
+import subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -43,6 +47,9 @@ from blt_rust_ts.repair.verifier import (
 DEFAULT_DATA_ROOT = Path("F:/source/blt-rust-ts/data")
 DEFAULT_JAX_CACHE_WIN = Path("F:/cache/blt-rust-ts/jax-cache")
 DEFAULT_JAX_CACHE_WSL = Path("/mnt/f/cache/blt-rust-ts/jax-cache")
+DEFAULT_WSL_DISTRO = "Ubuntu"
+DEFAULT_WSL_PYTHON = "/mnt/f/cache/blt-rust-ts/wsl-gpu-venv/bin/python"
+WSL_WORKER_JSON_PREFIX = "BLT_WSL_WORKER_JSON:"
 DEFAULT_ENTROPY_REL_PATH = "phase0/entropy_30m_weights.npz"
 DEFAULT_CONFIG_REL_PATH = "configs/main_500m.yaml"
 DEFAULT_ENTROPY_CONFIG_REL_PATH = "configs/entropy_30m.yaml"
@@ -145,6 +152,9 @@ class TimingStats:
     verify_s: float = 0.0
     total_s: float = 0.0
     total_generated_bytes: int = 0
+    peak_vram_mib: float | None = None
+    full_steps: int = 0
+    cached_steps: int = 0
 
     @property
     def bytes_per_sec(self) -> float:
@@ -162,6 +172,9 @@ class TimingStats:
             "total_s": round(self.total_s, 4),
             "total_generated_bytes": int(self.total_generated_bytes),
             "bytes_per_sec": round(self.bytes_per_sec, 3),
+            "peak_vram_mib": round(self.peak_vram_mib, 1) if self.peak_vram_mib is not None else None,
+            "full_steps": int(self.full_steps),
+            "cached_steps": int(self.cached_steps),
         }
 
 
@@ -271,6 +284,71 @@ def configure_jax_compilation_cache(
     jax.config.update("jax_persistent_cache_min_compile_time_secs", 0.0)
     jax.config.update("jax_persistent_cache_enable_xla_caches", "all")
     return target
+
+
+_WIN_DRIVE_RE = re.compile(r"^([A-Za-z]):[\\/](.*)$")
+_WSL_MNT_RE = re.compile(r"^/mnt/([A-Za-z])(?:/(.*))?$")
+
+
+def windows_to_wsl_path(raw: str | Path) -> str:
+    """Convert a Windows drive path (`F:\\a\\b`) to WSL mount path (`/mnt/f/a/b`)."""
+    s = os.fspath(raw)
+    if s.startswith("/"):
+        return s
+    m = _WIN_DRIVE_RE.match(s)
+    if not m:
+        s = os.fspath(Path(s).resolve())
+        m = _WIN_DRIVE_RE.match(s)
+    if not m:
+        raise ValueError(f"Cannot convert path to WSL /mnt/<drive> path: {raw!r}")
+    drive = m.group(1).lower()
+    rest = m.group(2).replace("\\", "/")
+    return f"/mnt/{drive}/{rest}" if rest else f"/mnt/{drive}"
+
+
+def wsl_to_windows_path(raw: str) -> Path | None:
+    """Convert a WSL `/mnt/<drive>/...` path to a Windows `Path`, or `None` if non-`/mnt`."""
+    m = _WSL_MNT_RE.match(raw)
+    if not m:
+        return None
+    drive = m.group(1).upper()
+    rest = m.group(2) or ""
+    return Path(f"{drive}:/{rest}")
+
+
+def default_wsl_python() -> str:
+    env_py = os.environ.get("BLT_WSL_PYTHON", "").strip()
+    return env_py or DEFAULT_WSL_PYTHON
+
+
+def resolve_backend(backend: str = "auto", *, wsl_python: str | None = None) -> str:
+    """Resolve CLI execution backend (`cpu`, `wsl-gpu`, or `local` on Linux/WSL)."""
+    choice = backend.strip().lower()
+    if choice not in ("auto", "cpu", "wsl-gpu"):
+        raise ValueError(f"Unsupported backend {backend!r}; expected auto, cpu, or wsl-gpu")
+    if os.name != "nt":
+        return "cpu" if choice == "cpu" else "local"
+    if choice != "auto":
+        return choice
+    if shutil.which("wsl") is None:
+        return "cpu"
+    win_py = wsl_to_windows_path(wsl_python or default_wsl_python())
+    return "wsl-gpu" if (win_py is not None and win_py.is_file()) else "cpu"
+
+
+def _query_peak_vram_mib() -> float | None:
+    try:
+        import jax
+
+        devs = jax.devices()
+        if not devs or devs[0].platform.lower() != "gpu":
+            return None
+        stats = devs[0].memory_stats()
+        if isinstance(stats, dict) and "peak_bytes_in_use" in stats:
+            return round(float(stats["peak_bytes_in_use"]) / (1024.0 * 1024.0), 1)
+    except Exception:
+        pass
+    return None
 
 
 def resolve_model_paths(
@@ -641,6 +719,9 @@ class JaxRepairModel:
         self._generators: dict[tuple[int, int, int], Any] = {}
         self.last_jit_compile_s: float = 0.0
         self.last_generate_s: float = 0.0
+        self.last_full_steps: int = 0
+        self.last_cached_steps: int = 0
+        self.peak_vram_mib: float | None = None
 
     def _resolve_shapes(self, prompt_len: int, k: int) -> tuple[int, int, int]:
         if self.gen_batch_size_override is not None:
@@ -731,6 +812,9 @@ class JaxRepairModel:
             delta_tau=self.cfg.packer.delta_threshold,
         )
         self.last_generate_s += time.perf_counter() - t_gen0
+        self.last_full_steps += int(getattr(gen, "last_full_steps", 0))
+        self.last_cached_steps += int(getattr(gen, "last_cached_steps", 0))
+        self.peak_vram_mib = _query_peak_vram_mib()
 
         out: list[GeneratedCandidate] = []
         for offset, (res, temp, sd) in enumerate(zip(raw_results, temperatures, seeds)):
@@ -745,6 +829,194 @@ class JaxRepairModel:
                 )
             )
         return out
+
+
+WslRunnerFn = Callable[[list[str], str], tuple[int, str, str]]
+
+
+def _default_wsl_runner(cmd: list[str], stdin_text: str) -> tuple[int, str, str]:
+    proc = subprocess.run(
+        cmd,
+        input=stdin_text,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+class WslGpuRepairModel:
+    """On-demand single-shot WSL2 CUDA GPU inference delegator (zero persistent VRAM)."""
+
+    def __init__(
+        self,
+        paths: ResolvedModelPaths,
+        *,
+        dtype: str = "auto",
+        attention_impl: str = "auto",
+        max_new_bytes: int = 160,
+        top_p: float = 0.95,
+        seq_len: int | None = None,
+        max_patches: int | None = None,
+        gen_batch_size: int | None = None,
+        cache_dir: str | Path | None = None,
+        enable_cache: bool = True,
+        wsl_distro: str = DEFAULT_WSL_DISTRO,
+        wsl_python: str | None = None,
+        wsl_runner: WslRunnerFn = _default_wsl_runner,
+    ) -> None:
+        self.paths = paths
+        self.dtype = dtype
+        self.attention_impl = attention_impl
+        self.max_new_bytes = int(max_new_bytes)
+        self.top_p = float(top_p)
+        self.seq_len_override = seq_len
+        self.max_patches_override = max_patches
+        self.gen_batch_size_override = gen_batch_size
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else default_jax_cache_dir()
+        self.enable_cache = bool(enable_cache)
+        self.wsl_distro = wsl_distro
+        self.wsl_python = wsl_python or default_wsl_python()
+        self._wsl_runner = wsl_runner
+
+        self.is_cpu = False
+        self.device_label = f"wsl-gpu:{wsl_distro}"
+        self.load_weights_s: float = 0.0
+        self.last_jit_compile_s: float = 0.0
+        self.last_generate_s: float = 0.0
+        self.last_full_steps: int = 0
+        self.last_cached_steps: int = 0
+        self.peak_vram_mib: float | None = None
+
+    def _resolve_shapes(self, prompt_len: int, k: int) -> tuple[int, int, int]:
+        bs = max(1, int(self.gen_batch_size_override)) if self.gen_batch_size_override else max(1, min(k, 8))
+        return bs, 0, 0
+
+    def generate_candidates(
+        self,
+        prompt_bytes: bytes,
+        *,
+        temperatures: Sequence[float],
+        seeds: Sequence[int],
+        start_index: int = 0,
+    ) -> list[GeneratedCandidate]:
+        payload: dict[str, Any] = {
+            "prompt_b64": base64.b64encode(prompt_bytes).decode("ascii"),
+            "preset": self.paths.preset,
+            "weights_path": windows_to_wsl_path(self.paths.weights_path),
+            "entropy_weights_path": (
+                windows_to_wsl_path(self.paths.entropy_weights_path)
+                if self.paths.entropy_weights_path is not None
+                else None
+            ),
+            "config_path": windows_to_wsl_path(self.paths.config_path),
+            "entropy_config_path": windows_to_wsl_path(self.paths.entropy_config_path),
+            "cache_dir": windows_to_wsl_path(self.cache_dir) if self.enable_cache else None,
+            "enable_cache": self.enable_cache,
+            "dtype": self.dtype,
+            "attention_impl": self.attention_impl,
+            "max_new_bytes": self.max_new_bytes,
+            "top_p": self.top_p,
+            "seq_len": self.seq_len_override,
+            "max_patches": self.max_patches_override,
+            "gen_batch_size": self.gen_batch_size_override,
+            "temperatures": [float(t) for t in temperatures],
+            "seeds": [int(s) for s in seeds],
+            "start_index": int(start_index),
+        }
+        wsl_src = windows_to_wsl_path(_repo_root() / "src")
+        cmd = [
+            "wsl",
+            "-d",
+            self.wsl_distro,
+            "--",
+            "env",
+            "XLA_PYTHON_CLIENT_PREALLOCATE=false",
+            f"PYTHONPATH={wsl_src}",
+            self.wsl_python,
+            "-m",
+            "blt_rust_ts.cli_repair",
+            "--_wsl-worker",
+        ]
+        rc, stdout, stderr = self._wsl_runner(cmd, json.dumps(payload))
+        if rc != 0:
+            err_tail = (stderr or stdout).strip()[-600:]
+            raise RuntimeError(f"WSL2 GPU worker exited with code {rc}: {err_tail}")
+
+        resp_line = next(
+            (ln[len(WSL_WORKER_JSON_PREFIX) :] for ln in reversed(stdout.splitlines()) if ln.startswith(WSL_WORKER_JSON_PREFIX)),
+            None,
+        )
+        if resp_line is None:
+            raise RuntimeError(
+                f"WSL2 GPU worker did not emit {WSL_WORKER_JSON_PREFIX} payload. stderr={(stderr or '').strip()[-400:]}"
+            )
+        resp = json.loads(resp_line)
+        self.device_label = f"wsl-gpu:{resp.get('device', self.wsl_distro)}"
+        self.load_weights_s += float(resp.get("load_weights_s", 0.0))
+        self.last_jit_compile_s += float(resp.get("jit_compile_s", 0.0))
+        self.last_generate_s += float(resp.get("generate_s", 0.0))
+        self.last_full_steps += int(resp.get("full_steps", 0))
+        self.last_cached_steps += int(resp.get("cached_steps", 0))
+        vram = resp.get("peak_vram_mib")
+        if vram is not None:
+            self.peak_vram_mib = max(self.peak_vram_mib or 0.0, float(vram))
+
+        return [
+            GeneratedCandidate(
+                index=int(c["index"]),
+                temperature=float(c["temperature"]),
+                seed=int(c["seed"]),
+                patch_text=str(c["patch_text"]),
+                stopped_on_eos=bool(c["stopped_on_eos"]),
+                num_generated_bytes=int(c["num_generated_bytes"]),
+            )
+            for c in resp["candidates"]
+        ]
+
+
+def run_wsl_generate_worker(stdin_text: str) -> str:
+    """Execute one single-shot GPU/local candidate generation request and return prefixed JSON."""
+    req = json.loads(stdin_text)
+    paths = ResolvedModelPaths(
+        preset=str(req["preset"]),
+        weights_path=Path(req["weights_path"]),
+        entropy_weights_path=Path(req["entropy_weights_path"]) if req.get("entropy_weights_path") else None,
+        config_path=Path(req["config_path"]),
+        entropy_config_path=Path(req["entropy_config_path"]),
+    )
+    model = JaxRepairModel(
+        paths,
+        dtype=str(req.get("dtype", "auto")),
+        attention_impl=str(req.get("attention_impl", "auto")),
+        max_new_bytes=int(req.get("max_new_bytes", 160)),
+        top_p=float(req.get("top_p", 0.95)),
+        seq_len=req.get("seq_len"),
+        max_patches=req.get("max_patches"),
+        gen_batch_size=req.get("gen_batch_size"),
+        cache_dir=req.get("cache_dir"),
+        enable_cache=bool(req.get("enable_cache", True)),
+    )
+    prompt_bytes = base64.b64decode(req["prompt_b64"])
+    cands = model.generate_candidates(
+        prompt_bytes,
+        temperatures=[float(t) for t in req["temperatures"]],
+        seeds=[int(s) for s in req["seeds"]],
+        start_index=int(req.get("start_index", 0)),
+    )
+    resp = {
+        "device": model.device_label,
+        "load_weights_s": model.load_weights_s,
+        "jit_compile_s": model.last_jit_compile_s,
+        "generate_s": model.last_generate_s,
+        "peak_vram_mib": model.peak_vram_mib,
+        "full_steps": model.last_full_steps,
+        "cached_steps": model.last_cached_steps,
+        "candidates": [dataclasses.asdict(c) for c in cands],
+    }
+    return WSL_WORKER_JSON_PREFIX + json.dumps(resp, ensure_ascii=False)
 
 
 def repair_file(
@@ -837,6 +1109,9 @@ def repair_file(
     jit_s = 0.0
     generate_s = 0.0
     verify_s = 0.0
+    peak_vram_mib: float | None = None
+    full_steps = 0
+    cached_steps = 0
 
     if generator_fn is not None:
         t_g0 = time.perf_counter()
@@ -863,6 +1138,10 @@ def repair_file(
         assert model is not None
         model.last_jit_compile_s = 0.0
         model.last_generate_s = 0.0
+        if hasattr(model, "last_full_steps"):
+            model.last_full_steps = 0
+        if hasattr(model, "last_cached_steps"):
+            model.last_cached_steps = 0
         temps = [0.0] + [float(sample_temperature)] * (k - 1)
         seeds = [int(seed) + i for i in range(k)]
         bs, _, _ = model._resolve_shapes(len(prompt_bytes), k)
@@ -896,8 +1175,13 @@ def repair_file(
                 r.passed and not r.is_cheat and r.minimal_diff_score >= 0.85 for r in chunk_verified
             ):
                 break
+        load_s = model.load_weights_s
+        device_str = model.device_label
         jit_s = model.last_jit_compile_s
         generate_s = model.last_generate_s
+        peak_vram_mib = getattr(model, "peak_vram_mib", None)
+        full_steps = int(getattr(model, "last_full_steps", 0))
+        cached_steps = int(getattr(model, "last_cached_steps", 0))
 
     selected = select_best_candidate(candidate_results)
     total_gen_bytes = sum(r.num_generated_bytes for r in candidate_results)
@@ -928,6 +1212,9 @@ def repair_file(
         verify_s=verify_s,
         total_s=time.perf_counter() - t_total0,
         total_generated_bytes=total_gen_bytes,
+        peak_vram_mib=peak_vram_mib,
+        full_steps=full_steps,
+        cached_steps=cached_steps,
     )
     return RepairOutcome(
         file_path=target,

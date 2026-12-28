@@ -38,6 +38,8 @@ def test_cli_parser_defaults_and_flags() -> None:
     assert args.config == "configs/main_500m.yaml"
     assert args.cache_dir is None
     assert args.no_cache is False
+    assert args.backend == "auto"
+    assert args.wsl_distro == "Ubuntu"
 
     args2 = parser.parse_args(
         [
@@ -54,6 +56,12 @@ def test_cli_parser_defaults_and_flags() -> None:
             "--cache-dir",
             "F:/cache/custom-jax",
             "--no-cache",
+            "--backend",
+            "wsl-gpu",
+            "--wsl-distro",
+            "Ubuntu-24.04",
+            "--wsl-python",
+            "/mnt/f/custom/bin/python",
         ]
     )
     assert args2.preset == "surgery"
@@ -64,6 +72,9 @@ def test_cli_parser_defaults_and_flags() -> None:
     assert args2.check_cmd == "tsc --noEmit --strict {file}"
     assert args2.cache_dir == "F:/cache/custom-jax"
     assert args2.no_cache is True
+    assert args2.backend == "wsl-gpu"
+    assert args2.wsl_distro == "Ubuntu-24.04"
+    assert args2.wsl_python == "/mnt/f/custom/bin/python"
 
 
 def test_cli_exits_0_early_without_loading_model_when_file_compiles(

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from typing import Sequence
 
@@ -17,12 +18,16 @@ from blt_rust_ts.eval.verifier import CommandRunner, default_command_runner
 from blt_rust_ts.repair.local_engine import (
     DEFAULT_CONFIG_REL_PATH,
     DEFAULT_ENTROPY_CONFIG_REL_PATH,
+    DEFAULT_WSL_DISTRO,
     MODEL_PRESETS,
     CandidateGeneratorFn,
     JaxRepairModel,
     RepairOutcome,
+    WslGpuRepairModel,
     repair_file,
+    resolve_backend,
     resolve_model_paths,
+    run_wsl_generate_worker,
 )
 
 
@@ -34,7 +39,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="blt-repair",
         description="Local Rust/TypeScript automatic code repair using 500M BLT-RustTS LoomFormer.",
     )
-    parser.add_argument("file", help="Path to a .rs or .ts file to diagnose and repair.")
+    parser.add_argument("file", nargs="?", help="Path to a .rs or .ts file to diagnose and repair.")
     parser.add_argument(
         "--preset",
         choices=tuple(MODEL_PRESETS.keys()),
@@ -123,6 +128,28 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-cache",
         action="store_true",
         help="Disable JAX persistent compilation cache.",
+    )
+    parser.add_argument(
+        "--backend",
+        choices=("auto", "cpu", "wsl-gpu"),
+        default="auto",
+        help="Inference backend: auto (uses WSL2 GPU when available on Windows), cpu, or wsl-gpu.",
+    )
+    parser.add_argument(
+        "--wsl-distro",
+        default=DEFAULT_WSL_DISTRO,
+        help=f"WSL2 distro name for --backend wsl-gpu (default: {DEFAULT_WSL_DISTRO}).",
+    )
+    parser.add_argument(
+        "--wsl-python",
+        default=None,
+        help="Python executable inside WSL2 GPU venv (default: BLT_WSL_PYTHON or /mnt/f/cache/blt-rust-ts/wsl-gpu-venv/bin/python).",
+    )
+    parser.add_argument(
+        "--_wsl-worker",
+        dest="wsl_worker",
+        action="store_true",
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "--check-cmd",
@@ -217,13 +244,14 @@ def _render_human_report(outcome: RepairOutcome) -> str:
             lines.append(f"  {ln}")
 
     t = outcome.timing
+    vram_part = f" | vram={t.peak_vram_mib:.0f}MiB" if t.peak_vram_mib is not None else ""
     lines.append("")
     lines.append(
         "Timing: "
         f"check={t.initial_check_s:.2f}s | load={t.load_weights_s:.2f}s | "
         f"jit={t.jit_compile_s:.2f}s | gen={t.generate_s:.2f}s "
         f"({t.total_generated_bytes}B, {t.bytes_per_sec:.2f} B/s) | "
-        f"verify={t.verify_s:.2f}s | total={t.total_s:.2f}s"
+        f"verify={t.verify_s:.2f}s | total={t.total_s:.2f}s{vram_part}"
     )
     return "\n".join(lines)
 
@@ -237,7 +265,13 @@ def main(
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    def _build_model() -> JaxRepairModel:
+    if args.wsl_worker:
+        print(run_wsl_generate_worker(sys.stdin.read()), flush=True)
+        return 0
+    if not args.file:
+        parser.error("the following arguments are required: file")
+
+    def _build_model() -> JaxRepairModel | WslGpuRepairModel:
         paths = resolve_model_paths(
             preset=args.preset,
             weights=args.weights,
@@ -246,6 +280,22 @@ def main(
             entropy_config=args.entropy_config,
             data_root=args.data_root,
         )
+        resolved = resolve_backend(args.backend, wsl_python=args.wsl_python)
+        if resolved == "wsl-gpu":
+            return WslGpuRepairModel(
+                paths,
+                dtype=args.dtype,
+                max_new_bytes=args.max_new_bytes,
+                top_p=args.top_p,
+                seq_len=args.seq_len,
+                max_patches=args.max_patches,
+                cache_dir=args.cache_dir,
+                enable_cache=not bool(args.no_cache),
+                wsl_distro=args.wsl_distro,
+                wsl_python=args.wsl_python,
+            )
+        if resolved == "cpu" and os.name != "nt":
+            os.environ.setdefault("JAX_PLATFORMS", "cpu")
         return JaxRepairModel(
             paths,
             dtype=args.dtype,
@@ -271,7 +321,7 @@ def main(
             check_cmd=args.check_cmd,
             runner=runner,
         )
-    except (FileNotFoundError, ValueError) as exc:
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
         if args.json_output:
             print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False))
         else:
