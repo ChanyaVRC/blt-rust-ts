@@ -1022,8 +1022,8 @@ def run_wsl_generate_worker(stdin_text: str) -> str:
 def repair_file(
     file_path: str | Path,
     *,
-    model: JaxRepairModel | None = None,
-    model_factory: Callable[[], JaxRepairModel] | None = None,
+    model: JaxRepairModel | WslGpuRepairModel | None = None,
+    model_factory: Callable[[], JaxRepairModel | WslGpuRepairModel] | None = None,
     generator_fn: CandidateGeneratorFn | None = None,
     k: int = 1,
     sample_temperature: float = 0.65,
@@ -1136,6 +1136,9 @@ def repair_file(
         verify_s = time.perf_counter() - t_v0
     else:
         assert model is not None
+        if isinstance(model, WslGpuRepairModel):
+            model.load_weights_s = 0.0
+            model.peak_vram_mib = None
         model.last_jit_compile_s = 0.0
         model.last_generate_s = 0.0
         if hasattr(model, "last_full_steps"):
