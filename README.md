@@ -111,7 +111,7 @@ python -m blt_rust_ts.train \
 
 ## Local Auto-Repair CLI (`blt-repair`)
 
-Run local single-file Rust (`.rs`) and TypeScript (`.ts`) automatic code repair using the trained 500M BLT-RustTS LoomFormer + 30M ByteEntropyModel weights (zero cloud cost, dry-run by default):
+Run local single-file, multi-file, or directory Rust (`.rs`) and TypeScript (`.ts`) automatic code repair using the trained 500M BLT-RustTS LoomFormer + 30M ByteEntropyModel weights (zero cloud cost, dry-run by default):
 
 ```bash
 # Dry-run preview (default): diagnoses with rustc/tsc, generates Hunk Diff, verifies 0-cheat + re-compile
@@ -119,9 +119,14 @@ Run local single-file Rust (`.rs`) and TypeScript (`.ts`) automatic code repair 
 blt-repair path/to/file.rs
 python -m blt_rust_ts.cli_repair path/to/file.ts --preset surgery --backend wsl-gpu
 
-# Force CPU or disable persistent JAX compilation cache
+# Multi-file or recursive directory batch repair (1 model load, skips ALREADY_OK and target/node_modules/.git/.venv)
+blt-repair src/a.rs src/b.ts --backend wsl-gpu --apply --backup
+blt-repair path/to/project_dir --backend wsl-gpu --json
+
+# Force CPU, customize uncompressed mmap fast-weights cache, or disable caches
 blt-repair path/to/file.rs --backend cpu --cache-dir F:/cache/blt-rust-ts/jax-cache
-blt-repair path/to/file.rs --backend cpu --no-cache
+blt-repair path/to/file.rs --fast-weights-dir F:/cache/blt-rust-ts/fast-weights
+blt-repair path/to/file.rs --no-fast-weights --no-cache
 
 # Best-of-4 Verifier-Rerank (1 greedy + 3 sampled candidates in parallel on GPU) and atomic write with .bak backup
 blt-repair path/to/file.rs --preset rft-r2 --backend wsl-gpu --k 4 --apply --backup
@@ -139,11 +144,12 @@ blt-repair path/to/file.ts --json --check-cmd "tsc --noEmit --strict {file}"
 | `ortho` | `phase4b_500m_surgery/blt_500m_phase4b_ortho_r2_r1_p3c_rloo_weights.npz` | Existing64 `apply@1 79.7%`, best Val BPB (`0.3476`) |
 
 - Arbitrary weights and configs are also supported via `--weights`, `--entropy-weights`, and `--config` (defaults to `configs/main_500m.yaml` and `phase0/entropy_30m_weights.npz`).
-- **Safety & On-Demand GPU Execution**: `--dry-run` is the default; `--apply` atomically replaces the file **only** when a candidate applies cleanly, compiles with zero errors, and passes all anti-cheat checks (no `todo!()`, `#[allow(...)]`, `any`, `@ts-ignore`, or destructive deletion). Files that already compile exit `0` immediately (`~0.08s`) without loading weights or spawning WSL2. `--backend wsl-gpu` runs a single-shot WSL2 CUDA worker (`XLA_PYTHON_CLIENT_PREALLOCATE=false`) that exits immediately after emitting candidates, leaving `0` resident GPU processes/VRAM.
-- **Persistent Compilation Cache & Inference Speedups**: Persistent XLA/JAX cache (`F:/cache/blt-rust-ts/jax-cache` / `/mnt/f/cache/blt-rust-ts/jax-cache`, controllable via `--cache-dir` / `--no-cache` / `BLT_JAX_CACHE_DIR`), intra-patch GlobalTrunk caching (exact causal reuse of completed patch latents), Horizon-0 single-position LM head, zero-alloc `nnx.eval_shape` graphdef init, and dynamic shape buckets (`256/384/512/768/1024/...`).
+- **Safety, Batch Mode & On-Demand GPU Execution**: `--dry-run` is the default; `--apply` atomically replaces a file **only** when a candidate applies cleanly, compiles with zero errors, and passes all anti-cheat checks (no `todo!()`, `#[allow(...)]`, `any`, `@ts-ignore`, or destructive deletion). Multi-file/directory runs pre-check every file locally, skip `ALREADY_OK` files (exiting in `<0.8s` with 0 model loads if all pass), load weights **once** for failing files only, and apply fixes per file without touching unresolved files. `--backend wsl-gpu` runs a single-shot WSL2 CUDA worker (`XLA_PYTHON_CLIENT_PREALLOCATE=false`) that exits immediately, leaving `0` resident GPU processes/VRAM.
+- **Fast Uncompressed `mmap` Weight Cache & Inference Speedups**: Automatically builds a 64B-aligned uncompressed `.bltw` `mmap` cache under `F:/cache/blt-rust-ts/fast-weights` (`/mnt/f/cache/blt-rust-ts/fast-weights`, verified against source `.npz` size/mtime/edge-SHA256 without modifying `.npz`; stores `.kernel`/`.embedding` in `bf16` and norms/biases in `fp32` for bit-exact `bf16` inference, falling back to `.npz` for `fp32` or `--no-fast-weights`). Combined with deferred training/cloud/eval imports, persistent XLA/JAX compilation cache (`F:/cache/blt-rust-ts/jax-cache`), intra-patch GlobalTrunk caching, Horizon-0 single-position LM head, zero-alloc `nnx.eval_shape` init, and dynamic shape buckets (`256/384/512/768/1024/...`).
 - **Measured Local Throughput (500M LoomFormer + 30M Entropy, `bf16`, JAX `0.12.1`)**:
-  - **Windows CPU (Warm Cache + Optimized)**: JIT **`0.79–1.13s`** (down from `16.5–18.4s`), generation **`2.16 B/s`** at `512/256` (`normalize_tag.ts`, `1.84×`) and **`1.07 B/s`** at `768/384` (`rate_quota.rs`, `1.85×`).
-  - **WSL2 RTX 3090 Ti GPU (`--backend wsl-gpu`, Warm Cache)**: JIT **`0.67–1.15s`**, generation **`22.5–56.7 B/s`** (`k=1`: `0.81–1.38s` for `31–57B`; `k=4` parallel batch: `2.20–2.94s` for `110–142B`, **`39–66×`** faster generation vs Phase 5 CPU), Peak VRAM **`2.3–2.7 GiB`**, post-exit residual GPU processes **`0`**. Full 64-task Existing64 batch (`bs=4`, `1024/512`) completes in **`45.84s`** (`83.8 tasks/min`, `0` cloud cost).
+  - **Windows CPU (Warm Cache + `.bltw` mmap)**: weight load **`0.80–0.82s`** (down from `5.53–5.62s`, **`6.9×`**), JIT **`0.96–0.98s`**, generation **`2.61 B/s`** (`normalize_tag.ts`, total **`25.69s`**) and **`1.15 B/s`** (`rate_quota.rs`, total **`30.27s`**).
+  - **WSL2 RTX 3090 Ti GPU (`--backend wsl-gpu`, Warm Cache + `.bltw` mmap)**: single-shot **`20.31–21.11s`** (down from `31.11–31.16s`, **`-32–35%`**), weight load **`6.75–6.93s`** (raw 500M mmap+H2D `3.13s`, down from `11.40s`), JIT **`0.88–0.92s`**, generation **`26.0–64.1 B/s`**, Peak VRAM **`1.20 GiB`** (down from `2.32 GiB`, **`-48%`**), post-exit residual GPU processes **`0`**.
+  - **WSL2 GPU Multi-File Batch (`5` files, 1 model load, `k=1`)**: **`28.92s` total (`5.78s/file`**, **`5.38×`** faster than 5× Phase 5B single-shot, Peak VRAM **`1209 MiB`**, `0` residual GPU processes). Full 64-task Existing64 batch (`bs=4`, `1024/512`) completes in **`45.84s`** (`83.8 tasks/min`, `0` cloud cost).
 
 ## Local Python/JAX Setup & Tests
 
