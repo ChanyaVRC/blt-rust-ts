@@ -761,3 +761,135 @@ def test_batched_generator_global_cache_with_entropy_model_exact() -> None:
     )[0]
     assert res.generated_bytes == bytes(ref_gen)
     assert gen.last_cached_steps >= 1
+
+
+def test_fast_weights_mmap_exact_equivalence_and_generation_match(tmp_path: Path) -> None:
+    """Uncompressed mmap fast-weights cache matches .npz leaves & bf16 generation byte-for-byte."""
+    from blt_rust_ts.generate import BatchedByteGenerator
+    from blt_rust_ts.repack import _path_to_flat_key, load_params_fast
+
+    blt_cfg = _tiny_blt_cfg()
+    ent_cfg = _tiny_entropy_cfg()
+
+    blt_model = BLTModel(blt_cfg, rngs=nnx.Rngs(41))
+    ent_model = ByteEntropyModel(ent_cfg, rngs=nnx.Rngs(43))
+
+    blt_npz = tmp_path / "blt_bf16.npz"
+    ent_npz = tmp_path / "ent_bf16.npz"
+    save_params_npz(nnx.state(blt_model, nnx.Param), blt_npz, compress_2d_fp16=True, compressed=True)
+    save_params_npz(nnx.state(ent_model, nnx.Param), ent_npz, compress_2d_fp16=True, compressed=True)
+    orig_blt_bytes = blt_npz.read_bytes()
+
+    blt_tmpl = nnx.to_pure_dict(
+        nnx.state(nnx.eval_shape(lambda: BLTModel(blt_cfg, rngs=nnx.Rngs(0))), nnx.Param)
+    )
+    ent_tmpl = nnx.to_pure_dict(
+        nnx.state(nnx.eval_shape(lambda: ByteEntropyModel(ent_cfg, rngs=nnx.Rngs(0))), nnx.Param)
+    )
+
+    ref_blt = load_params_npz(blt_npz, blt_tmpl)
+    ref_ent = load_params_npz(ent_npz, ent_tmpl)
+
+    fast_dir = tmp_path / "fast_weights"
+    fast_blt = load_params_fast(blt_npz, blt_tmpl, fast_weights_dir=fast_dir, infer_dtype="bf16")
+    fast_ent = load_params_fast(ent_npz, ent_tmpl, fast_weights_dir=fast_dir, infer_dtype="bf16")
+
+    # Original .npz must remain byte-for-byte untouched.
+    assert blt_npz.read_bytes() == orig_blt_bytes
+
+    cache_files = sorted(fast_dir.glob("*.bltw"))
+    assert len(cache_files) == 2
+
+    # Every leaf matches shape, expected storage dtype, and exact value.
+    ref_leaves = jax.tree_util.tree_leaves_with_path(ref_blt)
+    fast_leaves = jax.tree_util.tree_leaves_with_path(fast_blt)
+    assert [p for p, _ in ref_leaves] == [p for p, _ in fast_leaves]
+    bf16_count = 0
+    for (kp, r_arr), (_, f_arr) in zip(ref_leaves, fast_leaves):
+        key = _path_to_flat_key(kp)
+        assert f_arr.shape == r_arr.shape
+        if key.endswith((".kernel", ".embedding")):
+            bf16_count += 1
+            assert f_arr.dtype == jnp.bfloat16
+            expected = r_arr.astype(jnp.bfloat16)
+            assert np.array_equal(np.asarray(f_arr), np.asarray(expected)), key
+        else:
+            assert f_arr.dtype == jnp.float32
+            assert np.array_equal(np.asarray(f_arr), np.asarray(r_arr)), key
+    assert bf16_count > 0
+
+    # End-to-end BatchedByteGenerator output must be byte-exact identical.
+    prompt = encode_segments([ControlByte.BOS, "pub fn add(a: i32) -> i32 { a + 1 }\n"])
+    gen = BatchedByteGenerator(
+        blt_cfg, batch_size=1, seq_len=96, max_patches=48, entropy_model_cfg=ent_cfg
+    )
+    res_ref = gen.generate_batch(
+        ref_blt, [prompt], max_new_bytes=10, temperature=0.0, entropy_params=ref_ent
+    )[0]
+    res_fast = gen.generate_batch(
+        fast_blt, [prompt], max_new_bytes=10, temperature=0.0, entropy_params=fast_ent
+    )[0]
+    assert res_fast.generated_bytes == res_ref.generated_bytes
+
+    # Cache hit on second load reuses the existing .bltw file without rewriting it.
+    mtime_before = {p.name: p.stat().st_mtime_ns for p in cache_files}
+    fast_blt_2 = load_params_fast(blt_npz, blt_tmpl, fast_weights_dir=fast_dir, infer_dtype="bf16")
+    assert {p.name: p.stat().st_mtime_ns for p in fast_dir.glob("*.bltw")} == mtime_before
+    for (_, a1), (_, a2) in zip(
+        jax.tree_util.tree_leaves_with_path(fast_blt),
+        jax.tree_util.tree_leaves_with_path(fast_blt_2),
+    ):
+        assert np.array_equal(np.asarray(a1), np.asarray(a2))
+
+    # No leaked Windows mmap handle: cache files can be unlinked immediately.
+    for cf in cache_files:
+        cf.unlink()
+        assert not cf.exists()
+
+
+def test_fast_weights_mmap_invalidation_corruption_and_fp32_fallback(tmp_path: Path) -> None:
+    """Source .npz updates and corrupted caches rebuild safely; fp32/disabled falls back cleanly."""
+    from blt_rust_ts.repack import load_params_fast
+
+    ent_cfg = _tiny_entropy_cfg()
+    ent_tmpl = nnx.to_pure_dict(
+        nnx.state(nnx.eval_shape(lambda: ByteEntropyModel(ent_cfg, rngs=nnx.Rngs(0))), nnx.Param)
+    )
+    m1 = ByteEntropyModel(ent_cfg, rngs=nnx.Rngs(1))
+    m2 = ByteEntropyModel(ent_cfg, rngs=nnx.Rngs(2))
+
+    npz_path = tmp_path / "ent.npz"
+    fast_dir = tmp_path / "fast_cache"
+    save_params_npz(nnx.state(m1, nnx.Param), npz_path, compress_2d_fp16=True)
+
+    # fp32 fallback & disabled mode must NOT write any .bltw cache and must keep fp32 dtypes.
+    fp32_loaded = load_params_fast(npz_path, ent_tmpl, fast_weights_dir=fast_dir, infer_dtype="fp32")
+    assert not fast_dir.exists() or not list(fast_dir.glob("*.bltw"))
+    assert all(leaf.dtype == jnp.float32 for leaf in jax.tree_util.tree_leaves(fp32_loaded))
+
+    disabled_loaded = load_params_fast(
+        npz_path, ent_tmpl, fast_weights_dir=fast_dir, infer_dtype="bf16", enable_fast_cache=False
+    )
+    assert not fast_dir.exists() or not list(fast_dir.glob("*.bltw"))
+    assert all(leaf.dtype == jnp.float32 for leaf in jax.tree_util.tree_leaves(disabled_loaded))
+
+    # Build bf16 cache, then corrupt it and verify automatic recovery.
+    p1 = load_params_fast(npz_path, ent_tmpl, fast_weights_dir=fast_dir, infer_dtype="bf16")
+    bltw = next(fast_dir.glob("*.bltw"))
+    bltw.write_bytes(b"CORRUPT")
+    p1_recovered = load_params_fast(npz_path, ent_tmpl, fast_weights_dir=fast_dir, infer_dtype="bf16")
+    for a, b in zip(jax.tree_util.tree_leaves(p1), jax.tree_util.tree_leaves(p1_recovered)):
+        assert np.array_equal(np.asarray(a), np.asarray(b))
+
+    # Overwrite source .npz with different weights -> fingerprint changes -> new values loaded.
+    save_params_npz(nnx.state(m2, nnx.Param), npz_path, compress_2d_fp16=True)
+    p2 = load_params_fast(npz_path, ent_tmpl, fast_weights_dir=fast_dir, infer_dtype="bf16")
+    ref_p2 = load_params_npz(npz_path, ent_tmpl)
+    assert np.array_equal(
+        np.asarray(p2["embed"]["embedding"]),
+        np.asarray(ref_p2["embed"]["embedding"].astype(jnp.bfloat16)),
+    )
+    assert not np.array_equal(
+        np.asarray(p1["embed"]["embedding"]),
+        np.asarray(p2["embed"]["embedding"]),
+    )

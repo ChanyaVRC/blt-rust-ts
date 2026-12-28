@@ -38,6 +38,8 @@ def test_cli_parser_defaults_and_flags() -> None:
     assert args.config == "configs/main_500m.yaml"
     assert args.cache_dir is None
     assert args.no_cache is False
+    assert args.fast_weights_dir is None
+    assert args.no_fast_weights is False
     assert args.backend == "auto"
     assert args.wsl_distro == "Ubuntu"
 
@@ -56,6 +58,9 @@ def test_cli_parser_defaults_and_flags() -> None:
             "--cache-dir",
             "F:/cache/custom-jax",
             "--no-cache",
+            "--fast-weights-dir",
+            "F:/cache/custom-fast-weights",
+            "--no-fast-weights",
             "--backend",
             "wsl-gpu",
             "--wsl-distro",
@@ -72,6 +77,8 @@ def test_cli_parser_defaults_and_flags() -> None:
     assert args2.check_cmd == "tsc --noEmit --strict {file}"
     assert args2.cache_dir == "F:/cache/custom-jax"
     assert args2.no_cache is True
+    assert args2.fast_weights_dir == "F:/cache/custom-fast-weights"
+    assert args2.no_fast_weights is True
     assert args2.backend == "wsl-gpu"
     assert args2.wsl_distro == "Ubuntu-24.04"
     assert args2.wsl_python == "/mnt/f/custom/bin/python"

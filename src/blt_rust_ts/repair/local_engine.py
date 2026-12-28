@@ -666,18 +666,22 @@ class JaxRepairModel:
         gen_batch_size: int | None = None,
         cache_dir: str | Path | None = None,
         enable_cache: bool = True,
+        fast_weights_dir: str | Path | None = None,
+        enable_fast_weights: bool = True,
     ) -> None:
         import jax
         from flax import nnx
 
         from blt_rust_ts.model.config import load_train_config
         from blt_rust_ts.patcher import ByteEntropyModel
-        from blt_rust_ts.repack import load_params_npz
+        from blt_rust_ts.repack import load_params_fast
         from blt_rust_ts.train import build_model, detect_recommended_dtype
 
         t0 = time.perf_counter()
         self.paths = paths
         self.cache_dir = configure_jax_compilation_cache(cache_dir, enabled=enable_cache)
+        self.fast_weights_dir = Path(fast_weights_dir) if fast_weights_dir is not None else None
+        self.enable_fast_weights = bool(enable_fast_weights)
         self.max_new_bytes = int(max_new_bytes)
         self.top_p = float(top_p)
         self.seq_len_override = seq_len
@@ -702,7 +706,13 @@ class JaxRepairModel:
 
         abstract_m = nnx.eval_shape(lambda: build_model(cfg))
         template = nnx.to_pure_dict(nnx.state(abstract_m, nnx.Param))
-        self.params = load_params_npz(paths.weights_path, template)
+        self.params = load_params_fast(
+            paths.weights_path,
+            template,
+            fast_weights_dir=self.fast_weights_dir,
+            infer_dtype=resolved_dtype,
+            enable_fast_cache=self.enable_fast_weights,
+        )
 
         self.ent_cfg = None
         self.ent_params = None
@@ -712,7 +722,13 @@ class JaxRepairModel:
             ent_cfg.attention_impl = attention_impl
             abstract_ent = nnx.eval_shape(lambda: ByteEntropyModel(ent_cfg, rngs=nnx.Rngs(0)))
             ent_template = nnx.to_pure_dict(nnx.state(abstract_ent, nnx.Param))
-            self.ent_params = load_params_npz(paths.entropy_weights_path, ent_template)
+            self.ent_params = load_params_fast(
+                paths.entropy_weights_path,
+                ent_template,
+                fast_weights_dir=self.fast_weights_dir,
+                infer_dtype=resolved_dtype,
+                enable_fast_cache=self.enable_fast_weights,
+            )
             self.ent_cfg = ent_cfg
 
         self.load_weights_s = time.perf_counter() - t0
@@ -863,6 +879,8 @@ class WslGpuRepairModel:
         gen_batch_size: int | None = None,
         cache_dir: str | Path | None = None,
         enable_cache: bool = True,
+        fast_weights_dir: str | Path | None = None,
+        enable_fast_weights: bool = True,
         wsl_distro: str = DEFAULT_WSL_DISTRO,
         wsl_python: str | None = None,
         wsl_runner: WslRunnerFn = _default_wsl_runner,
@@ -877,6 +895,8 @@ class WslGpuRepairModel:
         self.gen_batch_size_override = gen_batch_size
         self.cache_dir = Path(cache_dir) if cache_dir is not None else default_jax_cache_dir()
         self.enable_cache = bool(enable_cache)
+        self.fast_weights_dir = Path(fast_weights_dir) if fast_weights_dir is not None else None
+        self.enable_fast_weights = bool(enable_fast_weights)
         self.wsl_distro = wsl_distro
         self.wsl_python = wsl_python or default_wsl_python()
         self._wsl_runner = wsl_runner
@@ -915,6 +935,12 @@ class WslGpuRepairModel:
             "entropy_config_path": windows_to_wsl_path(self.paths.entropy_config_path),
             "cache_dir": windows_to_wsl_path(self.cache_dir) if self.enable_cache else None,
             "enable_cache": self.enable_cache,
+            "fast_weights_dir": (
+                windows_to_wsl_path(self.fast_weights_dir)
+                if (self.enable_fast_weights and self.fast_weights_dir is not None)
+                else None
+            ),
+            "enable_fast_weights": self.enable_fast_weights,
             "dtype": self.dtype,
             "attention_impl": self.attention_impl,
             "max_new_bytes": self.max_new_bytes,
@@ -998,6 +1024,8 @@ def run_wsl_generate_worker(stdin_text: str) -> str:
         gen_batch_size=req.get("gen_batch_size"),
         cache_dir=req.get("cache_dir"),
         enable_cache=bool(req.get("enable_cache", True)),
+        fast_weights_dir=req.get("fast_weights_dir"),
+        enable_fast_weights=bool(req.get("enable_fast_weights", True)),
     )
     prompt_bytes = base64.b64decode(req["prompt_b64"])
     cands = model.generate_candidates(

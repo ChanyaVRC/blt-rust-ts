@@ -130,6 +130,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable JAX persistent compilation cache.",
     )
     parser.add_argument(
+        "--fast-weights-dir",
+        default=None,
+        help="Directory for uncompressed mmap fast-weights cache (default: F:/cache/blt-rust-ts/fast-weights).",
+    )
+    parser.add_argument(
+        "--no-fast-weights",
+        action="store_true",
+        help="Disable uncompressed mmap fast-weights cache and load directly from .npz.",
+    )
+    parser.add_argument(
         "--backend",
         choices=("auto", "cpu", "wsl-gpu"),
         default="auto",
@@ -291,6 +301,8 @@ def main(
                 max_patches=args.max_patches,
                 cache_dir=args.cache_dir,
                 enable_cache=not bool(args.no_cache),
+                fast_weights_dir=args.fast_weights_dir,
+                enable_fast_weights=not bool(args.no_fast_weights),
                 wsl_distro=args.wsl_distro,
                 wsl_python=args.wsl_python,
             )
@@ -305,6 +317,8 @@ def main(
             max_patches=args.max_patches,
             cache_dir=args.cache_dir,
             enable_cache=not bool(args.no_cache),
+            fast_weights_dir=args.fast_weights_dir,
+            enable_fast_weights=not bool(args.no_fast_weights),
         )
 
     try:

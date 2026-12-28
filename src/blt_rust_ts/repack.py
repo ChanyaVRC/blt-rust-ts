@@ -18,10 +18,13 @@ Provides:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
+import hashlib
 import io
 import json
 import os
+import struct
 import tempfile
 import time
 from collections.abc import Callable
@@ -30,6 +33,7 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+import ml_dtypes
 import numpy as np
 from flax import nnx
 
@@ -46,6 +50,92 @@ from blt_rust_ts.model.config import EntropyModelConfig, load_train_config
 from blt_rust_ts.patcher import ByteEntropyModel
 
 Array = jax.Array
+
+FAST_WEIGHTS_MAGIC: bytes = b"BLTW0001"
+FAST_WEIGHTS_FORMAT_VERSION: int = 1
+_FAST_WEIGHTS_ALIGN: int = 64
+_FAST_WEIGHTS_EDGE_BYTES: int = 65536
+_FAST_CAST_KEY_SUFFIXES: tuple[str, ...] = (".kernel", ".embedding")
+DEFAULT_FAST_WEIGHTS_WIN = Path("F:/cache/blt-rust-ts/fast-weights")
+DEFAULT_FAST_WEIGHTS_WSL = Path("/mnt/f/cache/blt-rust-ts/fast-weights")
+
+_FAST_DTYPE_FROM_NAME: dict[str, np.dtype[Any]] = {
+    "bfloat16": np.dtype(ml_dtypes.bfloat16),
+    "float16": np.dtype(np.float16),
+    "float32": np.dtype(np.float32),
+    "float64": np.dtype(np.float64),
+    "int32": np.dtype(np.int32),
+    "int64": np.dtype(np.int64),
+    "uint8": np.dtype(np.uint8),
+    "uint16": np.dtype(np.uint16),
+    "bool": np.dtype(np.bool_),
+}
+
+
+def default_fast_weights_dir() -> Path:
+    """Resolve persistent uncompressed mmap fast-weights cache directory (preferring F:\\ / /mnt/f)."""
+    env_dir = os.environ.get("BLT_FAST_WEIGHTS_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    if os.name == "nt":
+        if Path("F:/").exists():
+            return DEFAULT_FAST_WEIGHTS_WIN
+        return Path(tempfile.gettempdir()) / "blt-rust-ts" / "fast-weights"
+    if Path("/mnt/f").exists():
+        return DEFAULT_FAST_WEIGHTS_WSL
+    return Path.home() / ".cache" / "blt-rust-ts" / "fast-weights"
+
+
+def _npz_edge_fingerprint(npz_path: Path) -> tuple[int, int, str]:
+    st = npz_path.stat()
+    size = int(st.st_size)
+    mtime_s = int(st.st_mtime)
+    h = hashlib.sha256()
+    h.update(struct.pack("<Q", size))
+    with open(npz_path, "rb") as f:
+        head = f.read(_FAST_WEIGHTS_EDGE_BYTES)
+        h.update(head)
+        if size > _FAST_WEIGHTS_EDGE_BYTES:
+            f.seek(max(0, size - _FAST_WEIGHTS_EDGE_BYTES))
+            h.update(f.read(_FAST_WEIGHTS_EDGE_BYTES))
+    return size, mtime_s, h.hexdigest()
+
+
+def _fast_dtype_name(dtype: np.dtype[Any]) -> str:
+    if dtype == np.dtype(ml_dtypes.bfloat16):
+        return "bfloat16"
+    return str(dtype.name)
+
+
+def _select_fast_storage_dtype(
+    flat_key: str,
+    template_dtype: Any,
+    infer_dtype: str,
+) -> tuple[str, np.dtype[Any]]:
+    tmpl_np = np.dtype(ml_dtypes.bfloat16) if template_dtype == jnp.bfloat16 else np.dtype(template_dtype)
+    if infer_dtype == "bf16" and flat_key.endswith(_FAST_CAST_KEY_SUFFIXES) and (
+        tmpl_np == np.dtype(ml_dtypes.bfloat16) or np.issubdtype(tmpl_np, np.floating)
+    ):
+        return "bfloat16", np.dtype(ml_dtypes.bfloat16)
+    if infer_dtype == "fp16" and flat_key.endswith(_FAST_CAST_KEY_SUFFIXES) and (
+        tmpl_np == np.dtype(ml_dtypes.bfloat16) or np.issubdtype(tmpl_np, np.floating)
+    ):
+        return "float16", np.dtype(np.float16)
+    return _fast_dtype_name(tmpl_np), tmpl_np
+
+
+def _align_up(value: int, align: int = _FAST_WEIGHTS_ALIGN) -> int:
+    return (value + align - 1) // align * align
+
+
+def _fast_cache_path(
+    npz_path: Path,
+    edge_sha256: str,
+    infer_dtype: str,
+    fast_weights_dir: str | Path | None = None,
+) -> Path:
+    cache_root = Path(fast_weights_dir) if fast_weights_dir is not None else default_fast_weights_dir()
+    return cache_root / f"{npz_path.stem}_{edge_sha256[:12]}_{infer_dtype}.bltw"
 
 
 def _key_entry_to_str(entry: Any) -> str:
@@ -166,6 +256,270 @@ def load_params_npz(
         return jnp.asarray(loaded_arrays[flat_key], dtype=template_leaf.dtype)
 
     return jax.tree_util.tree_map_with_path(_restore_leaf, template)
+
+
+def build_fast_weights_cache(
+    npz_path: str | Path,
+    template_params_pure: dict[str, Any] | nnx.State,
+    *,
+    fast_weights_dir: str | Path | None = None,
+    infer_dtype: str = "bf16",
+) -> Path:
+    """Convert a compressed `.npz` weight archive into an uncompressed 64B-aligned `.bltw` mmap cache."""
+    if infer_dtype not in ("bf16", "fp16"):
+        raise ValueError(f"Unsupported fast-weights infer_dtype {infer_dtype!r}; expected 'bf16' or 'fp16'")
+    src = Path(npz_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"Weights .npz file not found: {src}")
+
+    template = _as_pure_dict(template_params_pure)
+    ordered_keys: list[tuple[str, Any]] = []
+    seen: set[str] = set()
+    for key_path, leaf in jax.tree_util.tree_leaves_with_path(template):
+        flat_key = _path_to_flat_key(key_path)
+        if flat_key in seen:
+            raise ValueError(f"Duplicate flattened template key: {flat_key!r}")
+        seen.add(flat_key)
+        ordered_keys.append((flat_key, leaf))
+
+    source_size, source_mtime_s, edge_sha = _npz_edge_fingerprint(src)
+    dst_path = _fast_cache_path(src, edge_sha, infer_dtype, fast_weights_dir)
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with np.load(io.BytesIO(src.read_bytes()), allow_pickle=False) as npz:
+        actual_keys = set(npz.files)
+        if actual_keys != seen:
+            missing = sorted(seen - actual_keys)
+            unexpected = sorted(actual_keys - seen)
+            parts: list[str] = []
+            if missing:
+                parts.append(f"missing keys ({len(missing)}): {missing[:10]}")
+            if unexpected:
+                parts.append(f"unexpected keys ({len(unexpected)}): {unexpected[:10]}")
+            raise ValueError(f"Parameter key mismatch in {src}: " + "; ".join(parts))
+
+        raw_buffers: list[bytes] = []
+        tensor_meta: list[dict[str, Any]] = []
+        rel_offset = 0
+        for flat_key, tmpl_leaf in ordered_keys:
+            arr = npz[flat_key]
+            expected_shape = tuple(tmpl_leaf.shape)
+            if tuple(arr.shape) != expected_shape:
+                raise ValueError(
+                    f"Shape mismatch for parameter {flat_key!r} in {src}: "
+                    f"expected {expected_shape}, got {tuple(arr.shape)}"
+                )
+            dtype_name, target_np_dtype = _select_fast_storage_dtype(
+                flat_key, tmpl_leaf.dtype, infer_dtype
+            )
+            # Upcast float16 via float32 before bfloat16 so conversion matches JAX fp16->fp32->bf16 bit-exactly.
+            if target_np_dtype == np.dtype(ml_dtypes.bfloat16) and arr.dtype == np.float16:
+                conv = np.ascontiguousarray(arr.astype(np.float32), dtype=target_np_dtype)
+            else:
+                conv = np.ascontiguousarray(arr, dtype=target_np_dtype)
+            buf = conv.tobytes()
+            rel_offset = _align_up(rel_offset)
+            tensor_meta.append(
+                {
+                    "key": flat_key,
+                    "dtype": dtype_name,
+                    "shape": list(expected_shape),
+                    "rel_offset": rel_offset,
+                    "nbytes": len(buf),
+                }
+            )
+            raw_buffers.append(buf)
+            rel_offset += len(buf)
+
+    header = {
+        "format_version": FAST_WEIGHTS_FORMAT_VERSION,
+        "storage_mode": infer_dtype,
+        "source_name": src.name,
+        "source_size": source_size,
+        "source_mtime_s": source_mtime_s,
+        "source_edge_sha256": edge_sha,
+        "tensors": tensor_meta,
+    }
+    header_bytes = json.dumps(header, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    prefix_len = len(FAST_WEIGHTS_MAGIC) + 8 + len(header_bytes)
+    data_start = _align_up(prefix_len)
+    header_pad = data_start - prefix_len
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst_path.name}.", suffix=".tmp", dir=str(dst_path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(FAST_WEIGHTS_MAGIC)
+            f.write(struct.pack("<Q", len(header_bytes)))
+            f.write(header_bytes)
+            if header_pad:
+                f.write(b"\x00" * header_pad)
+            cur = 0
+            for meta, buf in zip(tensor_meta, raw_buffers):
+                gap = int(meta["rel_offset"]) - cur
+                if gap > 0:
+                    f.write(b"\x00" * gap)
+                    cur += gap
+                f.write(buf)
+                cur += len(buf)
+            f.flush()
+        os.replace(tmp_path, dst_path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            if tmp_path.exists():
+                tmp_path.unlink()
+        raise
+    return dst_path
+
+
+def _try_load_fast_cache_file(
+    cache_path: Path,
+    template: dict[str, Any],
+    *,
+    expected_size: int,
+    expected_mtime_s: int,
+    expected_edge_sha: str,
+    infer_dtype: str,
+) -> dict[str, Any] | None:
+    if not cache_path.is_file():
+        return None
+    file_size = int(cache_path.stat().st_size)
+    min_header = len(FAST_WEIGHTS_MAGIC) + 8
+    if file_size < min_header:
+        return None
+
+    with open(cache_path, "rb") as f:
+        magic = f.read(len(FAST_WEIGHTS_MAGIC))
+        if magic != FAST_WEIGHTS_MAGIC:
+            return None
+        header_len = struct.unpack("<Q", f.read(8))[0]
+        if header_len == 0 or min_header + header_len > file_size:
+            return None
+        try:
+            header = json.loads(f.read(header_len).decode("utf-8"))
+        except Exception:
+            return None
+
+    if (
+        header.get("format_version") != FAST_WEIGHTS_FORMAT_VERSION
+        or header.get("storage_mode") != infer_dtype
+        or header.get("source_size") != expected_size
+        or header.get("source_mtime_s") != expected_mtime_s
+        or header.get("source_edge_sha256") != expected_edge_sha
+    ):
+        return None
+
+    data_start = _align_up(min_header + header_len)
+    tensors = header.get("tensors")
+    if not isinstance(tensors, list):
+        return None
+
+    meta_by_key: dict[str, dict[str, Any]] = {}
+    for item in tensors:
+        k = item.get("key")
+        if not isinstance(k, str) or k in meta_by_key:
+            return None
+        meta_by_key[k] = item
+
+    leaves_with_path, treedef = jax.tree_util.tree_flatten_with_path(template)
+    expected_keys = {_path_to_flat_key(kp) for kp, _ in leaves_with_path}
+    if set(meta_by_key.keys()) != expected_keys:
+        return None
+
+    specs: list[tuple[int, int, np.dtype[Any], tuple[int, ...]]] = []
+    for kp, leaf in leaves_with_path:
+        flat_key = _path_to_flat_key(kp)
+        meta = meta_by_key[flat_key]
+        dtype_name = meta.get("dtype")
+        np_dtype = _FAST_DTYPE_FROM_NAME.get(dtype_name)
+        shape = tuple(int(d) for d in meta.get("shape", ()))
+        if np_dtype is None or shape != tuple(leaf.shape):
+            return None
+        abs_off = data_start + int(meta["rel_offset"])
+        nbytes = int(meta["nbytes"])
+        expected_nbytes = int(np.prod(shape, dtype=np.int64)) * int(np_dtype.itemsize)
+        if nbytes != expected_nbytes or abs_off < data_start or abs_off + nbytes > file_size:
+            return None
+        specs.append((abs_off, nbytes, np_dtype, shape))
+
+    devs = jax.devices()
+    target_dev = devs[0] if devs else None
+    is_cpu_dev = target_dev is None or target_dev.platform.lower() == "cpu"
+    mm = np.memmap(cache_path, dtype=np.uint8, mode="r")
+    views: list[np.ndarray] = []
+    try:
+        for abs_off, nbytes, np_dtype, shape in specs:
+            views.append(mm[abs_off : abs_off + nbytes].view(np_dtype).reshape(shape))
+        if is_cpu_dev:
+            # CPU device_put can zero-copy alias mmap pages; copy into JAX-owned buffers before closing mmap.
+            placed = [jnp.array(v, copy=True) for v in views]
+        else:
+            placed = jax.device_put(views, target_dev)
+        jax.block_until_ready(placed)
+        views.clear()
+    finally:
+        views.clear()
+        with contextlib.suppress(Exception):
+            mm._mmap.close()
+        del mm
+
+    return jax.tree_util.tree_unflatten(treedef, placed)
+
+
+def load_params_fast(
+    path: str | Path,
+    template_params_pure: dict[str, Any] | nnx.State,
+    *,
+    fast_weights_dir: str | Path | None = None,
+    infer_dtype: str = "bf16",
+    enable_fast_cache: bool = True,
+    cache_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Load model weights using uncompressed 64B-aligned mmap cache (auto-built from `.npz`).
+
+    Falls back to `load_params_npz` when `enable_fast_cache=False`, when `path` is a
+    `gs://` URI, or when `infer_dtype == "fp32"` (preserving full fp32 precision without
+    duplicating 2+ GB cache files on disk). Original `.npz` files are never modified.
+    """
+    if not enable_fast_cache or is_gcs_uri(path) or infer_dtype not in ("bf16", "fp16"):
+        return load_params_npz(path, template_params_pure, cache_dir=cache_dir)
+
+    src = Path(path)
+    if not src.is_file():
+        raise FileNotFoundError(f"Weights .npz file not found: {src}")
+
+    template = _as_pure_dict(template_params_pure)
+    source_size, source_mtime_s, edge_sha = _npz_edge_fingerprint(src)
+    cache_path = _fast_cache_path(src, edge_sha, infer_dtype, fast_weights_dir)
+
+    loaded = _try_load_fast_cache_file(
+        cache_path,
+        template,
+        expected_size=source_size,
+        expected_mtime_s=source_mtime_s,
+        expected_edge_sha=edge_sha,
+        infer_dtype=infer_dtype,
+    )
+    if loaded is not None:
+        return loaded
+
+    rebuilt_path = build_fast_weights_cache(
+        src,
+        template,
+        fast_weights_dir=fast_weights_dir,
+        infer_dtype=infer_dtype,
+    )
+    loaded = _try_load_fast_cache_file(
+        rebuilt_path,
+        template,
+        expected_size=source_size,
+        expected_mtime_s=source_mtime_s,
+        expected_edge_sha=edge_sha,
+        infer_dtype=infer_dtype,
+    )
+    if loaded is None:
+        raise RuntimeError(f"Failed to reload freshly built fast-weights cache: {rebuilt_path}")
+    return loaded
 
 
 def write_bltshard(
