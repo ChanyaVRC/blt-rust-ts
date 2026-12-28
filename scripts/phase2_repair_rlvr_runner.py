@@ -803,7 +803,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_rlvr.add_argument("--micro-batch-size", type=int, default=4)
     p_rlvr.add_argument("--advantage-mode", type=str, choices=("grpo", "rloo", "drgrpo"), default="grpo")
     p_rlvr.add_argument("--length-norm", type=str, choices=("token", "constant"), default="token")
-    p_rlvr.add_argument("--reward-profile", type=str, choices=("default", "hard_rlvr"), default="default")
+    p_rlvr.add_argument(
+        "--reward-profile",
+        type=str,
+        choices=("default", "hard_rlvr", "strict_pass"),
+        default="default",
+    )
     p_rlvr.add_argument("--val-select-jsonl", type=str, default=None)
     p_rlvr.add_argument("--eval-every", type=int, default=0)
     p_rlvr.add_argument("--select-best-on-val", action="store_true")
