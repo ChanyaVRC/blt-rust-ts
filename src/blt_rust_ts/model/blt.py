@@ -6,7 +6,6 @@ import math
 
 import jax
 import jax.numpy as jnp
-import optax
 from flax import nnx
 
 from blt_rust_ts.bytes import BOS_BYTE, DIFF_NEW_BYTE, EOS_BYTE, PAD_BYTE
@@ -139,6 +138,8 @@ def compute_mtp_loss(
         `(total_loss, metrics)` where `metrics` includes `loss_h1`, `bpb`, `valid_bytes`,
         and (when `prompt_loss_weight < 1.0`) `completion_bpb` and `completion_bytes`.
     """
+    import optax
+
     horizon = mtp_logits.shape[2]
     seq_len = byte_ids.shape[1]
     if mtp_weights is None:
@@ -212,6 +213,8 @@ def compute_entropy_lm_loss(
     pad_byte: int = PAD_BYTE,
 ) -> tuple[Array, dict[str, Array]]:
     """Compute `<|pad|>`-masked next-byte cross-entropy loss and BPB for `ByteEntropyModel`."""
+    import optax
+
     logits_shift = logits[:, :-1, :].astype(jnp.float32)
     targets = byte_ids[:, 1:].astype(jnp.int32)
     valid = (targets != pad_byte) & (byte_ids[:, :-1] != pad_byte)

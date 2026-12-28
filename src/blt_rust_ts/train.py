@@ -11,7 +11,6 @@ import argparse
 import functools
 import math
 import os
-import re
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -32,28 +31,12 @@ from blt_rust_ts.model.blt import (
     compute_mtp_loss,
 )
 from blt_rust_ts.model.config import TrainConfig, load_train_config
-from blt_rust_ts.model.layers import detect_attention_impl
+from blt_rust_ts.model.layers import detect_attention_impl, detect_recommended_dtype
 from blt_rust_ts.optim import build_optimizer
 from blt_rust_ts.patcher import ByteEntropyModel
 from blt_rust_ts.repack import load_params_npz, save_params_npz
 
 Array = jax.Array
-_T4_DEVICE_RE = re.compile(r"\bt4\b|tesla\s+t4", re.IGNORECASE)
-
-
-def detect_recommended_dtype(devices: Sequence[Any] | None = None) -> str:
-    """Recommend compute dtype for the active accelerator.
-
-    Tesla T4 (Turing / SM75) lacks bf16 Tensor Cores and falls back to FP32 CUDA
-    cores for bf16; returning `"fp16"` unlocks 65 TFLOPS FP16 Tensor Cores.
-    All other accelerators (TPU v6e, L4, A100, H100, CPU) default to `"bf16"`.
-    """
-    dev_list = list(jax.devices()) if devices is None else list(devices)
-    for dev in dev_list:
-        kind = dev if isinstance(dev, str) else str(getattr(dev, "device_kind", dev))
-        if _T4_DEVICE_RE.search(kind):
-            return "fp16"
-    return "bf16"
 
 
 def get_device_memory_stats(devices: Sequence[Any] | None = None) -> dict[str, int]:

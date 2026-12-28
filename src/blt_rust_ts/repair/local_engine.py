@@ -672,10 +672,11 @@ class JaxRepairModel:
         import jax
         from flax import nnx
 
+        from blt_rust_ts.model.blt import BLTModel
         from blt_rust_ts.model.config import load_train_config
+        from blt_rust_ts.model.layers import detect_recommended_dtype
         from blt_rust_ts.patcher import ByteEntropyModel
         from blt_rust_ts.repack import load_params_fast
-        from blt_rust_ts.train import build_model, detect_recommended_dtype
 
         t0 = time.perf_counter()
         self.paths = paths
@@ -704,7 +705,7 @@ class JaxRepairModel:
         cfg.model.global_trunk.attention_impl = attention_impl
         self.cfg = cfg
 
-        abstract_m = nnx.eval_shape(lambda: build_model(cfg))
+        abstract_m = nnx.eval_shape(lambda: BLTModel(cfg.model, rngs=nnx.Rngs(params=cfg.seed)))
         template = nnx.to_pure_dict(nnx.state(abstract_m, nnx.Param))
         self.params = load_params_fast(
             paths.weights_path,

@@ -580,5 +580,67 @@ def test_resolve_backend_modes_and_auto_detection(
         resolve_backend("tpu")
 
 
+def test_inference_hotpath_avoids_training_and_cloud_imports() -> None:
+    """CLI & inference hotpath must not eagerly import orbax, gcsfs, train, optim, or data_pipeline."""
+    import json
+    import os
+    import subprocess
+    import sys
+
+    env = os.environ.copy()
+    repo_src = str(Path(__file__).resolve().parent.parent / "src")
+    env["PYTHONPATH"] = repo_src + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+
+    # 1. CLI + local_engine import alone (fast path for ALREADY_OK and WSL GPU parent process)
+    #    must not import JAX, Flax, Optax, Orbax, or any cloud/training modules.
+    probe_cli = (
+        "import json, sys; "
+        "import blt_rust_ts.cli_repair; "
+        "import blt_rust_ts.repair.local_engine; "
+        "banned = ['jax', 'flax', 'optax', 'orbax', 'etils', 'gcsfs', 'google.cloud', "
+        "'blt_rust_ts.train', 'blt_rust_ts.optim', 'blt_rust_ts.data_pipeline', 'blt_rust_ts.gcs_io']; "
+        "loaded = [m for m in banned if any(k == m or k.startswith(m + '.') for k in sys.modules)]; "
+        "print(json.dumps(loaded))"
+    )
+    proc_cli = subprocess.run(
+        [sys.executable, "-c", probe_cli],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    assert json.loads(proc_cli.stdout) == []
+
+    # 2. Full inference stack import (repack, model.blt, generate) must not pull orbax/cloud/train.
+    probe_infer = (
+        "import json, sys; "
+        "import blt_rust_ts.cli_repair; "
+        "import blt_rust_ts.repair.local_engine; "
+        "import blt_rust_ts.repack; "
+        "import blt_rust_ts.model.blt; "
+        "import blt_rust_ts.generate; "
+        "banned = ['orbax', 'gcsfs', 'google.cloud', 'blt_rust_ts.train', "
+        "'blt_rust_ts.optim', 'blt_rust_ts.data_pipeline', 'blt_rust_ts.gcs_io']; "
+        "loaded = [m for m in banned if any(k == m or k.startswith(m + '.') for k in sys.modules)]; "
+        "print(json.dumps(loaded))"
+    )
+    proc_infer = subprocess.run(
+        [sys.executable, "-c", probe_infer],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    assert json.loads(proc_infer.stdout) == []
+
+    # Also verify JaxRepairModel.__init__ itself never pulls in blt_rust_ts.train.
+    import inspect
+
+    from blt_rust_ts.repair.local_engine import JaxRepairModel
+
+    init_src = inspect.getsource(JaxRepairModel.__init__)
+    assert "blt_rust_ts.train" not in init_src
+
+
 
 

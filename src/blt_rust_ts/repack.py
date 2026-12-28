@@ -29,7 +29,7 @@ import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import jax
 import jax.numpy as jnp
@@ -38,18 +38,15 @@ import numpy as np
 from flax import nnx
 
 from blt_rust_ts.bytes import _CONTROL_LUT, PAD_BYTE
-from blt_rust_ts.data_pipeline import (
-    _BLTSHARD_HEADER_STRUCT,
-    BLTSHARD_MAGIC,
-    BLTSHARD_VERSION,
-    BltShardReader,
-    _discover_bltshard_paths,
-)
-from blt_rust_ts.gcs_io import ensure_local_file, is_gcs_uri, upload_file, uri_basename
-from blt_rust_ts.model.config import EntropyModelConfig, load_train_config
-from blt_rust_ts.patcher import ByteEntropyModel
+
+if TYPE_CHECKING:
+    from blt_rust_ts.model.config import EntropyModelConfig
 
 Array = jax.Array
+
+
+def _is_gcs_uri(path: str | Path) -> bool:
+    return os.fspath(path).startswith("gs://")
 
 FAST_WEIGHTS_MAGIC: bytes = b"BLTW0001"
 FAST_WEIGHTS_FORMAT_VERSION: int = 1
@@ -187,7 +184,9 @@ def save_params_npz(
 
     saver = np.savez_compressed if compressed else np.savez
     raw_path = os.fspath(path)
-    if is_gcs_uri(raw_path):
+    if _is_gcs_uri(raw_path):
+        from blt_rust_ts.gcs_io import upload_file, uri_basename
+
         with tempfile.TemporaryDirectory(prefix="blt_npz_export_") as tmp_dir:
             tmp_file = Path(tmp_dir) / (uri_basename(raw_path) or "weights.npz")
             with open(tmp_file, "wb") as f:
@@ -222,7 +221,12 @@ def load_params_npz(
             raise ValueError(f"Duplicate flattened template key: {flat_key!r}")
         expected_leaves[flat_key] = leaf
 
-    npz_path = ensure_local_file(path, cache_dir=cache_dir) if is_gcs_uri(path) else Path(path)
+    if _is_gcs_uri(path):
+        from blt_rust_ts.gcs_io import ensure_local_file
+
+        npz_path = ensure_local_file(path, cache_dir=cache_dir)
+    else:
+        npz_path = Path(path)
     if not npz_path.is_file():
         raise FileNotFoundError(f"Weights .npz file not found: {npz_path}")
 
@@ -481,7 +485,7 @@ def load_params_fast(
     `gs://` URI, or when `infer_dtype == "fp32"` (preserving full fp32 precision without
     duplicating 2+ GB cache files on disk). Original `.npz` files are never modified.
     """
-    if not enable_fast_cache or is_gcs_uri(path) or infer_dtype not in ("bf16", "fp16"):
+    if not enable_fast_cache or _is_gcs_uri(path) or infer_dtype not in ("bf16", "fp16"):
         return load_params_npz(path, template_params_pure, cache_dir=cache_dir)
 
     src = Path(path)
@@ -555,6 +559,12 @@ def write_bltshard(
         raise ValueError(f"Invalid .bltshard dimensions: l_bytes={l_bytes}, l_patches={l_patches}")
     if not (1 <= max_patch_len <= 16):
         raise ValueError(f"Invalid max_patch_len={max_patch_len} (must be in 1..=16)")
+
+    from blt_rust_ts.data_pipeline import (
+        _BLTSHARD_HEADER_STRUCT,
+        BLTSHARD_MAGIC,
+        BLTSHARD_VERSION,
+    )
 
     header_bytes = _BLTSHARD_HEADER_STRUCT.pack(
         BLTSHARD_MAGIC,
@@ -682,6 +692,8 @@ def make_entropy_compute_fn(
     entropy_model_cfg: EntropyModelConfig,
 ) -> Callable[[dict[str, Any], Array], Array]:
     """Build a JIT-compiled `ByteEntropyModel.compute_entropies` function with `use_remat=False`."""
+    from blt_rust_ts.patcher import ByteEntropyModel
+
     infer_cfg = dataclasses.replace(entropy_model_cfg, use_remat=False)
     model = ByteEntropyModel(infer_cfg, rngs=nnx.Rngs(0))
     graphdef, _, rest_state = nnx.split(model, nnx.Param, ...)
@@ -708,6 +720,8 @@ def repack_single_bltshard(
     cache_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Repack one `.bltshard` file using a pre-compiled `compute_entropies_fn`."""
+    from blt_rust_ts.data_pipeline import BltShardReader
+
     with BltShardReader(shard_uri, use_mmap=False, cache_dir=cache_dir) as reader:
         n_samples = reader.num_samples
         l_bytes = reader.l_bytes
@@ -807,6 +821,9 @@ def repack_bltshard_dir(
     """
     if batch_size <= 0:
         raise ValueError(f"batch_size must be positive, got {batch_size}")
+
+    from blt_rust_ts.data_pipeline import _discover_bltshard_paths
+    from blt_rust_ts.gcs_io import uri_basename
 
     in_str = os.fspath(input_dir)
     out_path = Path(output_dir)
@@ -949,6 +966,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> dict[str, Any]:
+    from blt_rust_ts.model.config import load_train_config
+    from blt_rust_ts.patcher import ByteEntropyModel
+
     args = parse_args(argv)
     train_cfg = load_train_config(args.config)
     entropy_cfg = train_cfg.entropy_model
