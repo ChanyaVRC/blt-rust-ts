@@ -598,7 +598,9 @@ class JaxRepairModel:
         if self.max_patches_override is not None:
             eff_patches = int(self.max_patches_override)
         else:
-            eff_patches = min(int(self.cfg.packer.max_patches), max(128, eff_seq // 4))
+            # 30M entropy patcher emits ~3.1 B/patch on line-numbered repair prompts;
+            # allocate seq_len // 2 (matching generate.py) to prevent silent prompt truncation.
+            eff_patches = min(int(self.cfg.packer.max_patches), max(256, (eff_seq + 1) // 2))
             eff_patches = min(eff_patches, eff_seq)
         return bs, eff_seq, eff_patches
 

@@ -363,3 +363,30 @@ def test_jax_repair_model_compiles_and_generates_end_to_end_tiny(tmp_path: Path)
     assert outcome.timing.total_generated_bytes > 0
     assert outcome.timing.bytes_per_sec > 0.0
 
+
+def test_resolve_shapes_allocates_enough_patches_for_high_entropy_numbered_prompts() -> None:
+    """Regression: 30M entropy patcher yields ~3.1 B/patch on numbered prompts; max_patches must not truncate."""
+    from blt_rust_ts.model.config import TrainConfig
+    from blt_rust_ts.repair.local_engine import JaxRepairModel
+
+    dummy = object.__new__(JaxRepairModel)
+    dummy.cfg = TrainConfig()
+    dummy.cfg.packer.seq_len = 16384
+    dummy.cfg.packer.max_patches = 3072
+    dummy.max_new_bytes = 160
+    dummy.seq_len_override = None
+    dummy.max_patches_override = None
+    dummy.gen_batch_size_override = None
+    dummy.is_cpu = True
+
+    bs, eff_seq, eff_patches = dummy._resolve_shapes(prompt_len=502, k=1)
+    assert bs == 1
+    assert eff_seq == 1024
+    # Must cover >= 50% of seq_len so 3.1 B/patch prompts (158+ patches at 502B) never truncate.
+    assert eff_patches >= 512
+
+    _, eff_seq_small, eff_patches_small = dummy._resolve_shapes(prompt_len=320, k=1)
+    assert eff_seq_small == 512
+    assert eff_patches_small >= 256
+
+
