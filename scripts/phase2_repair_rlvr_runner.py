@@ -46,12 +46,19 @@ from blt_rust_ts.model.config import EntropyModelConfig, TrainConfig, load_train
 from blt_rust_ts.optim import build_optimizer  # noqa: E402
 from blt_rust_ts.patcher import ByteEntropyModel  # noqa: E402
 from blt_rust_ts.repack import load_params_npz, repack_bltshard_dir, save_params_npz  # noqa: E402
+from blt_rust_ts.repair.dataset import pack_tasks_to_bltshard  # noqa: E402
 from blt_rust_ts.repair.eval_harness import (  # noqa: E402
     evaluate_repair_bpb,
     evaluate_repair_tasks,
     render_three_stage_markdown,
 )
 from blt_rust_ts.repair.protocol import load_repair_tasks  # noqa: E402
+from blt_rust_ts.rft import (  # noqa: E402
+    RFTCollectConfig,
+    build_rft_mixed_tasks,
+    collect_rft_rollouts,
+    run_rft_sft_training,
+)
 from blt_rust_ts.rlvr import RLVRConfig, run_rlvr_training  # noqa: E402
 from blt_rust_ts.train import (  # noqa: E402
     _next_step_batch,
@@ -693,6 +700,174 @@ def cmd_rlvr_stage(args: argparse.Namespace) -> dict[str, Any]:
     return full_report
 
 
+def cmd_rft_stage(args: argparse.Namespace) -> dict[str, Any]:
+    """Run Rejection-Sampled SFT / Expert Iteration (RFT): collect -> filter -> repack -> SFT -> eval."""
+    t0 = time.perf_counter()
+    cfg = load_train_config(args.config)
+    resolved_dtype = _apply_dtype_and_attn(cfg, args.dtype, args.attention_impl)
+    cfg.max_steps = int(args.max_steps)
+    cfg.optim.muon_lr = float(args.muon_lr)
+    cfg.optim.adamw_lr = float(args.adamw_lr)
+    cfg.optim.warmup_steps = min(cfg.optim.warmup_steps, max(8, cfg.max_steps // 12))
+    cfg.optim.stable_steps = max(0, cfg.max_steps // 5)
+    cfg.optim.decay_steps = max(1, cfg.max_steps - cfg.optim.warmup_steps - cfg.optim.stable_steps)
+    cfg.prompt_loss_weight = float(args.prompt_loss_weight)
+
+    work = Path(args.work_dir)
+    work.mkdir(parents=True, exist_ok=True)
+    cache = Path(args.cache_dir)
+    cache.mkdir(parents=True, exist_ok=True)
+
+    ent_cfg, ent_params = _load_entropy_model(
+        args.entropy_config,
+        args.entropy_weights,
+        dtype=resolved_dtype,
+        attention_impl=args.attention_impl,
+        cache_dir=cache,
+    )
+    init_params = _load_blt_params(cfg, args.init_weights, cache_dir=cache)
+    pool_tasks = load_repair_tasks(ensure_local_file(args.train_pool_jsonl, cache_dir=cache))
+    val_select_tasks = load_repair_tasks(ensure_local_file(args.val_select_jsonl, cache_dir=cache))
+    eval_tasks = load_repair_tasks(ensure_local_file(args.eval_jsonl, cache_dir=cache))
+    retention_tasks = (
+        load_repair_tasks(ensure_local_file(args.retention_jsonl, cache_dir=cache))
+        if args.retention_jsonl
+        else []
+    )
+
+    gen = BatchedByteGenerator(
+        cfg.model,
+        batch_size=max(int(args.eval_batch_size), int(args.rollout_batch_size)),
+        seq_len=cfg.packer.seq_len,
+        max_patches=cfg.packer.max_patches,
+        entropy_model_cfg=ent_cfg,
+    )
+    collect_cfg = RFTCollectConfig(
+        k=int(args.rollout_k),
+        temperature=float(args.rollout_temp),
+        top_p=float(args.top_p),
+        min_diff_threshold=float(args.min_diff_threshold),
+        max_new_bytes=int(args.rollout_max_new_bytes),
+        gen_batch_size=gen.batch_size,
+        verify_workers=int(args.verify_workers),
+        seed=int(args.seed),
+    )
+    collected = collect_rft_rollouts(
+        cfg,
+        init_params,
+        pool_tasks,
+        collect_cfg,
+        entropy_model_cfg=ent_cfg,
+        entropy_params=ent_params,
+        generator=gen,
+    )
+    mixed_tasks, mix_stats = build_rft_mixed_tasks(
+        collected["accepted_tasks"],
+        collected["unsolved_tasks"],
+        retention_tasks=retention_tasks,
+        self_weight=int(args.self_weight),
+        unsolved_gold_weight=int(args.unsolved_gold_weight),
+        seed=int(args.seed),
+    )
+
+    raw_dir = work / "rft_raw"
+    ent_dir = work / "rft_ent"
+    pack_tasks_to_bltshard(
+        mixed_tasks,
+        raw_dir / "train",
+        repair_format="hunk",
+        seq_len=cfg.packer.seq_len,
+        max_patches=cfg.packer.max_patches,
+        seed=int(args.seed),
+        shuffle=True,
+    )
+    pack_tasks_to_bltshard(
+        val_select_tasks,
+        raw_dir / "val",
+        repair_format="hunk",
+        seq_len=cfg.packer.seq_len,
+        max_patches=cfg.packer.max_patches,
+        seed=int(args.seed) + 1,
+        shuffle=False,
+    )
+    for split in ("train", "val"):
+        _repack_split_if_needed(
+            str(raw_dir / split),
+            str(ent_dir / split),
+            ent_dir / split,
+            ent_cfg=ent_cfg,
+            ent_params=ent_params,
+            tau=cfg.packer.entropy_threshold,
+            delta_tau=cfg.packer.delta_threshold,
+            max_patches=cfg.packer.max_patches,
+            max_patch_len=cfg.packer.max_patch_len,
+            cache_dir=cache,
+            overwrite=True,
+        )
+
+    rft_res = run_rft_sft_training(
+        cfg,
+        init_params,
+        ent_dir / "train",
+        ent_dir / "val",
+        val_select_tasks,
+        entropy_model_cfg=ent_cfg,
+        entropy_params=ent_params,
+        generator=gen,
+        eval_every=int(args.eval_every),
+        max_new_bytes=int(args.max_new_bytes),
+        verify_workers=int(args.verify_workers),
+        max_bpb_degradation=float(args.max_bpb_degradation),
+        cache_dir=cache,
+    )
+    rft_params = rft_res["params"]
+    bad = _count_non_finite(rft_params)
+    if bad != 0:
+        raise RuntimeError(f"RFT weights contain {bad} non-finite values!")
+    saved_uri = save_params_npz(rft_params, args.export_rft_npz, compress_2d_fp16=True)
+
+    eval_report = evaluate_repair_tasks(
+        cfg,
+        rft_params,
+        eval_tasks,
+        stage_name=f"RFT {args.model_label}",
+        repair_format="hunk",
+        val_shards=join_uri(args.ent_shards_dir, "val"),
+        entropy_model_cfg=ent_cfg,
+        entropy_params=ent_params,
+        k=args.eval_k,
+        gen_batch_size=gen.batch_size,
+        seq_len=cfg.packer.seq_len,
+        max_patches=cfg.packer.max_patches,
+        max_new_bytes=args.max_new_bytes,
+        sample_temperature=args.eval_temperature,
+        seed=cfg.seed,
+        verify_workers=args.verify_workers,
+        generator=gen,
+        cache_dir=cache,
+    )
+    summary = {
+        "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "dtype": resolved_dtype,
+        "export_rft_npz": str(saved_uri),
+        "non_finite_params": bad,
+        "collect_stats": collected["stats"],
+        "mix_stats": mix_stats,
+        "best_step": rft_res["best_step"],
+        "best_val_pass_at_1": rft_res["best_val_pass_at_1"],
+        "best_val_comp_bpb": rft_res["best_val_comp_bpb"],
+        "init_val_comp_bpb": rft_res["init_val_comp_bpb"],
+        "val_curve": rft_res["val_curve"],
+        "elapsed_s": round(time.perf_counter() - t0, 2),
+    }
+    write_bytes(work / "rft_summary.json", json.dumps(summary, indent=2).encode("utf-8"))
+    write_bytes(work / "rft_eval.json", json.dumps(eval_report, indent=2).encode("utf-8"))
+    if args.report_gcs_dir:
+        write_bytes(join_uri(args.report_gcs_dir, "rft_summary.json"), json.dumps(summary, indent=2).encode("utf-8"))
+        write_bytes(join_uri(args.report_gcs_dir, "rft_eval.json"), json.dumps(eval_report, indent=2).encode("utf-8"))
+    return summary
+
+
 def cmd_eval_stage(args: argparse.Namespace) -> dict[str, Any]:
     """Evaluate a single exported `.npz` checkpoint on Held-out Eval + Repair Val BPB."""
     t0 = time.perf_counter()
@@ -820,6 +995,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_rlvr.add_argument("--top-p", type=float, default=0.95)
     p_rlvr.add_argument("--seed", type=int, default=42)
 
+    p_rft = sub.add_parser("rft-stage", help="Phase 4 Rejection-Sampled SFT / Expert Iteration (RFT).")
+    _add_common(p_rft)
+    p_rft.add_argument("--init-weights", type=str, required=True)
+    p_rft.add_argument("--train-pool-jsonl", type=str, required=True)
+    p_rft.add_argument("--val-select-jsonl", type=str, required=True)
+    p_rft.add_argument("--export-rft-npz", type=str, required=True)
+    p_rft.add_argument("--retention-jsonl", type=str, default=None)
+    p_rft.add_argument("--rollout-k", type=int, default=4)
+    p_rft.add_argument("--rollout-temp", type=float, default=0.72)
+    p_rft.add_argument("--top-p", type=float, default=0.95)
+    p_rft.add_argument("--rollout-batch-size", type=int, default=48)
+    p_rft.add_argument("--rollout-max-new-bytes", type=int, default=128)
+    p_rft.add_argument("--min-diff-threshold", type=float, default=0.85)
+    p_rft.add_argument("--self-weight", type=int, default=2)
+    p_rft.add_argument("--unsolved-gold-weight", type=int, default=1)
+    p_rft.add_argument("--max-steps", type=int, default=180)
+    p_rft.add_argument("--muon-lr", type=float, default=1.2e-4)
+    p_rft.add_argument("--adamw-lr", type=float, default=2.5e-5)
+    p_rft.add_argument("--prompt-loss-weight", type=float, default=0.05)
+    p_rft.add_argument("--eval-every", type=int, default=40)
+    p_rft.add_argument("--max-bpb-degradation", type=float, default=0.015)
+    p_rft.add_argument("--seed", type=int, default=42)
+
     p_ev = sub.add_parser("eval-stage", help="Evaluate a single .npz checkpoint on Held-out Eval.")
     _add_common(p_ev)
     p_ev.add_argument("--weights", type=str, required=True)
@@ -837,6 +1035,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         return cmd_mid_stage(args)
     if args.command == "rlvr-stage":
         return cmd_rlvr_stage(args)
+    if args.command == "rft-stage":
+        return cmd_rft_stage(args)
     if args.command == "eval-stage":
         return cmd_eval_stage(args)
     raise ValueError(f"Unknown command: {args.command!r}")
