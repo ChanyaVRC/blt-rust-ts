@@ -46,6 +46,21 @@ DEFAULT_JAX_CACHE_WSL = Path("/mnt/f/cache/blt-rust-ts/jax-cache")
 DEFAULT_ENTROPY_REL_PATH = "phase0/entropy_30m_weights.npz"
 DEFAULT_CONFIG_REL_PATH = "configs/main_500m.yaml"
 DEFAULT_ENTROPY_CONFIG_REL_PATH = "configs/entropy_30m.yaml"
+_SEQ_LEN_BUCKETS: tuple[int, ...] = (
+    256,
+    384,
+    512,
+    768,
+    1024,
+    1536,
+    2048,
+    3072,
+    4096,
+    6144,
+    8192,
+    12288,
+    16384,
+)
 
 MODEL_PRESETS: dict[str, dict[str, str]] = {
     "rft-r2": {
@@ -637,17 +652,16 @@ class JaxRepairModel:
             eff_seq = int(self.seq_len_override)
         else:
             needed = max(256, prompt_len + max(self.max_new_bytes, 32))
-            eff_seq = 1
-            while eff_seq < needed:
-                eff_seq <<= 1
-            eff_seq = min(eff_seq, int(self.cfg.packer.seq_len))
+            cap = int(self.cfg.packer.seq_len)
+            eff_seq = next((b for b in _SEQ_LEN_BUCKETS if b >= needed), cap)
+            eff_seq = min(eff_seq, cap)
 
         if self.max_patches_override is not None:
             eff_patches = int(self.max_patches_override)
         else:
             # 30M entropy patcher emits ~3.1 B/patch on line-numbered repair prompts;
             # allocate seq_len // 2 (matching generate.py) to prevent silent prompt truncation.
-            eff_patches = min(int(self.cfg.packer.max_patches), max(256, (eff_seq + 1) // 2))
+            eff_patches = min(int(self.cfg.packer.max_patches), max(128, (eff_seq + 1) // 2))
             eff_patches = min(eff_patches, eff_seq)
         return bs, eff_seq, eff_patches
 
@@ -659,6 +673,7 @@ class JaxRepairModel:
         import jax.numpy as jnp
 
         from blt_rust_ts.generate import BatchedByteGenerator
+        from blt_rust_ts.model.layers import parse_dtype
 
         t0 = time.perf_counter()
         gen = BatchedByteGenerator(
@@ -672,9 +687,15 @@ class JaxRepairModel:
         dummy_p = jnp.zeros((bs, seq_len), dtype=jnp.int32)
         dummy_m = jnp.zeros((bs, max_patches), dtype=jnp.bool_)
         dummy_pos = jnp.zeros((bs,), dtype=jnp.int32)
+        dummy_proj = jnp.zeros(
+            (bs, max_patches, gen.d_local), dtype=parse_dtype(self.cfg.model.local_codec.dtype)
+        )
 
-        gen._next_byte_logits_batch = gen._next_byte_logits_batch.lower(
+        gen._full_step_batch = gen._full_step_batch.lower(
             self.params, dummy_b, dummy_p, dummy_m, dummy_pos
+        ).compile()
+        gen._local_step_batch = gen._local_step_batch.lower(
+            self.params, dummy_b, dummy_p, dummy_proj, dummy_pos
         ).compile()
         if self.ent_params is not None and gen._entropy_batch_fn is not None:
             gen._entropy_batch_fn = gen._entropy_batch_fn.lower(

@@ -388,13 +388,23 @@ def test_resolve_shapes_allocates_enough_patches_for_high_entropy_numbered_promp
 
     bs, eff_seq, eff_patches = dummy._resolve_shapes(prompt_len=502, k=1)
     assert bs == 1
-    assert eff_seq == 1024
+    assert eff_seq == 768
     # Must cover >= 50% of seq_len so 3.1 B/patch prompts (158+ patches at 502B) never truncate.
-    assert eff_patches >= 512
+    assert eff_patches >= 384
 
     _, eff_seq_small, eff_patches_small = dummy._resolve_shapes(prompt_len=320, k=1)
     assert eff_seq_small == 512
     assert eff_patches_small >= 256
+
+    _, eff_seq_tiny, eff_patches_tiny = dummy._resolve_shapes(prompt_len=180, k=1)
+    assert eff_seq_tiny == 384
+    assert eff_patches_tiny >= 192
+
+    dummy.is_cpu = False
+    bs_gpu, eff_seq_gpu, eff_patches_gpu = dummy._resolve_shapes(prompt_len=502, k=4)
+    assert bs_gpu == 4
+    assert eff_seq_gpu == 768
+    assert eff_patches_gpu >= 384
 
 
 def test_configure_jax_compilation_cache_persists_and_respects_disable(

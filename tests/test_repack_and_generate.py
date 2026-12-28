@@ -594,3 +594,170 @@ def test_generate_bytes_greedy_top_p_entropy_and_eos_stop() -> None:
     assert res_eos.num_generated_bytes == 0
     assert res_eos.generated_bytes == b""
     assert res_eos.text == ""
+
+
+@pytest.mark.parametrize("trunk_type", ["loomformer", "standard"])
+def test_batched_generator_global_cache_matches_full_forward_exact(trunk_type: str) -> None:
+    """Cached global-trunk inference must match naive full BLTModel.__call__ logits & bytes exactly."""
+    from blt_rust_ts.generate import BatchedByteGenerator
+
+    blt_cfg = _tiny_blt_cfg()
+    blt_cfg.dtype = "fp32"
+    blt_cfg.hash_embed.dtype = "fp32"
+    blt_cfg.local_codec.dtype = "fp32"
+    blt_cfg.global_trunk.dtype = "fp32"
+    blt_cfg.global_trunk.type = trunk_type
+
+    blt_model = BLTModel(blt_cfg, rngs=nnx.Rngs(23))
+    params_pure = nnx.to_pure_dict(nnx.state(blt_model, nnx.Param))
+
+    prompt = encode_segments(
+        [
+            ControlByte.BOS,
+            ControlByte.FILE,
+            "src/demo.rs\n",
+            "pub fn sum(a: i32) -> i32 { a + 1 }\n",
+        ]
+    )
+    seq_len = 96
+    max_patches = 48
+    max_new = 14
+
+    # Independent reference greedy rollout using full BLTModel.__call__ at every byte step.
+    ref_buf = bytearray(prompt)
+    ref_gen = bytearray()
+    ref_logits_steps: list[np.ndarray] = []
+    padded = np.empty(seq_len, dtype=np.uint8)
+    for _ in range(max_new):
+        padded.fill(PAD_BYTE)
+        padded[: len(ref_buf)] = np.frombuffer(ref_buf, dtype=np.uint8)
+        ent = np.zeros(seq_len, dtype=np.float32)
+        ent[: len(ref_buf)] = heuristic_byte_entropies(padded[: len(ref_buf)])
+        b_out, p_out, m_out, valid_n, _, _, _ = repack_sequence_from_entropies(
+            padded, ent, max_patches=max_patches, max_patch_len=16, tau=2.6, delta_tau=1.5
+        )
+        full_logits = blt_model(
+            jnp.asarray(b_out[None, :], dtype=jnp.int32),
+            jnp.asarray(p_out[None, :], dtype=jnp.int32),
+            jnp.asarray(m_out[None, :], dtype=jnp.bool_),
+        )
+        step_logits = np.asarray(full_logits[0, valid_n - 1, 0, :], dtype=np.float32)
+        ref_logits_steps.append(step_logits)
+        work = step_logits.copy()
+        work[PAD_BYTE] = -np.inf
+        nxt = int(np.argmax(work))
+        if nxt == EOS_BYTE:
+            break
+        ref_gen.append(nxt)
+        ref_buf.append(nxt)
+
+    # BatchedByteGenerator (batch_size=1) with global-trunk caching + horizon-0 head.
+    gen1 = BatchedByteGenerator(blt_cfg, batch_size=1, seq_len=seq_len, max_patches=max_patches)
+    res1 = gen1.generate_batch(params_pure, [prompt], max_new_bytes=max_new, temperature=0.0)[0]
+    assert res1.generated_bytes == bytes(ref_gen)
+    assert gen1.last_full_steps >= 1
+    assert gen1.last_cached_steps >= 1, "Expected intra-patch steps to skip global_trunk"
+
+    # Direct logit equivalence check for _full_step_batch vs _local_step_batch at step 0 & intra-patch step.
+    padded.fill(PAD_BYTE)
+    padded[: len(prompt)] = np.frombuffer(prompt, dtype=np.uint8)
+    ent0 = np.zeros(seq_len, dtype=np.float32)
+    ent0[: len(prompt)] = heuristic_byte_entropies(padded[: len(prompt)])
+    b0, p0, m0, v0, _, _, _ = repack_sequence_from_entropies(
+        padded, ent0, max_patches=max_patches, max_patch_len=16, tau=2.6, delta_tau=1.5
+    )
+    logits_full, proj_global = gen1._full_step_batch(
+        params_pure,
+        jnp.asarray(b0[None, :], dtype=jnp.int32),
+        jnp.asarray(p0[None, :], dtype=jnp.int32),
+        jnp.asarray(m0[None, :], dtype=jnp.bool_),
+        jnp.asarray([v0 - 1], dtype=jnp.int32),
+    )
+    logits_local = gen1._local_step_batch(
+        params_pure,
+        jnp.asarray(b0[None, :], dtype=jnp.int32),
+        jnp.asarray(p0[None, :], dtype=jnp.int32),
+        proj_global,
+        jnp.asarray([v0 - 1], dtype=jnp.int32),
+    )
+    np.testing.assert_allclose(np.asarray(logits_full[0]), ref_logits_steps[0], atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(np.asarray(logits_local[0]), ref_logits_steps[0], atol=1e-5, rtol=1e-5)
+
+    # Parallel batch_size=4 (k=4: 1 greedy + 3 sampled) must match greedy slot 0 byte-for-byte.
+    gen4 = BatchedByteGenerator(blt_cfg, batch_size=4, seq_len=seq_len, max_patches=max_patches)
+    res4 = gen4.generate_batch(
+        params_pure,
+        [prompt] * 4,
+        max_new_bytes=max_new,
+        temperature=[0.0, 0.65, 0.65, 0.65],
+        seeds=[42, 43, 44, 45],
+    )
+    assert len(res4) == 4
+    assert res4[0].generated_bytes == bytes(ref_gen)
+
+
+def test_batched_generator_global_cache_with_entropy_model_exact() -> None:
+    """Global-trunk + prefix-entropy caching matches naive BLTModel + ByteEntropyModel byte-for-byte."""
+    from blt_rust_ts.generate import BatchedByteGenerator
+
+    blt_cfg = _tiny_blt_cfg()
+    blt_cfg.dtype = "fp32"
+    blt_cfg.hash_embed.dtype = "fp32"
+    blt_cfg.local_codec.dtype = "fp32"
+    blt_cfg.global_trunk.dtype = "fp32"
+    ent_cfg = _tiny_entropy_cfg()
+    ent_cfg.dtype = "fp32"
+
+    blt_model = BLTModel(blt_cfg, rngs=nnx.Rngs(31))
+    params_pure = nnx.to_pure_dict(nnx.state(blt_model, nnx.Param))
+    ent_model = ByteEntropyModel(ent_cfg, rngs=nnx.Rngs(37))
+    ent_pure = nnx.to_pure_dict(nnx.state(ent_model, nnx.Param))
+
+    prompt = encode_segments([ControlByte.BOS, "fn inc(x: i32) -> i32 { x + 1 }\n"])
+    seq_len, max_patches, max_new = 96, 48, 12
+
+    # Untrained ByteEntropyModel has H ~= ln(256) = 5.55 nats; use tau=6.0 so intra-patch
+    # reuse triggers alongside full global-trunk steps.
+    test_tau = 6.0
+    ref_buf = bytearray(prompt)
+    ref_gen = bytearray()
+    padded = np.empty(seq_len, dtype=np.uint8)
+    for _ in range(max_new):
+        padded.fill(PAD_BYTE)
+        padded[: len(ref_buf)] = np.frombuffer(ref_buf, dtype=np.uint8)
+        ent = np.asarray(
+            ent_model.compute_entropies(jnp.asarray(padded[None, :], dtype=jnp.int32), in_bits=False)[0],
+            dtype=np.float32,
+        )
+        b_out, p_out, m_out, valid_n, _, _, _ = repack_sequence_from_entropies(
+            padded, ent, max_patches=max_patches, max_patch_len=16, tau=test_tau, delta_tau=1.5
+        )
+        logits = np.array(
+            blt_model(
+                jnp.asarray(b_out[None, :], dtype=jnp.int32),
+                jnp.asarray(p_out[None, :], dtype=jnp.int32),
+                jnp.asarray(m_out[None, :], dtype=jnp.bool_),
+            )[0, valid_n - 1, 0, :],
+            dtype=np.float32,
+            copy=True,
+        )
+        logits[PAD_BYTE] = -np.inf
+        nxt = int(np.argmax(logits))
+        if nxt == EOS_BYTE:
+            break
+        ref_gen.append(nxt)
+        ref_buf.append(nxt)
+
+    gen = BatchedByteGenerator(
+        blt_cfg, batch_size=1, seq_len=seq_len, max_patches=max_patches, entropy_model_cfg=ent_cfg
+    )
+    res = gen.generate_batch(
+        params_pure,
+        [prompt],
+        max_new_bytes=max_new,
+        temperature=0.0,
+        entropy_params=ent_pure,
+        tau=test_tau,
+    )[0]
+    assert res.generated_bytes == bytes(ref_gen)
+    assert gen.last_cached_steps >= 1

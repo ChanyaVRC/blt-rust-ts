@@ -189,14 +189,8 @@ class LocalEncoder(nnx.Module):
             self.scan_layers = None
         self.patch_pool = PatchCrossAttentionPool(cfg, rngs=rngs)
 
-    def __call__(
-        self,
-        byte_embeds: Array,
-        byte_ids: Array,
-        patch_byte_indices: Array,
-        patch_byte_mask: Array,
-        patch_mask: Array,
-    ) -> tuple[Array, Array]:
+    def encode_bytes(self, byte_embeds: Array, byte_ids: Array) -> Array:
+        """Run only the causal byte-level encoder layers (returning `byte_hidden`)."""
         b, l_bytes, _ = byte_embeds.shape
         positions = jnp.broadcast_to(jnp.arange(l_bytes, dtype=jnp.int32)[None, :], (b, l_bytes))
         valid_mask = byte_ids != PAD_BYTE
@@ -209,13 +203,32 @@ class LocalEncoder(nnx.Module):
                 lambda layer, carry: layer(carry, positions, valid_mask=valid_mask),
                 use_remat=self.cfg.use_remat,
             )
+        return x
 
+    def pool_patches(
+        self,
+        byte_hidden: Array,
+        patch_byte_indices: Array,
+        patch_byte_mask: Array,
+        patch_mask: Array,
+    ) -> Array:
+        """Pool byte-level hidden states into patch latents `[B, L_patches, d_global]`."""
         if self.cfg.use_remat:
-            patch_latents = remat_module_call(
-                self.patch_pool, x, patch_byte_indices, patch_byte_mask, patch_mask
+            return remat_module_call(
+                self.patch_pool, byte_hidden, patch_byte_indices, patch_byte_mask, patch_mask
             )
-        else:
-            patch_latents = self.patch_pool(x, patch_byte_indices, patch_byte_mask, patch_mask)
+        return self.patch_pool(byte_hidden, patch_byte_indices, patch_byte_mask, patch_mask)
+
+    def __call__(
+        self,
+        byte_embeds: Array,
+        byte_ids: Array,
+        patch_byte_indices: Array,
+        patch_byte_mask: Array,
+        patch_mask: Array,
+    ) -> tuple[Array, Array]:
+        x = self.encode_bytes(byte_embeds, byte_ids)
+        patch_latents = self.pool_patches(x, patch_byte_indices, patch_byte_mask, patch_mask)
         return x, patch_latents
 
 
@@ -386,6 +399,10 @@ class MultiByteMTPHead(nnx.Module):
             rngs=rngs,
         )
 
+    def logits_h0(self, hidden: Array) -> Array:
+        """Compute only Horizon-0 next-byte logits (`[..., 256]`, float32) for inference."""
+        return self.lm_head(self.norm(hidden)).astype(jnp.float32)
+
     def __call__(self, hidden: Array) -> Array:
         h0 = self.norm(hidden)
         logits_list = [self.lm_head(h0).astype(jnp.float32)]
@@ -428,14 +445,17 @@ class LocalDecoder(nnx.Module):
             self.scan_layers = None
         self.mtp_head = MultiByteMTPHead(cfg, rngs=rngs)
 
-    def _gather_causal_patch_context(
+    def project_global(self, global_latents: Array) -> Array:
+        """Project global patch latents `[B, L_patches, d_global]` -> `[B, L_patches, d_local]`."""
+        return self.from_global(global_latents)
+
+    def _gather_causal_patch_context_from_proj(
         self,
-        global_latents: Array,
+        proj: Array,
         patch_ids: Array,
     ) -> Array:
-        """Gather strictly causal `[p-2, p-1]` completed patch latents for each byte in patch `p`."""
-        b, l_patches, _ = global_latents.shape
-        proj = self.from_global(global_latents)  # [B, L_patches, d_local]
+        """Gather strictly causal `[p-2, p-1]` projected patch latents for each byte in patch `p`."""
+        b, l_patches, _ = proj.shape
         bos = jnp.broadcast_to(
             self.bos_patches[...].astype(self.dtype)[None, :, :], (b, 2, self.cfg.d_local)
         )
@@ -449,18 +469,34 @@ class LocalDecoder(nnx.Module):
         prev1 = padded[batch_idx, safe_p + 1]  # [B, L_bytes, d_local]
         return jnp.stack([prev2, prev1], axis=2)  # [B, L_bytes, 2, d_local]
 
-    def __call__(
+    def _gather_causal_patch_context(
         self,
-        byte_hidden: Array,
         global_latents: Array,
-        byte_ids: Array,
         patch_ids: Array,
     ) -> Array:
-        """Decode byte-level representations into 4-byte MTP logits `[B, L_bytes, 4, 256]`."""
+        """Gather strictly causal `[p-2, p-1]` completed patch latents for each byte in patch `p`."""
+        return self._gather_causal_patch_context_from_proj(
+            self.project_global(global_latents), patch_ids
+        )
+
+    def decode_hidden(
+        self,
+        byte_hidden: Array,
+        global_latents: Array | None,
+        byte_ids: Array,
+        patch_ids: Array,
+        *,
+        proj_global: Array | None = None,
+    ) -> Array:
+        """Decode byte-level representations `[B, L_bytes, d_local]` before the MTP head."""
         b, l_bytes, _ = byte_hidden.shape
         positions = jnp.broadcast_to(jnp.arange(l_bytes, dtype=jnp.int32)[None, :], (b, l_bytes))
         valid_mask = byte_ids != PAD_BYTE
-        patch_ctx = self._gather_causal_patch_context(global_latents, patch_ids)
+        if proj_global is None:
+            if global_latents is None:
+                raise ValueError("Either global_latents or proj_global must be provided")
+            proj_global = self.project_global(global_latents)
+        patch_ctx = self._gather_causal_patch_context_from_proj(proj_global, patch_ids)
 
         x = byte_hidden
         if self.scan_layers is not None:
@@ -470,6 +506,17 @@ class LocalDecoder(nnx.Module):
                 lambda layer, carry: layer(carry, patch_ctx, positions, valid_mask=valid_mask),
                 use_remat=self.cfg.use_remat,
             )
+        return x
+
+    def __call__(
+        self,
+        byte_hidden: Array,
+        global_latents: Array,
+        byte_ids: Array,
+        patch_ids: Array,
+    ) -> Array:
+        """Decode byte-level representations into 4-byte MTP logits `[B, L_bytes, 4, 256]`."""
+        x = self.decode_hidden(byte_hidden, global_latents, byte_ids, patch_ids)
         if self.cfg.use_remat:
             return remat_module_call(self.mtp_head, x)
         return self.mtp_head(x)

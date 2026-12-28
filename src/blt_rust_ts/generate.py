@@ -20,7 +20,11 @@ from flax import nnx
 from blt_rust_ts.bytes import EOS_BYTE, PAD_BYTE, decode_bytes
 from blt_rust_ts.model.blt import BLTModel
 from blt_rust_ts.model.config import BLTConfig, EntropyModelConfig
-from blt_rust_ts.patcher import ByteEntropyModel, heuristic_byte_entropies
+from blt_rust_ts.patcher import (
+    ByteEntropyModel,
+    derive_patch_gather_indices_jax,
+    heuristic_byte_entropies,
+)
 from blt_rust_ts.repack import _as_pure_dict, repack_sequence_from_entropies
 
 Array = jax.Array
@@ -148,9 +152,14 @@ class ByteGenerator:
             pos_idx: Array,
         ) -> Array:
             m = nnx.merge(blt_graphdef, nnx.State(p_pure), blt_rest)
-            mtp_logits = m(byte_ids, patch_ids, patch_mask)
-            # Horizon 0 predicts next byte t + 1 from position `pos_idx`.
-            return mtp_logits[0, pos_idx, 0, :]
+            idx, msk = derive_patch_gather_indices_jax(
+                byte_ids, patch_ids, patch_mask, max_patch_len=self.max_patch_len
+            )
+            emb = m.hash_embed(byte_ids)
+            bh, pl = m.local_encoder(emb, byte_ids, idx, msk, patch_mask)
+            gl = m.global_trunk(pl, patch_mask=patch_mask)
+            hidden = m.local_decoder.decode_hidden(bh, gl, byte_ids, patch_ids)
+            return m.local_decoder.mtp_head.logits_h0(hidden[0, pos_idx, :])
 
         self._next_byte_logits = _next_byte_logits
 
@@ -302,9 +311,55 @@ class BatchedByteGenerator:
         self.seq_len = eff_seq_len
         self.max_patches = eff_max_patches
         self.max_patch_len = int(infer_cfg.local_codec.max_patch_len)
+        self.d_local = int(infer_cfg.local_codec.d_local)
+        self.last_full_steps: int = 0
+        self.last_cached_steps: int = 0
 
         blt_model = BLTModel(infer_cfg, rngs=nnx.Rngs(0))
         blt_graphdef, _, blt_rest = nnx.split(blt_model, nnx.Param, ...)
+        max_patch_len = self.max_patch_len
+
+        @jax.jit
+        def _full_step_batch(
+            p_pure: dict[str, Any],
+            byte_ids: Array,
+            patch_ids: Array,
+            patch_mask: Array,
+            pos_idx: Array,
+        ) -> tuple[Array, Array]:
+            m = nnx.merge(blt_graphdef, nnx.State(p_pure), blt_rest)
+            idx, msk = derive_patch_gather_indices_jax(
+                byte_ids, patch_ids, patch_mask, max_patch_len=max_patch_len
+            )
+            emb = m.hash_embed(byte_ids)
+            bh, pl = m.local_encoder(emb, byte_ids, idx, msk, patch_mask)
+            gl = m.global_trunk(pl, patch_mask=patch_mask)
+            proj_global = m.local_decoder.project_global(gl)
+            hidden = m.local_decoder.decode_hidden(
+                bh, None, byte_ids, patch_ids, proj_global=proj_global
+            )
+            batch_arange = jnp.arange(byte_ids.shape[0], dtype=jnp.int32)
+            logits_pos = m.local_decoder.mtp_head.logits_h0(hidden[batch_arange, pos_idx, :])
+            return logits_pos, proj_global
+
+        @jax.jit
+        def _local_step_batch(
+            p_pure: dict[str, Any],
+            byte_ids: Array,
+            patch_ids: Array,
+            proj_global: Array,
+            pos_idx: Array,
+        ) -> Array:
+            # LocalDecoder only reads strictly completed patches < patch_ids[t], so
+            # intra-patch steps reuse cached `proj_global` and skip the 24L GlobalTrunk.
+            m = nnx.merge(blt_graphdef, nnx.State(p_pure), blt_rest)
+            emb = m.hash_embed(byte_ids)
+            bh = m.local_encoder.encode_bytes(emb, byte_ids)
+            hidden = m.local_decoder.decode_hidden(
+                bh, None, byte_ids, patch_ids, proj_global=proj_global
+            )
+            batch_arange = jnp.arange(byte_ids.shape[0], dtype=jnp.int32)
+            return m.local_decoder.mtp_head.logits_h0(hidden[batch_arange, pos_idx, :])
 
         @jax.jit
         def _next_byte_logits_batch(
@@ -314,11 +369,11 @@ class BatchedByteGenerator:
             patch_mask: Array,
             pos_idx: Array,
         ) -> Array:
-            m = nnx.merge(blt_graphdef, nnx.State(p_pure), blt_rest)
-            mtp_logits = m(byte_ids, patch_ids, patch_mask)
-            batch_arange = jnp.arange(byte_ids.shape[0], dtype=jnp.int32)
-            return mtp_logits[batch_arange, pos_idx, 0, :]
+            logits_pos, _ = _full_step_batch(p_pure, byte_ids, patch_ids, patch_mask, pos_idx)
+            return logits_pos
 
+        self._full_step_batch = _full_step_batch
+        self._local_step_batch = _local_step_batch
         self._next_byte_logits_batch = _next_byte_logits_batch
 
         self._entropy_batch_fn: Any = None
@@ -381,6 +436,8 @@ class BatchedByteGenerator:
         pure_params = _as_pure_dict(params_pure)
         pure_entropy = _as_pure_dict(entropy_params) if entropy_params is not None else None
 
+        self.last_full_steps = 0
+        self.last_cached_steps = 0
         results: list[GenerationResult] = []
         bs = self.batch_size
         total_chunks = (n_total + bs - 1) // bs
@@ -440,6 +497,11 @@ class BatchedByteGenerator:
         m_batch = np.zeros((bs, self.max_patches), dtype=np.uint8)
         pos_arr = np.zeros((bs,), dtype=np.int32)
         ent_buf = np.zeros((self.seq_len,), dtype=np.float32)
+        ent_cache = np.zeros((bs, self.seq_len), dtype=np.float32)
+        ent_valid_lens = [0] * bs
+
+        cached_proj_global: Array | None = None
+        cached_completed_patches = [-1] * bs
 
         for _ in range(max_new_bytes):
             if all(finished):
@@ -466,6 +528,8 @@ class BatchedByteGenerator:
             else:
                 ent_batch = None
 
+            no_shift_flags = [False] * n_active
+            cur_last_patches = [0] * n_active
             for i in range(bs):
                 if i >= n_active:
                     b_batch[i] = b_batch[0]
@@ -476,15 +540,23 @@ class BatchedByteGenerator:
                 if finished[i]:
                     pos_arr[i] = max(0, pos_arr[i])
                     continue
+                alen = active_lens[i]
+                unshifted = len(cur_bufs[i]) <= self.seq_len
                 if ent_batch is not None:
-                    ent_row = ent_batch[i]
+                    if unshifted and ent_valid_lens[i] > 0 and alen == ent_valid_lens[i] + 1:
+                        # Freeze prefix entropies bit-exactly so earlier patch boundaries never drift.
+                        ent_cache[i, alen - 1] = ent_batch[i, alen - 1]
+                    else:
+                        ent_cache[i, :alen] = ent_batch[i, :alen]
+                        ent_cache[i, alen:] = 0.0
+                    ent_valid_lens[i] = alen
+                    ent_row = ent_cache[i]
                 else:
                     ent_buf.fill(0.0)
-                    alen = active_lens[i]
                     if alen > 0:
                         ent_buf[:alen] = heuristic_byte_entropies(padded_u8[i, :alen])
                     ent_row = ent_buf
-                b_out, p_out, m_out, valid_n, _, _, _ = repack_sequence_from_entropies(
+                b_out, p_out, m_out, valid_n, _, _, is_trunc = repack_sequence_from_entropies(
                     padded_u8[i],
                     ent_row,
                     max_patches=self.max_patches,
@@ -500,17 +572,48 @@ class BatchedByteGenerator:
                     pos_arr[i] = 0
                 else:
                     pos_arr[i] = valid_n - 1
+                    no_shift_flags[i] = unshifted and (not is_trunc)
+                    cur_last_patches[i] = int(p_out[valid_n - 1])
 
             if all(finished):
                 break
 
-            logits_jnp = self._next_byte_logits_batch(
-                pure_params,
-                jnp.asarray(b_batch, dtype=jnp.int32),
-                jnp.asarray(p_batch, dtype=jnp.int32),
-                jnp.asarray(m_batch, dtype=jnp.bool_),
-                jnp.asarray(pos_arr, dtype=jnp.int32),
-            )
+            need_global = cached_proj_global is None
+            if not need_global:
+                for i in range(n_active):
+                    if finished[i]:
+                        continue
+                    if (not no_shift_flags[i]) or (cur_last_patches[i] > cached_completed_patches[i]):
+                        need_global = True
+                        break
+
+            b_jnp = jnp.asarray(b_batch, dtype=jnp.int32)
+            p_jnp = jnp.asarray(p_batch, dtype=jnp.int32)
+            pos_jnp = jnp.asarray(pos_arr, dtype=jnp.int32)
+
+            if need_global:
+                logits_jnp, cached_proj_global = self._full_step_batch(
+                    pure_params,
+                    b_jnp,
+                    p_jnp,
+                    jnp.asarray(m_batch, dtype=jnp.bool_),
+                    pos_jnp,
+                )
+                self.last_full_steps += 1
+                for i in range(n_active):
+                    if finished[i]:
+                        continue
+                    cached_completed_patches[i] = cur_last_patches[i] if no_shift_flags[i] else -1
+            else:
+                assert cached_proj_global is not None
+                logits_jnp = self._local_step_batch(
+                    pure_params,
+                    b_jnp,
+                    p_jnp,
+                    cached_proj_global,
+                    pos_jnp,
+                )
+                self.last_cached_steps += 1
             logits_np = np.asarray(logits_jnp, dtype=np.float32)
 
             for i in range(n_active):
