@@ -544,6 +544,7 @@ def cmd_rlvr_stage(args: argparse.Namespace) -> dict[str, Any]:
         ppo_epochs=args.ppo_epochs,
         micro_batch_size=args.micro_batch_size,
         advantage_mode=args.advantage_mode,
+        length_norm=args.length_norm,
         clip_eps=args.clip_eps,
         kl_coef=args.kl_coef,
         learning_rate=args.rlvr_lr,
@@ -554,8 +555,16 @@ def cmd_rlvr_stage(args: argparse.Namespace) -> dict[str, Any]:
         max_new_bytes=args.max_new_bytes,
         verify_workers=args.verify_workers,
         repair_format=args.repair_format,
+        reward_profile=args.reward_profile,
+        eval_every=args.eval_every,
+        select_best_on_val=args.select_best_on_val,
         seed=args.seed,
     )
+
+    val_select_tasks = None
+    if args.val_select_jsonl:
+        vs_local = ensure_local_file(args.val_select_jsonl, cache_dir=cache)
+        val_select_tasks = load_repair_tasks(vs_local)
 
     gen = BatchedByteGenerator(
         cfg.model,
@@ -571,9 +580,11 @@ def cmd_rlvr_stage(args: argparse.Namespace) -> dict[str, Any]:
         rlvr_cfg,
         mid_params,
         train_tasks,
+        val_tasks=val_select_tasks,
         entropy_model_cfg=ent_cfg,
         entropy_params=ent_params,
         export_npz=args.export_rlvr_npz,
+        export_final_npz=args.export_final_npz,
         log_jsonl_path=rlvr_log_path,
         generator=gen,
     )
@@ -619,7 +630,7 @@ def cmd_rlvr_stage(args: argparse.Namespace) -> dict[str, Any]:
         flush=True,
     )
 
-    rlvr_summary = {k: v for k, v in rlvr_res.items() if k != "params"}
+    rlvr_summary = {k: v for k, v in rlvr_res.items() if k not in ("params", "final_params")}
     rlvr_summary["timestamp_utc"] = dt.datetime.now(dt.timezone.utc).isoformat()
     rlvr_summary["non_finite_params"] = bad
     rlvr_summary["rlvr_config"] = copy.deepcopy(rlvr_cfg.__dict__)
@@ -790,7 +801,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_rlvr.add_argument("--group-size", type=int, default=4)
     p_rlvr.add_argument("--ppo-epochs", type=int, default=2)
     p_rlvr.add_argument("--micro-batch-size", type=int, default=4)
-    p_rlvr.add_argument("--advantage-mode", type=str, choices=("grpo", "rloo"), default="grpo")
+    p_rlvr.add_argument("--advantage-mode", type=str, choices=("grpo", "rloo", "drgrpo"), default="grpo")
+    p_rlvr.add_argument("--length-norm", type=str, choices=("token", "constant"), default="token")
+    p_rlvr.add_argument("--reward-profile", type=str, choices=("default", "hard_rlvr"), default="default")
+    p_rlvr.add_argument("--val-select-jsonl", type=str, default=None)
+    p_rlvr.add_argument("--eval-every", type=int, default=0)
+    p_rlvr.add_argument("--select-best-on-val", action="store_true")
+    p_rlvr.add_argument("--export-final-npz", type=str, default=None)
     p_rlvr.add_argument("--clip-eps", type=float, default=0.2)
     p_rlvr.add_argument("--kl-coef", type=float, default=0.04)
     p_rlvr.add_argument("--rlvr-lr", type=float, default=1.5e-5)

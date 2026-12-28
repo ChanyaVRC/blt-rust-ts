@@ -19,7 +19,7 @@ import re
 import shutil
 import tempfile
 from pathlib import Path
-from typing import Sequence
+from typing import Literal, Sequence
 
 from blt_rust_ts.eval.verifier import (
     CommandResult,
@@ -615,6 +615,10 @@ def verify_repair_candidate(
     )
 
 
+RewardProfile = Literal["default", "hard_rlvr"]
+
+_NOOP_PATCH_ERRORS = ("noop_span", "noop_patch")
+
 _SYNTAX_PATCH_ERRORS = (
     "empty_patch",
     "invalid_header",
@@ -634,11 +638,17 @@ _SYNTAX_PATCH_ERRORS = (
 )
 
 
+def is_noop_patch_error(patch_error: str) -> bool:
+    """Return True when `patch_error` denotes an unchanged/no-op hunk patch."""
+    return bool(patch_error) and any(patch_error.startswith(p) for p in _NOOP_PATCH_ERRORS)
+
+
 def verify_hunk_repair_candidate(
     task: RepairTask,
     patch_text: str,
     *,
     run_tests: bool = True,
+    reward_profile: RewardProfile = "default",
     runner: CommandRunner = default_command_runner,
     compile_timeout: float = 15.0,
     exec_timeout: float = 3.0,
@@ -646,19 +656,27 @@ def verify_hunk_repair_candidate(
 ) -> RepairVerification:
     """Apply a local Hunk patch strictly, then run the exact same compiler+test+anti-cheat verifier.
 
-    Deterministic RLVR reward hierarchy:
-      - Cheat rejected (suppression / `any` / `todo!()` / compile-by-deletion): `-1.0`
-      - Patch syntax/format error: `-0.60`
-      - Valid patch syntax but apply failed (wrong line / non-unique / missing span / noop): `-0.45`
-      - Patch applied cleanly, but `rustc`/`tsc` failed: `-0.25` (up to `-0.10` on error reduction)
-      - Patch applied + compiled cleanly, failed hidden behavioral test: `+0.15`
-      - Patch applied + compiled cleanly + passed hidden behavioral test + clean:
-        `[0.70, 1.00]` combining zero-warning bonus, minimal-diff score, and concise patch bonus.
+    Deterministic RLVR reward hierarchies:
+      - `"default"` (Phase 2/3):
+          cheat `-1.0` < syntax/noop_span `-0.60` < apply_fail `-0.45`
+          < compile_fail `[-0.25, -0.10]` < test_fail `+0.15` < pass `[0.70, 1.00]`
+      - `"hard_rlvr"` (Phase 3B, explicit anti-noop shaping):
+          cheat `-1.0` < noop_span/noop_patch `-0.75` < syntax `-0.60` < apply_fail `-0.40`
+          < compile_fail `[-0.15, -0.05]` < test_fail `+0.35` < pass `[0.75, 1.00]`
     """
     apply_res = apply_hunk_patch(task.buggy_code, patch_text)
     if not apply_res.ok:
+        is_noop = is_noop_patch_error(apply_res.error)
         is_syntax = any(apply_res.error.startswith(p) for p in _SYNTAX_PATCH_ERRORS)
-        fail_reward = -0.60 if is_syntax else -0.45
+        if reward_profile == "hard_rlvr":
+            if is_noop:
+                fail_reward = -0.75
+            elif is_syntax:
+                fail_reward = -0.60
+            else:
+                fail_reward = -0.40
+        else:
+            fail_reward = -0.60 if is_syntax else -0.45
         return RepairVerification(
             task_id=task.task_id,
             language=task.language,
@@ -699,16 +717,33 @@ def verify_hunk_repair_candidate(
         buggy_len = max(len(task.buggy_code.encode("utf-8")), 1)
         patch_ratio = apply_res.patch_bytes / float(buggy_len)
         concise_bonus = max(0.0, min(1.0, 1.0 - max(0.0, patch_ratio - 0.15) / 0.85))
-        reward = (
-            0.70
-            + (0.05 if base.warnings_clean else 0.0)
-            + 0.15 * base.minimal_diff_score
-            + 0.10 * concise_bonus
-        )
+        if reward_profile == "hard_rlvr":
+            reward = (
+                0.75
+                + (0.05 if base.warnings_clean else 0.0)
+                + 0.12 * base.minimal_diff_score
+                + 0.08 * concise_bonus
+            )
+        else:
+            reward = (
+                0.70
+                + (0.05 if base.warnings_clean else 0.0)
+                + 0.15 * base.minimal_diff_score
+                + 0.10 * concise_bonus
+            )
+    elif base.compile_ok and not base.tests_ok:
+        reward = 0.35 if reward_profile == "hard_rlvr" else base.reward
     elif not base.compile_ok:
-        # Reward valid patch application slightly above patch-apply failure (-0.45), while
-        # keeping reward strictly negative so GRPO never over-reinforces non-compiling rollouts.
-        reward = max(base.reward, -0.25)
+        if reward_profile == "hard_rlvr":
+            if task.buggy_error_count > 1 and base.error_count < task.buggy_error_count:
+                frac = (task.buggy_error_count - base.error_count) / float(task.buggy_error_count)
+                reward = min(-0.05, -0.15 + 0.10 * frac)
+            else:
+                reward = -0.15
+        else:
+            # Reward valid patch application slightly above patch-apply failure (-0.45), while
+            # keeping reward strictly negative so GRPO never over-reinforces non-compiling rollouts.
+            reward = max(base.reward, -0.25)
 
     return dataclasses.replace(
         base,
@@ -724,6 +759,7 @@ def verify_repair_batch(
     candidates: Sequence[str],
     *,
     repair_format: RepairFormat = "full",
+    reward_profile: RewardProfile = "default",
     run_tests: bool = True,
     max_workers: int = 8,
     compile_timeout: float = 15.0,
@@ -736,37 +772,33 @@ def verify_repair_batch(
     if not tasks:
         return []
     if repair_format == "hunk":
-        fn = verify_hunk_repair_candidate
+        def _call_one(t: RepairTask, c: str) -> RepairVerification:
+            return verify_hunk_repair_candidate(
+                t,
+                c,
+                run_tests=run_tests,
+                reward_profile=reward_profile,
+                compile_timeout=compile_timeout,
+                exec_timeout=exec_timeout,
+                temp_base=temp_base,
+            )
     elif repair_format == "full":
-        fn = verify_repair_candidate
+        def _call_one(t: RepairTask, c: str) -> RepairVerification:
+            return verify_repair_candidate(
+                t,
+                c,
+                run_tests=run_tests,
+                compile_timeout=compile_timeout,
+                exec_timeout=exec_timeout,
+                temp_base=temp_base,
+            )
     else:
         raise ValueError(f"Unsupported repair_format: {repair_format!r}")
 
     workers = max(1, min(int(max_workers), len(tasks)))
     if workers == 1:
-        return [
-            fn(
-                t,
-                c,
-                run_tests=run_tests,
-                compile_timeout=compile_timeout,
-                exec_timeout=exec_timeout,
-                temp_base=temp_base,
-            )
-            for t, c in zip(tasks, candidates)
-        ]
+        return [_call_one(t, c) for t, c in zip(tasks, candidates)]
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        futs = [
-            pool.submit(
-                fn,
-                t,
-                c,
-                run_tests=run_tests,
-                compile_timeout=compile_timeout,
-                exec_timeout=exec_timeout,
-                temp_base=temp_base,
-            )
-            for t, c in zip(tasks, candidates)
-        ]
+        futs = [pool.submit(_call_one, t, c) for t, c in zip(tasks, candidates)]
         return [f.result() for f in futs]

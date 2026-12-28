@@ -231,6 +231,7 @@ def _synthesize_single_cluster(
     max_sample_bytes: int = 1020,
     verify_tests: bool = True,
     num_procedural_variants: int = 14,
+    repair_format: RepairFormat = "full",
     seed: int = 42,
 ) -> tuple[list[RepairTask], list[str]]:
     """Synthesize and compiler-verify all tasks for one cluster."""
@@ -309,7 +310,7 @@ def _synthesize_single_cluster(
                 metadata={"variant": var_tag, "mutation_index": m_idx},
             )
 
-            sample_len = len(task.sample_bytes(add_bos_eos=True))
+            sample_len = len(task.sample_bytes(add_bos_eos=True, repair_format=repair_format))
             if sample_len > max_sample_bytes:
                 warnings.append(
                     f"[TOO_LONG] {task_id}: {sample_len}B > {max_sample_bytes}B"

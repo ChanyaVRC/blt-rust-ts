@@ -34,7 +34,11 @@ from blt_rust_ts.model.config import BLTConfig, EntropyModelConfig, TrainConfig
 from blt_rust_ts.patcher import heuristic_byte_entropies
 from blt_rust_ts.repack import _as_pure_dict, repack_sequence_from_entropies, save_params_npz
 from blt_rust_ts.repair.protocol import RepairFormat, RepairTask, extract_repair_completion
-from blt_rust_ts.repair.verifier import verify_repair_batch
+from blt_rust_ts.repair.verifier import (
+    RewardProfile,
+    is_noop_patch_error,
+    verify_repair_batch,
+)
 from blt_rust_ts.train import apply_dynamic_loss_scale_update, init_loss_scale_state
 
 Array = jax.Array
@@ -49,7 +53,8 @@ class RLVRConfig:
     group_size: int = 4
     ppo_epochs: int = 2
     micro_batch_size: int = 4
-    advantage_mode: Literal["grpo", "rloo"] = "grpo"
+    advantage_mode: Literal["grpo", "rloo", "drgrpo"] = "grpo"
+    length_norm: Literal["token", "constant"] = "token"
     advantage_clip: float = 3.0
     clip_eps: float = 0.2
     kl_coef: float = 0.04
@@ -64,6 +69,9 @@ class RLVRConfig:
     verify_workers: int = 8
     run_tests: bool = True
     repair_format: RepairFormat = "full"
+    reward_profile: RewardProfile = "default"
+    eval_every: int = 0
+    select_best_on_val: bool = False
     seed: int = 42
     log_every: int = 1
 
@@ -72,7 +80,7 @@ def compute_group_advantages(
     rewards: Sequence[float] | np.ndarray,
     group_size: int,
     *,
-    mode: Literal["grpo", "rloo"] = "grpo",
+    mode: Literal["grpo", "rloo", "drgrpo"] = "grpo",
     adv_clip: float = 3.0,
     eps: float = 1e-6,
 ) -> np.ndarray:
@@ -80,6 +88,7 @@ def compute_group_advantages(
 
     Zero-variance groups (all rollouts in a group received identical reward) are
     explicitly assigned `0.0` advantage to prevent division noise or NaN updates.
+    `mode="drgrpo"` uses unnormalized mean-centered advantages (no std division bias).
     """
     r = np.asarray(rewards, dtype=np.float32)
     if group_size <= 0:
@@ -103,12 +112,15 @@ def compute_group_advantages(
             raw_adv = row - baseline
         elif mode == "grpo":
             raw_adv = (row - float(np.mean(row))) / (std + eps)
+        elif mode == "drgrpo":
+            raw_adv = row - float(np.mean(row))
         else:
             raise ValueError(f"Unsupported advantage mode: {mode!r}")
         clipped = np.clip(raw_adv, -abs(adv_clip), abs(adv_clip))
         # Guard against reinforcing non-compiling rollouts when a group has no passing sample:
-        # keep negative pressure on cheats/worse failures, but cap positive advantage when r <= 0.
-        clipped = np.where((row <= 0.0) & (clipped > 0.0), np.minimum(clipped, 0.15), clipped)
+        # keep negative pressure on cheats/noop/worse failures, while capping positive advantage when r <= 0.
+        non_pass_cap = 0.20 if mode == "drgrpo" else 0.15
+        clipped = np.where((row <= 0.0) & (clipped > 0.0), np.minimum(clipped, non_pass_cap), clipped)
         adv[g_idx] = clipped
 
     return adv.reshape(-1)
@@ -206,10 +218,19 @@ def compute_grpo_surrogate_loss(
     *,
     clip_eps: float = 0.2,
     kl_coef: float = 0.04,
+    length_norm: Literal["token", "constant"] = "token",
+    norm_const_bytes: int | None = None,
 ) -> tuple[Array, dict[str, Array]]:
-    """Compute clipped GRPO surrogate + Schulman non-negative KL over completion bytes."""
+    """Compute clipped GRPO/Dr.GRPO surrogate + Schulman non-negative KL over completion bytes."""
     mask_f = comp_mask.astype(jnp.float32)
     denom = jnp.maximum(jnp.sum(mask_f), 1.0)
+    if length_norm == "constant":
+        const_len = max(1, int(norm_const_bytes if norm_const_bytes is not None else comp_mask.shape[1]))
+        pg_denom = jnp.asarray(float(comp_mask.shape[0] * const_len), dtype=jnp.float32)
+    elif length_norm == "token":
+        pg_denom = denom
+    else:
+        raise ValueError(f"Unsupported length_norm: {length_norm!r}")
 
     log_ratio = jnp.clip(new_logprobs - old_logprobs, -10.0, 10.0)
     ratio = jnp.exp(log_ratio)
@@ -223,7 +244,7 @@ def compute_grpo_surrogate_loss(
     ref_diff = jnp.clip(ref_logprobs - new_logprobs, -10.0, 10.0)
     kl_per_byte = jnp.exp(ref_diff) - ref_diff - 1.0
 
-    pg_loss = jnp.sum(pg_per_byte * mask_f) / denom
+    pg_loss = jnp.sum(pg_per_byte * mask_f) / pg_denom
     kl_loss = jnp.sum(kl_per_byte * mask_f) / denom
     total_loss = pg_loss + float(kl_coef) * kl_loss
 
@@ -265,6 +286,8 @@ def make_rlvr_fns(
     *,
     clip_eps: float = 0.2,
     kl_coef: float = 0.04,
+    length_norm: Literal["token", "constant"] = "token",
+    norm_const_bytes: int | None = None,
     use_dynamic_loss_scale: bool = False,
 ) -> tuple[Any, Any]:
     """Compile `(compute_logprobs_fn, grpo_update_step_fn)` for `BLTModel`."""
@@ -311,6 +334,8 @@ def make_rlvr_fns(
             micro_batch["advantages"],
             clip_eps=clip_eps,
             kl_coef=kl_coef,
+            length_norm=length_norm,
+            norm_const_bytes=norm_const_bytes,
         )
 
     if not use_dynamic_loss_scale:
@@ -434,19 +459,222 @@ def _sample_balanced_prompts(
     return [pool[int(i)] for i in idx]
 
 
+def calibrate_difficulty_online(
+    train_cfg: TrainConfig,
+    params_pure: dict[str, Any],
+    candidate_tasks: Sequence[RepairTask],
+    *,
+    k: int = 4,
+    repair_format: RepairFormat = "hunk",
+    reward_profile: RewardProfile = "hard_rlvr",
+    temperature: float = 0.70,
+    top_p: float = 0.95,
+    seq_len: int = 1024,
+    max_patches: int = 256,
+    max_new_bytes: int = 160,
+    gen_batch_size: int = 32,
+    verify_workers: int = 8,
+    run_tests: bool = True,
+    min_zero_pass_std: float = 0.12,
+    max_zero_pass_fraction: float = 0.35,
+    seed: int = 42,
+    entropy_model_cfg: EntropyModelConfig | None = None,
+    entropy_params: dict[str, Any] | None = None,
+    generator: BatchedByteGenerator | None = None,
+) -> tuple[list[RepairTask], dict[str, Any]]:
+    """Run online `k`-rollout difficulty calibration and keep sweet-spot + high-variance tasks.
+
+    Excludes saturated `k/k` (100% pass) tasks and zero-variance `0/k` tasks so GRPO
+    receives dense non-zero reward variance on every step.
+    """
+    if not candidate_tasks:
+        raise ValueError("candidate_tasks must be non-empty")
+    if k < 2:
+        raise ValueError(f"k must be >= 2 for difficulty calibration, got {k}")
+
+    t0 = time.perf_counter()
+    pure_ent = _as_pure_dict(entropy_params) if entropy_params is not None else None
+    gen = generator or BatchedByteGenerator(
+        train_cfg.model,
+        batch_size=gen_batch_size,
+        seq_len=seq_len,
+        max_patches=max_patches,
+        entropy_model_cfg=entropy_model_cfg if pure_ent is not None else None,
+    )
+
+    flat_prompts: list[bytes] = []
+    flat_seeds: list[int] = []
+    flat_tasks: list[RepairTask] = []
+    for t_idx, task in enumerate(candidate_tasks):
+        p_bytes = task.prompt_bytes(repair_format=repair_format)
+        for s_i in range(k):
+            flat_prompts.append(p_bytes)
+            flat_seeds.append(seed * 1000 + t_idx * 31 + s_i)
+            flat_tasks.append(task)
+
+    gen_results = gen.generate_batch(
+        params_pure,
+        flat_prompts,
+        max_new_bytes=max_new_bytes,
+        temperature=temperature,
+        top_p=top_p,
+        seeds=flat_seeds,
+        entropy_params=pure_ent,
+        tau=train_cfg.packer.entropy_threshold,
+        delta_tau=train_cfg.packer.delta_threshold,
+        log_prefix="[calib]",
+    )
+    candidates = [extract_repair_completion(r.generated_bytes) for r in gen_results]
+    verifications = verify_repair_batch(
+        flat_tasks,
+        candidates,
+        repair_format=repair_format,
+        reward_profile=reward_profile,
+        run_tests=run_tests,
+        max_workers=verify_workers,
+    )
+
+    sweet_spot: list[tuple[RepairTask, dict[str, Any]]] = []
+    hard_var_rust: list[tuple[RepairTask, dict[str, Any]]] = []
+    hard_var_ts: list[tuple[RepairTask, dict[str, Any]]] = []
+    saturated_cnt = 0
+    impossible_zero_var_cnt = 0
+    pass_hist: dict[str, int] = {str(i): 0 for i in range(k + 1)}
+    all_pass_rates: list[float] = []
+    all_noop_rates: list[float] = []
+    per_task_diag: list[dict[str, Any]] = []
+
+    for t_idx, task in enumerate(candidate_tasks):
+        vers = verifications[t_idx * k : (t_idx + 1) * k]
+        rewards = np.asarray([v.reward for v in vers], dtype=np.float32)
+        pass_cnt = sum(1 for v in vers if v.passed)
+        apply_cnt = sum(1 for v in vers if v.patch_applied)
+        comp_cnt = sum(1 for v in vers if v.compile_ok)
+        noop_cnt = sum(1 for v in vers if is_noop_patch_error(v.patch_error))
+        r_std = float(np.std(rewards))
+        pass_rate = pass_cnt / float(k)
+
+        pass_hist[str(pass_cnt)] += 1
+        all_pass_rates.append(pass_rate)
+        all_noop_rates.append(noop_cnt / float(k))
+
+        rec = {
+            "task_id": task.task_id,
+            "language": task.language,
+            "bug_category": task.bug_category,
+            "pass_count": pass_cnt,
+            "pass_rate": round(pass_rate, 4),
+            "apply_count": apply_cnt,
+            "compile_count": comp_cnt,
+            "noop_count": noop_cnt,
+            "mean_reward": round(float(np.mean(rewards)), 4),
+            "reward_std": round(r_std, 4),
+        }
+
+        if 1 <= pass_cnt < k:
+            rec["bucket"] = "sweet_spot"
+            sweet_spot.append((task, rec))
+        elif pass_cnt == k:
+            rec["bucket"] = "saturated"
+            saturated_cnt += 1
+        elif r_std >= min_zero_pass_std:
+            rec["bucket"] = "hard_var"
+            if task.language == "rust":
+                hard_var_rust.append((task, rec))
+            else:
+                hard_var_ts.append((task, rec))
+        else:
+            rec["bucket"] = "impossible_zero_var"
+            impossible_zero_var_cnt += 1
+        per_task_diag.append(rec)
+
+    def _hard_sort_key(item: tuple[RepairTask, dict[str, Any]]) -> tuple[int, int, float, str]:
+        _, r = item
+        return (int(r["compile_count"]), int(r["apply_count"]), float(r["reward_std"]), r["task_id"])
+
+    hard_var_rust.sort(key=_hard_sort_key, reverse=True)
+    hard_var_ts.sort(key=_hard_sort_key, reverse=True)
+
+    # Mix hard partial-variance 0/k tasks up to `max_zero_pass_fraction` (balanced across languages).
+    if sweet_spot:
+        max_zero = int(
+            round(len(sweet_spot) * max_zero_pass_fraction / max(1e-6, 1.0 - max_zero_pass_fraction))
+        )
+        max_zero = max(max_zero, min(2, len(hard_var_rust) + len(hard_var_ts)))
+    else:
+        max_zero = len(hard_var_rust) + len(hard_var_ts)
+
+    chosen_hard: list[tuple[RepairTask, dict[str, Any]]] = []
+    ri = ti = 0
+    while len(chosen_hard) < max_zero and (ri < len(hard_var_rust) or ti < len(hard_var_ts)):
+        if ri < len(hard_var_rust):
+            chosen_hard.append(hard_var_rust[ri])
+            ri += 1
+        if len(chosen_hard) < max_zero and ti < len(hard_var_ts):
+            chosen_hard.append(hard_var_ts[ti])
+            ti += 1
+
+    selected_pairs = [*sweet_spot, *chosen_hard]
+    selected_tasks = [t for t, _ in selected_pairs]
+    selected_pass_rates = [float(r["pass_rate"]) for _, r in selected_pairs]
+
+    by_lang_before = {
+        lang: sum(1 for t in candidate_tasks if t.language == lang)
+        for lang in ("rust", "typescript")
+    }
+    by_lang_after = {
+        lang: sum(1 for t in selected_tasks if t.language == lang)
+        for lang in ("rust", "typescript")
+    }
+
+    report = {
+        "k": k,
+        "reward_profile": reward_profile,
+        "total_candidates": len(candidate_tasks),
+        "initial_mean_pass_rate": round(float(np.mean(all_pass_rates)), 4),
+        "initial_mean_noop_rate": round(float(np.mean(all_noop_rates)), 4),
+        "pass_count_histogram": pass_hist,
+        "selected_total": len(selected_tasks),
+        "selected_sweet_spot": len(sweet_spot),
+        "selected_hard_var": len(chosen_hard),
+        "available_hard_var": len(hard_var_rust) + len(hard_var_ts),
+        "excluded_saturated": saturated_cnt,
+        "excluded_impossible_zero_var": impossible_zero_var_cnt,
+        "selected_mean_pass_rate": round(float(np.mean(selected_pass_rates)), 4)
+        if selected_pass_rates
+        else 0.0,
+        "by_language_before": by_lang_before,
+        "by_language_after": by_lang_after,
+        "elapsed_s": round(time.perf_counter() - t0, 2),
+        "tasks": per_task_diag,
+    }
+    print(
+        f"[calib] Done {len(candidate_tasks)} tasks (k={k}): "
+        f"init_pass={report['initial_mean_pass_rate']*100:.1f}%, init_noop={report['initial_mean_noop_rate']*100:.1f}%, "
+        f"hist={pass_hist} -> selected={len(selected_tasks)} "
+        f"(sweet={len(sweet_spot)}, hard_var={len(chosen_hard)}, "
+        f"excl_sat={saturated_cnt}, excl_0var={impossible_zero_var_cnt}, "
+        f"sel_pass={report['selected_mean_pass_rate']*100:.1f}%)",
+        flush=True,
+    )
+    return selected_tasks, report
+
+
 def run_rlvr_training(
     train_cfg: TrainConfig,
     rlvr_cfg: RLVRConfig,
     params_init: dict[str, Any],
     train_tasks: Sequence[RepairTask],
     *,
+    val_tasks: Sequence[RepairTask] | None = None,
     entropy_model_cfg: EntropyModelConfig | None = None,
     entropy_params: dict[str, Any] | None = None,
     export_npz: str | Path | None = None,
+    export_final_npz: str | Path | None = None,
     log_jsonl_path: str | Path | None = None,
     generator: BatchedByteGenerator | None = None,
 ) -> dict[str, Any]:
-    """Run deterministic on-policy GRPO / RLOO RLVR from Mid-trained weights."""
+    """Run deterministic on-policy GRPO / RLOO / Dr.GRPO RLVR from Mid-trained weights."""
     total_rollouts = rlvr_cfg.prompts_per_step * rlvr_cfg.group_size
     if total_rollouts % rlvr_cfg.micro_batch_size != 0:
         raise ValueError(
@@ -476,6 +704,8 @@ def run_rlvr_training(
         tx,
         clip_eps=rlvr_cfg.clip_eps,
         kl_coef=rlvr_cfg.kl_coef,
+        length_norm=rlvr_cfg.length_norm,
+        norm_const_bytes=rlvr_cfg.max_new_bytes,
         use_dynamic_loss_scale=use_dyn_scale,
     )
 
@@ -495,9 +725,86 @@ def run_rlvr_training(
     rng = np.random.default_rng(rlvr_cfg.seed)
 
     history: list[dict[str, Any]] = []
+    val_curve: list[dict[str, Any]] = []
+    best_val_step = 0
+    best_val_score: tuple[float, float, float] = (-1.0, -1e9, -1.0)
+    best_params_host: dict[str, Any] | None = None
     skipped_zero_var_steps = 0
     non_finite_steps = 0
     num_mb = total_rollouts // rlvr_cfg.micro_batch_size
+
+    def _eval_val_greedy(p_pure: dict[str, Any], step_idx: int) -> dict[str, Any]:
+        assert val_tasks is not None
+        prompts = [t.prompt_bytes(repair_format=rlvr_cfg.repair_format) for t in val_tasks]
+        seeds = [rlvr_cfg.seed + i for i in range(len(val_tasks))]
+        g_res = gen.generate_batch(
+            p_pure,
+            prompts,
+            max_new_bytes=rlvr_cfg.max_new_bytes,
+            temperature=0.0,
+            top_p=1.0,
+            seeds=seeds,
+            entropy_params=pure_ent,
+            tau=train_cfg.packer.entropy_threshold,
+            delta_tau=train_cfg.packer.delta_threshold,
+        )
+        cands = [extract_repair_completion(r.generated_bytes) for r in g_res]
+        vers = verify_repair_batch(
+            val_tasks,
+            cands,
+            repair_format=rlvr_cfg.repair_format,
+            reward_profile="default",
+            run_tests=rlvr_cfg.run_tests,
+            max_workers=rlvr_cfg.verify_workers,
+        )
+        n_v = max(len(vers), 1)
+        pass_r = sum(1 for v in vers if v.passed) / float(n_v)
+        apply_r = sum(1 for v in vers if v.patch_applied) / float(n_v)
+        comp_r = sum(1 for v in vers if v.compile_ok) / float(n_v)
+        noop_r = sum(1 for v in vers if is_noop_patch_error(v.patch_error)) / float(n_v)
+        cheat_r = sum(1 for v in vers if v.is_cheat) / float(n_v)
+        mean_r = float(np.mean([v.reward for v in vers])) if vers else 0.0
+        return {
+            "step": step_idx,
+            "val_count": len(vers),
+            "val_pass_at_1": round(pass_r, 4),
+            "val_pass_count": sum(1 for v in vers if v.passed),
+            "val_apply_at_1": round(apply_r, 4),
+            "val_compile_at_1": round(comp_r, 4),
+            "val_noop_rate": round(noop_r, 4),
+            "val_cheat_rate": round(cheat_r, 4),
+            "val_mean_reward": round(mean_r, 4),
+        }
+
+    def _maybe_record_val(p_pure: dict[str, Any], step_idx: int) -> None:
+        nonlocal best_val_step, best_val_score, best_params_host
+        v_rec = _eval_val_greedy(p_pure, step_idx)
+        score = (
+            float(v_rec["val_pass_at_1"]),
+            float(v_rec["val_mean_reward"]),
+            -float(v_rec["val_noop_rate"]),
+        )
+        is_best = v_rec["val_cheat_rate"] == 0.0 and score > best_val_score
+        if is_best:
+            best_val_score = score
+            best_val_step = step_idx
+            if rlvr_cfg.select_best_on_val:
+                best_params_host = jax.tree_util.tree_map(
+                    lambda x: np.array(jax.device_get(x), copy=True), p_pure
+                )
+        v_rec["is_best"] = is_best
+        val_curve.append(v_rec)
+        print(
+            f"[rlvr-val] step={step_idx:3d}/{rlvr_cfg.num_steps} | "
+            f"pass@1={v_rec['val_pass_at_1']*100:5.1f}% ({v_rec['val_pass_count']}/{v_rec['val_count']}) | "
+            f"apply={v_rec['val_apply_at_1']*100:5.1f}% | comp={v_rec['val_compile_at_1']*100:5.1f}% | "
+            f"noop={v_rec['val_noop_rate']*100:4.1f}% | reward={v_rec['val_mean_reward']:+.3f} | "
+            f"cheat={v_rec['val_cheat_rate']*100:4.1f}%{' *BEST*' if is_best else ''}",
+            flush=True,
+        )
+
+    if val_tasks and rlvr_cfg.eval_every > 0:
+        _maybe_record_val(params_pure, 0)
 
     log_file = None
     if log_jsonl_path is not None:
@@ -542,6 +849,7 @@ def run_rlvr_training(
                 expanded_tasks,
                 candidates,
                 repair_format=rlvr_cfg.repair_format,
+                reward_profile=rlvr_cfg.reward_profile,
                 run_tests=rlvr_cfg.run_tests,
                 max_workers=rlvr_cfg.verify_workers,
             )
@@ -558,6 +866,9 @@ def run_rlvr_training(
             apply_rate = float(np.mean([1.0 if v.patch_applied else 0.0 for v in verifications]))
             pass_rate = float(np.mean([1.0 if v.passed else 0.0 for v in verifications]))
             compile_rate = float(np.mean([1.0 if v.compile_ok else 0.0 for v in verifications]))
+            noop_rate = float(
+                np.mean([1.0 if is_noop_patch_error(v.patch_error) else 0.0 for v in verifications])
+            )
             cheat_rate = float(np.mean([1.0 if v.is_cheat else 0.0 for v in verifications]))
             mean_reward = float(np.mean(rewards))
             mean_min_diff = float(np.mean([v.minimal_diff_score for v in verifications]))
@@ -651,6 +962,7 @@ def run_rlvr_training(
                 "apply_rate": round(apply_rate, 4),
                 "pass_rate": round(pass_rate, 4),
                 "compile_rate": round(compile_rate, 4),
+                "noop_rate": round(noop_rate, 4),
                 "cheat_rate": round(cheat_rate, 4),
                 "mean_min_diff": round(mean_min_diff, 4),
                 "loss": round(loss_val, 5),
@@ -673,23 +985,47 @@ def run_rlvr_training(
                 print(
                     f"[rlvr] step={step:3d}/{rlvr_cfg.num_steps} | reward={mean_reward:+.3f} "
                     f"| apply={apply_rate*100:5.1f}% | pass={pass_rate*100:5.1f}% | comp={compile_rate*100:5.1f}% "
-                    f"| cheat={cheat_rate*100:4.1f}% | kl={kl_val:.4f} | loss={loss_val:+.4f} "
-                    f"| gnorm={grad_norm_val:.3f} | t={step_s:.1f}s (g={gen_s:.1f} v={ver_s:.1f} u={upd_s:.1f})",
+                    f"| noop={noop_rate*100:4.1f}% | cheat={cheat_rate*100:4.1f}% | kl={kl_val:.4f} "
+                    f"| loss={loss_val:+.4f} | gnorm={grad_norm_val:.3f} "
+                    f"| t={step_s:.1f}s (g={gen_s:.1f} v={ver_s:.1f} u={upd_s:.1f})",
                     flush=True,
                 )
+
+            if val_tasks and rlvr_cfg.eval_every > 0 and (
+                step % rlvr_cfg.eval_every == 0 or step == rlvr_cfg.num_steps
+            ):
+                _maybe_record_val(params_pure, step)
     finally:
         if log_file is not None:
             log_file.close()
 
+    exported_final_path: str | None = None
+    if export_final_npz is not None:
+        saved_fin = save_params_npz(params_pure, export_final_npz, compress_2d_fp16=True)
+        exported_final_path = str(saved_fin)
+        print(f"[rlvr] Exported final RLVR weights to {exported_final_path}", flush=True)
+
+    selected_params = (
+        jax.tree_util.tree_map(lambda x: jnp.asarray(x), best_params_host)
+        if (rlvr_cfg.select_best_on_val and best_params_host is not None)
+        else params_pure
+    )
+
     exported_path: str | None = None
     if export_npz is not None:
-        saved = save_params_npz(params_pure, export_npz, compress_2d_fp16=True)
+        saved = save_params_npz(selected_params, export_npz, compress_2d_fp16=True)
         exported_path = str(saved)
-        print(f"[rlvr] Exported RLVR weights to {exported_path}", flush=True)
+        print(
+            f"[rlvr] Exported RLVR weights (best_val_step={best_val_step}) to {exported_path}",
+            flush=True,
+        )
 
     return {
-        "params": params_pure,
+        "params": selected_params,
+        "final_params": params_pure,
         "history": history,
+        "val_curve": val_curve,
+        "best_val_step": best_val_step,
         "num_steps": rlvr_cfg.num_steps,
         "updated_steps": rlvr_cfg.num_steps - skipped_zero_var_steps,
         "skipped_zero_var_steps": skipped_zero_var_steps,
@@ -714,8 +1050,19 @@ def run_rlvr_training(
         )
         if history
         else 0.0,
+        "mean_noop_first5": round(
+            float(np.mean([h["noop_rate"] for h in history[:5]])), 4
+        )
+        if history
+        else 0.0,
+        "mean_noop_last5": round(
+            float(np.mean([h["noop_rate"] for h in history[-5:]])), 4
+        )
+        if history
+        else 0.0,
         "mean_kl": round(float(np.mean([h["kl"] for h in history if h["updated"]])), 5)
         if any(h["updated"] for h in history)
         else 0.0,
         "exported_npz": exported_path,
+        "exported_final_npz": exported_final_path,
     }
