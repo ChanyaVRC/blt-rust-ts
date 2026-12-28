@@ -188,31 +188,39 @@ def svd_denoise_delta(
     target: dict[str, Any],
     *,
     keep_rank_ratio: float = 0.5,
+    max_rank: int | None = None,
     scale: float = 1.0,
 ) -> dict[str, Any]:
     """Low-rank SVD denoising of `target - anchor` on 2D+ weight matrices (exact 1D norms/biases)."""
     ratio = float(keep_rank_ratio)
     if not (0.0 < ratio <= 1.0):
         raise ValueError(f"keep_rank_ratio must be in (0, 1], got {keep_rank_ratio}")
+    if max_rank is not None and int(max_rank) < 1:
+        raise ValueError(f"max_rank must be >= 1, got {max_rank}")
+    cap = int(max_rank) if max_rank is not None else None
     sc = float(scale)
 
     def _denoise_leaf(a: Any, t: Any) -> np.ndarray:
         a32 = _to_f32(a)
         delta = _to_f32(t) - a32
-        if delta.ndim < 2 or min(delta.shape[-2], delta.shape[-1]) <= 2 or ratio >= 1.0:
+        if delta.ndim < 2 or min(delta.shape[-2], delta.shape[-1]) <= 2:
             return (a32 + sc * delta).astype(np.float32)
 
         orig_shape = delta.shape
+        min_dim = min(orig_shape[-2], orig_shape[-1])
+        rank = max(1, int(round(min_dim * ratio)))
+        if cap is not None:
+            rank = min(rank, cap)
+        if rank >= min_dim:
+            return (a32 + sc * delta).astype(np.float32)
+
         if delta.ndim == 2:
-            m, n = orig_shape
-            rank = max(1, int(round(min(m, n) * ratio)))
             u, s, vh = np.linalg.svd(delta, full_matrices=False)
             approx = (u[:, :rank] * s[:rank]) @ vh[:rank, :]
             return (a32 + sc * approx).astype(np.float32)
 
         # Batched scan layers `[L, ..., M, N]`: denoise each leading slice independently.
         flat_batch = delta.reshape(-1, orig_shape[-2], orig_shape[-1])
-        rank = max(1, int(round(min(orig_shape[-2], orig_shape[-1]) * ratio)))
         out_slices = np.empty_like(flat_batch)
         for idx in range(flat_batch.shape[0]):
             u, s, vh = np.linalg.svd(flat_batch[idx], full_matrices=False)

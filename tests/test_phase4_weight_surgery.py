@@ -168,3 +168,17 @@ def test_orthogonal_task_merge_eliminates_interference_and_handles_scan_layers()
     assert np.allclose(unchanged["v"], base["v"])
     with pytest.raises(ValueError):
         orthogonal_task_merge(base, [m1], [1.0, 2.0])
+
+
+def test_svd_denoise_delta_max_rank_caps_rank_even_with_full_ratio() -> None:
+    import pytest
+
+    anchor = {"mat": np.zeros((4, 4), dtype=np.float32)}
+    # Diagonal matrix with singular values [10, 5, 1, 0.2] -> exact rank-2 truncation keeps [10, 5, 0, 0].
+    target = {"mat": np.diag([10.0, 5.0, 1.0, 0.2]).astype(np.float32)}
+    denoised = svd_denoise_delta(anchor, target, keep_rank_ratio=1.0, max_rank=2)
+    expected = np.diag([10.0, 5.0, 0.0, 0.0]).astype(np.float32)
+    assert np.allclose(denoised["mat"], expected, atol=1e-5)
+
+    with pytest.raises(ValueError):
+        svd_denoise_delta(anchor, target, keep_rank_ratio=1.0, max_rank=0)
