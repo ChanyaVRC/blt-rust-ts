@@ -758,20 +758,27 @@ def run_rlvr_training(
             max_workers=rlvr_cfg.verify_workers,
         )
         n_v = max(len(vers), 1)
-        pass_r = sum(1 for v in vers if v.passed) / float(n_v)
+        pass_cnt = sum(1 for v in vers if v.passed)
+        pass_r = pass_cnt / float(n_v)
         apply_r = sum(1 for v in vers if v.patch_applied) / float(n_v)
         comp_r = sum(1 for v in vers if v.compile_ok) / float(n_v)
         noop_r = sum(1 for v in vers if is_noop_patch_error(v.patch_error)) / float(n_v)
-        cheat_r = sum(1 for v in vers if v.is_cheat) / float(n_v)
+        test_fail_cnt = sum(1 for v in vers if v.compile_ok and not v.tests_ok and not v.is_cheat)
+        test_fail_r = test_fail_cnt / float(n_v)
+        cheat_cnt = sum(1 for v in vers if v.is_cheat)
+        cheat_r = cheat_cnt / float(n_v)
         mean_r = float(np.mean([v.reward for v in vers])) if vers else 0.0
         return {
             "step": step_idx,
             "val_count": len(vers),
             "val_pass_at_1": round(pass_r, 4),
-            "val_pass_count": sum(1 for v in vers if v.passed),
+            "val_pass_count": pass_cnt,
             "val_apply_at_1": round(apply_r, 4),
             "val_compile_at_1": round(comp_r, 4),
             "val_noop_rate": round(noop_r, 4),
+            "val_test_fail_count": test_fail_cnt,
+            "val_test_fail_rate": round(test_fail_r, 4),
+            "val_cheat_count": cheat_cnt,
             "val_cheat_rate": round(cheat_r, 4),
             "val_mean_reward": round(mean_r, 4),
         }
@@ -784,7 +791,8 @@ def run_rlvr_training(
             float(v_rec["val_mean_reward"]),
             -float(v_rec["val_noop_rate"]),
         )
-        is_best = v_rec["val_cheat_rate"] == 0.0 and score > best_val_score
+        # Hard 0-cheat guard: never adopt any checkpoint with val_cheat_count > 0 as best.
+        is_best = int(v_rec["val_cheat_count"]) == 0 and score > best_val_score
         if is_best:
             best_val_score = score
             best_val_step = step_idx
@@ -798,8 +806,9 @@ def run_rlvr_training(
             f"[rlvr-val] step={step_idx:3d}/{rlvr_cfg.num_steps} | "
             f"pass@1={v_rec['val_pass_at_1']*100:5.1f}% ({v_rec['val_pass_count']}/{v_rec['val_count']}) | "
             f"apply={v_rec['val_apply_at_1']*100:5.1f}% | comp={v_rec['val_compile_at_1']*100:5.1f}% | "
-            f"noop={v_rec['val_noop_rate']*100:4.1f}% | reward={v_rec['val_mean_reward']:+.3f} | "
-            f"cheat={v_rec['val_cheat_rate']*100:4.1f}%{' *BEST*' if is_best else ''}",
+            f"tfail={v_rec['val_test_fail_count']} | noop={v_rec['val_noop_rate']*100:4.1f}% | "
+            f"reward={v_rec['val_mean_reward']:+.3f} | "
+            f"cheat={v_rec['val_cheat_count']}/{v_rec['val_count']}{' *BEST*' if is_best else ''}",
             flush=True,
         )
 
@@ -868,6 +877,14 @@ def run_rlvr_training(
             compile_rate = float(np.mean([1.0 if v.compile_ok else 0.0 for v in verifications]))
             noop_rate = float(
                 np.mean([1.0 if is_noop_patch_error(v.patch_error) else 0.0 for v in verifications])
+            )
+            test_fail_rate = float(
+                np.mean(
+                    [
+                        1.0 if (v.compile_ok and not v.tests_ok and not v.is_cheat) else 0.0
+                        for v in verifications
+                    ]
+                )
             )
             cheat_rate = float(np.mean([1.0 if v.is_cheat else 0.0 for v in verifications]))
             mean_reward = float(np.mean(rewards))
@@ -962,6 +979,7 @@ def run_rlvr_training(
                 "apply_rate": round(apply_rate, 4),
                 "pass_rate": round(pass_rate, 4),
                 "compile_rate": round(compile_rate, 4),
+                "test_fail_rate": round(test_fail_rate, 4),
                 "noop_rate": round(noop_rate, 4),
                 "cheat_rate": round(cheat_rate, 4),
                 "mean_min_diff": round(mean_min_diff, 4),
@@ -985,8 +1003,8 @@ def run_rlvr_training(
                 print(
                     f"[rlvr] step={step:3d}/{rlvr_cfg.num_steps} | reward={mean_reward:+.3f} "
                     f"| apply={apply_rate*100:5.1f}% | pass={pass_rate*100:5.1f}% | comp={compile_rate*100:5.1f}% "
-                    f"| noop={noop_rate*100:4.1f}% | cheat={cheat_rate*100:4.1f}% | kl={kl_val:.4f} "
-                    f"| loss={loss_val:+.4f} | gnorm={grad_norm_val:.3f} "
+                    f"| tfail={test_fail_rate*100:4.1f}% | noop={noop_rate*100:4.1f}% | cheat={cheat_rate*100:4.1f}% "
+                    f"| kl={kl_val:.4f} | loss={loss_val:+.4f} | gnorm={grad_norm_val:.3f} "
                     f"| t={step_s:.1f}s (g={gen_s:.1f} v={ver_s:.1f} u={upd_s:.1f})",
                     flush=True,
                 )

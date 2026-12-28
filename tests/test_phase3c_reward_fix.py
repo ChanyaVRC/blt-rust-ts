@@ -2,13 +2,27 @@
 
 from __future__ import annotations
 
+from typing import Any, Sequence
+
+import jax
 import numpy as np
 import pytest
+from flax import nnx
 
+from blt_rust_ts.generate import GenerationResult
+from blt_rust_ts.model.blt import BLTModel
+from blt_rust_ts.model.config import (
+    BLTConfig,
+    GlobalTrunkConfig,
+    HashEmbedConfig,
+    LocalCodecConfig,
+    LoomHyperParams,
+    TrainConfig,
+)
 from blt_rust_ts.repair.hunk import extract_minimal_hunk_patch
 from blt_rust_ts.repair.protocol import RepairTask
 from blt_rust_ts.repair.verifier import verify_hunk_repair_candidate, verify_repair_batch
-from blt_rust_ts.rlvr import compute_group_advantages
+from blt_rust_ts.rlvr import RLVRConfig, compute_group_advantages, run_rlvr_training
 
 
 def _rust_sample_task() -> RepairTask:
@@ -177,3 +191,155 @@ def test_strict_pass_drgrpo_advantages_suppress_test_fail_and_crush_cheat() -> N
     )
     assert adv_zero_pass[0] <= 0.20 + 1e-6
     assert adv_zero_pass[3] < adv_zero_pass[2] < 0.0
+
+
+def _tiny_blt_cfg() -> BLTConfig:
+    return BLTConfig(
+        dtype="fp32",
+        param_dtype="fp32",
+        hash_embed=HashEmbedConfig(
+            d_local=32, ngram_sizes=(3, 4), num_buckets=128, hash_dim=8, dtype="fp32"
+        ),
+        local_codec=LocalCodecConfig(
+            d_local=32,
+            d_global=48,
+            encoder_layers=1,
+            decoder_layers=1,
+            num_heads=4,
+            mlp_dim=64,
+            window_size=32,
+            max_patch_len=8,
+            mtp_horizon=2,
+            dtype="fp32",
+            use_remat=False,
+        ),
+        global_trunk=GlobalTrunkConfig(
+            type="loomformer",
+            d_model=48,
+            num_layers=2,
+            num_heads=4,
+            mlp_dim=64,
+            dtype="fp32",
+            use_remat=False,
+            loom=LoomHyperParams(
+                d_k=8,
+                d_r=16,
+                rope_dim=4,
+                ffn_m_dim=32,
+                last_ffn_x_dim=64,
+            ),
+        ),
+        mtp_weights=(1.0, 0.5),
+    )
+
+
+class _GreedyValScriptedGenerator:
+    """Stub generator returning scripted greedy val responses per evaluation round."""
+
+    def __init__(
+        self,
+        train_responses: list[bytes],
+        val_rounds: list[list[bytes]],
+    ) -> None:
+        self.train_responses = train_responses
+        self.val_rounds = val_rounds
+        self.val_idx = 0
+        self._entropy_batch_fn = None
+
+    def generate_batch(
+        self,
+        params_pure: dict[str, Any],
+        prompts: Sequence[bytes],
+        **kwargs: Any,
+    ) -> list[GenerationResult]:
+        is_greedy = float(kwargs.get("temperature", 0.7)) == 0.0
+        if is_greedy:
+            resps = self.val_rounds[min(self.val_idx, len(self.val_rounds) - 1)]
+            self.val_idx += 1
+        else:
+            resps = self.train_responses
+        out: list[GenerationResult] = []
+        for idx, p in enumerate(prompts):
+            gen = resps[idx % len(resps)]
+            full = p + gen
+            out.append(
+                GenerationResult(
+                    prompt_bytes=p,
+                    generated_bytes=gen,
+                    text=gen.decode("utf-8", errors="replace"),
+                    full_bytes=full,
+                    full_text=full.decode("utf-8", errors="replace"),
+                    stopped_on_eos=True,
+                    num_generated_bytes=len(gen),
+                )
+            )
+        return out
+
+
+def test_val_best_selection_rejects_cheating_checkpoint_even_with_higher_pass() -> None:
+    tiny_cfg = _tiny_blt_cfg()
+    t_cfg = TrainConfig(model=tiny_cfg)
+    model = BLTModel(tiny_cfg, rngs=nnx.Rngs(0))
+    _, params_state, _ = nnx.split(model, nnx.Param, ...)
+    params_pure = nnx.to_pure_dict(params_state)
+    init_tables = [np.array(x, copy=True) for x in jax.tree_util.tree_leaves(params_pure)]
+
+    rs_task = _rust_sample_task()
+    ts_task = _ts_sample_task()
+    rs_good = extract_minimal_hunk_patch(rs_task.buggy_code, rs_task.fixed_code).encode("utf-8")
+    rs_test_fail = b"@L02 s\n-let x\n+let mut x\n@L03 s\n-+= 1\n++= 2\n"
+    ts_fail = b"@L02 s\n-String(n + 1)\n+String(n + 2)\n"
+    ts_cheat = b"@L02 s\n-: number\n+: any\n"
+
+    # Val rounds:
+    #   step 0: [rs_test_fail (0 pass, 1 test_fail, 0 cheat), ts_fail (0 pass, 0 cheat)] -> 0/2 pass, 0 cheat -> BEST
+    #   step 1: [rs_good (1 pass), ts_cheat (cheat!)] -> 1/2 pass (higher!), 1 cheat -> MUST BE REJECTED!
+    #   step 2: [rs_test_fail (0 pass), ts_fail (0 pass)] -> tie with step 0 -> stays at step 0!
+    gen = _GreedyValScriptedGenerator(
+        train_responses=[rs_good, rs_test_fail],
+        val_rounds=[
+            [rs_test_fail, ts_fail],
+            [rs_good, ts_cheat],
+            [rs_test_fail, ts_fail],
+        ],
+    )
+    rlvr_cfg = RLVRConfig(
+        num_steps=2,
+        prompts_per_step=1,
+        group_size=2,
+        ppo_epochs=1,
+        micro_batch_size=2,
+        advantage_mode="drgrpo",
+        length_norm="token",
+        reward_profile="strict_pass",
+        seq_len=256,
+        max_patches=64,
+        max_new_bytes=32,
+        verify_workers=2,
+        run_tests=True,
+        repair_format="hunk",
+        eval_every=1,
+        select_best_on_val=True,
+        seed=11,
+    )
+    res = run_rlvr_training(
+        t_cfg,
+        rlvr_cfg,
+        params_pure,
+        [rs_task],
+        val_tasks=[rs_task, ts_task],
+        generator=gen,  # type: ignore[arg-type]
+    )
+
+    assert len(res["val_curve"]) == 3
+    v0, v1, v2 = res["val_curve"]
+    assert v0["val_cheat_count"] == 0 and v0["val_test_fail_count"] == 1 and v0["is_best"] is True
+    assert v1["val_cheat_count"] == 1 and v1["val_pass_count"] == 1 and v1["is_best"] is False
+    assert v2["val_cheat_count"] == 0 and v2["is_best"] is False
+    assert res["best_val_step"] == 0
+    assert "test_fail_rate" in res["history"][0]
+    assert res["history"][0]["test_fail_rate"] == pytest.approx(0.5)
+    # Returned selected params must match step 0's 0-cheat weights, NOT step 1's cheating weights.
+    selected_leaves = [np.array(x) for x in jax.tree_util.tree_leaves(res["params"])]
+    assert all(np.allclose(a, b) for a, b in zip(init_tables, selected_leaves))
+
