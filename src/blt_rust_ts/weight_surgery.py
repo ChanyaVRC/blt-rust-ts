@@ -5,6 +5,7 @@ Supports pure NumPy/PyTree editing on host fp32 parameter trees:
   - Component-wise LoomFormer interpolation (`component_interpolate` across
     `hash_embed`, `local_encoder`, `global_trunk`, `local_decoder`)
   - Multi-model Task Arithmetic (`task_arithmetic_merge`)
+  - Orthogonal-projection (DESA / Gram-Schmidt) Task Merge (`orthogonal_task_merge`)
   - TIES-Merging (`ties_merge`: magnitude trim + majority sign election + disjoint mean)
   - SVD low-rank delta denoising (`svd_denoise_delta` on 2D+ tensors, exact 1D preservation)
   - Anti-cheat direction subtraction (`subtract_cheat_direction`)
@@ -93,6 +94,52 @@ def task_arithmetic_merge(
         return acc.astype(np.float32)
 
     return jax.tree_util.tree_map(_merge_leaf, base, *models)
+
+
+def orthogonal_task_merge(
+    base: dict[str, Any],
+    models: Sequence[dict[str, Any]],
+    weights: Sequence[float],
+    *,
+    eps: float = 1e-12,
+) -> dict[str, Any]:
+    """DESA / Gram-Schmidt orthogonal-projection merge to suppress task-vector interference.
+
+    Keeps the first task delta `models[0] - base` intact and projects each subsequent delta
+    orthogonal to all preceding active deltas (independently per leading layer slice on 3D+
+    stacked scan tensors).
+    """
+    if len(models) != len(weights):
+        raise ValueError("models and weights must have identical length")
+    ws = [float(w) for w in weights]
+
+    def _orth_leaf(b: Any, *ms: Any) -> np.ndarray:
+        b32 = _to_f32(b)
+        if not ms:
+            return b32.copy()
+        orig_shape = b32.shape
+        n_slices = orig_shape[0] if b32.ndim >= 3 else 1
+        b_2d = b32.reshape(n_slices, -1)
+        ms_2d = [_to_f32(m).reshape(n_slices, -1) for m in ms]
+        out_2d = b_2d.copy()
+
+        for s in range(n_slices):
+            b_row = b_2d[s]
+            acc_row = out_2d[s]
+            basis: list[np.ndarray] = []
+            for w, m_2d in zip(ws, ms_2d):
+                if w == 0.0:
+                    continue
+                v = (m_2d[s] - b_row).astype(np.float64)
+                for u in basis:
+                    v -= float(np.dot(v, u)) * u
+                norm = float(np.linalg.norm(v))
+                if norm > eps:
+                    acc_row += (w * v).astype(np.float32)
+                    basis.append(v / norm)
+        return out_2d.reshape(orig_shape).astype(np.float32)
+
+    return jax.tree_util.tree_map(_orth_leaf, base, *models)
 
 
 def ties_merge(

@@ -8,6 +8,7 @@ from blt_rust_ts.weight_surgery import (
     classify_blt_component,
     component_interpolate,
     linear_interpolate,
+    orthogonal_task_merge,
     select_best_weight_surgery,
     subtract_cheat_direction,
     svd_denoise_delta,
@@ -131,3 +132,39 @@ def test_select_best_weight_surgery_strict_zero_cheat_val_guard() -> None:
     )
     assert decision_none["adopted"] is False
     assert decision_none["selected_name"] is None
+
+
+def test_orthogonal_task_merge_eliminates_interference_and_handles_scan_layers() -> None:
+    import pytest
+
+    base = {"v": np.zeros((3,), dtype=np.float32)}
+    m1 = {"v": np.array([1.0, 0.0, 0.0], dtype=np.float32)}
+    m2 = {"v": np.array([1.0, 1.0, 0.0], dtype=np.float32)}
+    m3 = {"v": np.array([1.0, 1.0, 2.0], dtype=np.float32)}
+    # Orthogonal residuals: [1,0,0], [0,1,0], [0,0,2] -> weighted sum = [0.8, 0.5, 0.5]
+    merged = orthogonal_task_merge(base, [m1, m2, m3], [0.8, 0.5, 0.25])
+    assert np.allclose(merged["v"], [0.8, 0.5, 0.5], atol=1e-6)
+
+    # Anti-parallel secondary delta must NOT cancel out the primary delta.
+    anti = {"v": np.array([-4.0, 0.0, 0.0], dtype=np.float32)}
+    no_cancel = orthogonal_task_merge(base, [m1, anti], [1.0, 1.0])
+    assert np.allclose(no_cancel["v"], [1.0, 0.0, 0.0], atol=1e-6)
+
+    # 3D stacked scan_layers [L, M, N]: each leading layer slice orthogonalizes independently.
+    base_3d = {"scan": np.zeros((2, 1, 2), dtype=np.float32)}
+    s1 = {"scan": np.array([[[1.0, 0.0]], [[0.0, 1.0]]], dtype=np.float32)}
+    s2 = {"scan": np.array([[[3.0, 1.0]], [[2.0, 5.0]]], dtype=np.float32)}
+    merged_3d = orthogonal_task_merge(base_3d, [s1, s2], [1.0, 1.0])
+    # Layer 0 keeps [1,0] + orth([3,1])=[0,1] -> [1,1]; Layer 1 keeps [0,1] + orth([2,5])=[2,0] -> [2,1].
+    assert np.allclose(merged_3d["scan"], [[[1.0, 1.0]], [[2.0, 1.0]]], atol=1e-6)
+
+    # Zero primary delta stays finite and passes secondary through cleanly.
+    zero_primary = orthogonal_task_merge(base, [base, m2], [1.0, 0.5])
+    assert verify_params_finite(zero_primary) == 0
+    assert np.allclose(zero_primary["v"], [0.5, 0.5, 0.0], atol=1e-6)
+
+    # Empty models returns base; mismatched lengths raises ValueError.
+    unchanged = orthogonal_task_merge(base, [], [])
+    assert np.allclose(unchanged["v"], base["v"])
+    with pytest.raises(ValueError):
+        orthogonal_task_merge(base, [m1], [1.0, 2.0])
