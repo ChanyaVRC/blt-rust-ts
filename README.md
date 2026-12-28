@@ -115,11 +115,16 @@ Run local single-file Rust (`.rs`) and TypeScript (`.ts`) automatic code repair 
 
 ```bash
 # Dry-run preview (default): diagnoses with rustc/tsc, generates Hunk Diff, verifies 0-cheat + re-compile
+# On Windows, --backend auto delegates generation to WSL2 RTX GPU if F:/cache/blt-rust-ts/wsl-gpu-venv exists (else CPU)
 blt-repair path/to/file.rs
-python -m blt_rust_ts.cli_repair path/to/file.ts --preset surgery
+python -m blt_rust_ts.cli_repair path/to/file.ts --preset surgery --backend wsl-gpu
 
-# Best-of-4 Verifier-Rerank (1 greedy + 3 sampled candidates) and atomic write with .bak backup
-blt-repair path/to/file.rs --preset rft-r2 --k 4 --apply --backup
+# Force CPU or disable persistent JAX compilation cache
+blt-repair path/to/file.rs --backend cpu --cache-dir F:/cache/blt-rust-ts/jax-cache
+blt-repair path/to/file.rs --backend cpu --no-cache
+
+# Best-of-4 Verifier-Rerank (1 greedy + 3 sampled candidates in parallel on GPU) and atomic write with .bak backup
+blt-repair path/to/file.rs --preset rft-r2 --backend wsl-gpu --k 4 --apply --backup
 
 # Machine-readable JSON output or custom compiler command ('{file}' is replaced with checked temp copy)
 blt-repair path/to/file.ts --json --check-cmd "tsc --noEmit --strict {file}"
@@ -134,8 +139,11 @@ blt-repair path/to/file.ts --json --check-cmd "tsc --noEmit --strict {file}"
 | `ortho` | `phase4b_500m_surgery/blt_500m_phase4b_ortho_r2_r1_p3c_rloo_weights.npz` | Existing64 `apply@1 79.7%`, best Val BPB (`0.3476`) |
 
 - Arbitrary weights and configs are also supported via `--weights`, `--entropy-weights`, and `--config` (defaults to `configs/main_500m.yaml` and `phase0/entropy_30m_weights.npz`).
-- **Safety**: `--dry-run` is the default; `--apply` atomically replaces the file **only** when a candidate applies cleanly, compiles with zero errors, and passes all anti-cheat checks (no `todo!()`, `#[allow(...)]`, `any`, `@ts-ignore`, or destructive deletion). Files that already compile exit `0` immediately (`~0.08s`) without loading 500M weights.
-- **Measured Local CPU Throughput** (Windows 11, JAX `0.12.1` CPU `bf16`): weight load `4.6–6.2s`, first-run XLA JIT `16.5–18.4s`, generation **`1.17 B/s`** at compact `seq_len=512` (`57B` TS fix in `48.6s`) and **`0.58–0.84 B/s`** at `seq_len=1024` (`31B` Rust fix in `36.8–53.6s`).
+- **Safety & On-Demand GPU Execution**: `--dry-run` is the default; `--apply` atomically replaces the file **only** when a candidate applies cleanly, compiles with zero errors, and passes all anti-cheat checks (no `todo!()`, `#[allow(...)]`, `any`, `@ts-ignore`, or destructive deletion). Files that already compile exit `0` immediately (`~0.08s`) without loading weights or spawning WSL2. `--backend wsl-gpu` runs a single-shot WSL2 CUDA worker (`XLA_PYTHON_CLIENT_PREALLOCATE=false`) that exits immediately after emitting candidates, leaving `0` resident GPU processes/VRAM.
+- **Persistent Compilation Cache & Inference Speedups**: Persistent XLA/JAX cache (`F:/cache/blt-rust-ts/jax-cache` / `/mnt/f/cache/blt-rust-ts/jax-cache`, controllable via `--cache-dir` / `--no-cache` / `BLT_JAX_CACHE_DIR`), intra-patch GlobalTrunk caching (exact causal reuse of completed patch latents), Horizon-0 single-position LM head, zero-alloc `nnx.eval_shape` graphdef init, and dynamic shape buckets (`256/384/512/768/1024/...`).
+- **Measured Local Throughput (500M LoomFormer + 30M Entropy, `bf16`, JAX `0.12.1`)**:
+  - **Windows CPU (Warm Cache + Optimized)**: JIT **`0.79–1.13s`** (down from `16.5–18.4s`), generation **`2.16 B/s`** at `512/256` (`normalize_tag.ts`, `1.84×`) and **`1.07 B/s`** at `768/384` (`rate_quota.rs`, `1.85×`).
+  - **WSL2 RTX 3090 Ti GPU (`--backend wsl-gpu`, Warm Cache)**: JIT **`0.67–1.15s`**, generation **`22.5–56.7 B/s`** (`k=1`: `0.81–1.38s` for `31–57B`; `k=4` parallel batch: `2.20–2.94s` for `110–142B`, **`39–66×`** faster generation vs Phase 5 CPU), Peak VRAM **`2.3–2.7 GiB`**, post-exit residual GPU processes **`0`**. Full 64-task Existing64 batch (`bs=4`, `1024/512`) completes in **`45.84s`** (`83.8 tasks/min`, `0` cloud cost).
 
 ## Local Python/JAX Setup & Tests
 
