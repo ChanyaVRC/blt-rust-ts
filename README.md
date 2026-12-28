@@ -109,6 +109,34 @@ python -m blt_rust_ts.train \
   --resume latest
 ```
 
+## Local Auto-Repair CLI (`blt-repair`)
+
+Run local single-file Rust (`.rs`) and TypeScript (`.ts`) automatic code repair using the trained 500M BLT-RustTS LoomFormer + 30M ByteEntropyModel weights (zero cloud cost, dry-run by default):
+
+```bash
+# Dry-run preview (default): diagnoses with rustc/tsc, generates Hunk Diff, verifies 0-cheat + re-compile
+blt-repair path/to/file.rs
+python -m blt_rust_ts.cli_repair path/to/file.ts --preset surgery
+
+# Best-of-4 Verifier-Rerank (1 greedy + 3 sampled candidates) and atomic write with .bak backup
+blt-repair path/to/file.rs --preset rft-r2 --k 4 --apply --backup
+
+# Machine-readable JSON output or custom compiler command ('{file}' is replaced with checked temp copy)
+blt-repair path/to/file.ts --json --check-cmd "tsc --noEmit --strict {file}"
+```
+
+### Presets (`--preset`, auto-discovered under `BLT_DATA_ROOT` / `F:/source/blt-rust-ts/data`)
+
+| Preset | Weights | Held-out Highlights (0-cheat) |
+|---|---|---|
+| `rft-r2` *(default)* | `phase4_500m_rft/blt_500m_phase4_rft_weights.npz` | Existing64 `pass@1 48.4%` / `pass@4 54.7%`, Rust `53.1%` |
+| `surgery` | `phase4b_500m_surgery/blt_500m_phase4b_ta_r2_p3c_rloo_weights.npz` | Hard64 `pass@1 42.2%`, highest mean reward on both benches |
+| `ortho` | `phase4b_500m_surgery/blt_500m_phase4b_ortho_r2_r1_p3c_rloo_weights.npz` | Existing64 `apply@1 79.7%`, best Val BPB (`0.3476`) |
+
+- Arbitrary weights and configs are also supported via `--weights`, `--entropy-weights`, and `--config` (defaults to `configs/main_500m.yaml` and `phase0/entropy_30m_weights.npz`).
+- **Safety**: `--dry-run` is the default; `--apply` atomically replaces the file **only** when a candidate applies cleanly, compiles with zero errors, and passes all anti-cheat checks (no `todo!()`, `#[allow(...)]`, `any`, `@ts-ignore`, or destructive deletion). Files that already compile exit `0` immediately (`~0.08s`) without loading 500M weights.
+- **Measured Local CPU Throughput** (Windows 11, JAX `0.12.1` CPU `bf16`): weight load `4.6–6.2s`, first-run XLA JIT `16.5–18.4s`, generation **`1.17 B/s`** at compact `seq_len=512` (`57B` TS fix in `48.6s`) and **`0.58–0.84 B/s`** at `seq_len=1024` (`31B` Rust fix in `36.8–53.6s`).
+
 ## Local Python/JAX Setup & Tests
 
 ```bash
