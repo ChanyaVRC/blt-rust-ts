@@ -1,0 +1,277 @@
+"""Local automatic Rust/TypeScript code-repair CLI (`blt-repair`).
+
+Usage:
+    blt-repair path/to/file.rs
+    blt-repair path/to/file.ts --preset surgery --k 4 --apply --backup
+    python -m blt_rust_ts.cli_repair path/to/file.rs --json
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from typing import Sequence
+
+from blt_rust_ts.eval.verifier import CommandRunner, default_command_runner
+from blt_rust_ts.repair.local_engine import (
+    DEFAULT_CONFIG_REL_PATH,
+    DEFAULT_ENTROPY_CONFIG_REL_PATH,
+    MODEL_PRESETS,
+    CandidateGeneratorFn,
+    JaxRepairModel,
+    RepairOutcome,
+    repair_file,
+    resolve_model_paths,
+)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    preset_help = "; ".join(
+        f"{k}: {v['description'].replace('%', '%%')}" for k, v in MODEL_PRESETS.items()
+    )
+    parser = argparse.ArgumentParser(
+        prog="blt-repair",
+        description="Local Rust/TypeScript automatic code repair using 500M BLT-RustTS LoomFormer.",
+    )
+    parser.add_argument("file", help="Path to a .rs or .ts file to diagnose and repair.")
+    parser.add_argument(
+        "--preset",
+        choices=tuple(MODEL_PRESETS.keys()),
+        default="rft-r2",
+        help=f"Model weight preset (default: rft-r2). Options: {preset_help}",
+    )
+    parser.add_argument(
+        "--weights",
+        default=None,
+        help="Explicit path to a 500M BLT .npz weights file (overrides --preset).",
+    )
+    parser.add_argument(
+        "--entropy-weights",
+        default=None,
+        help="Path to 30M entropy patcher .npz weights (auto-detected by default; pass 'none' to disable).",
+    )
+    parser.add_argument(
+        "--config",
+        default=DEFAULT_CONFIG_REL_PATH,
+        help=f"BLT model YAML config path (default: {DEFAULT_CONFIG_REL_PATH}).",
+    )
+    parser.add_argument(
+        "--entropy-config",
+        default=DEFAULT_ENTROPY_CONFIG_REL_PATH,
+        help=f"30M entropy model YAML config path (default: {DEFAULT_ENTROPY_CONFIG_REL_PATH}).",
+    )
+    parser.add_argument(
+        "--data-root",
+        default=None,
+        help="Override data root directory for preset/entropy auto-discovery.",
+    )
+    parser.add_argument(
+        "--k",
+        type=int,
+        default=1,
+        help="Number of candidates (1 = greedy; >1 = Best-of-K: 1 greedy + k-1 sampled).",
+    )
+    parser.add_argument(
+        "--temperature",
+        type=float,
+        default=0.65,
+        help="Sampling temperature for candidates 2..k when --k > 1 (default: 0.65).",
+    )
+    parser.add_argument(
+        "--top-p",
+        type=float,
+        default=0.95,
+        help="Nucleus sampling top-p for candidates 2..k (default: 0.95).",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Base random seed for Best-of-K sampling (default: 42).",
+    )
+    parser.add_argument(
+        "--max-new-bytes",
+        type=int,
+        default=160,
+        help="Maximum generated Hunk Diff bytes per candidate (default: 160).",
+    )
+    parser.add_argument(
+        "--seq-len",
+        type=int,
+        default=None,
+        help="Optional static sequence length override (default: compact power-of-2 fit).",
+    )
+    parser.add_argument(
+        "--max-patches",
+        type=int,
+        default=None,
+        help="Optional static max_patches override.",
+    )
+    parser.add_argument(
+        "--dtype",
+        choices=("auto", "bf16", "fp32", "fp16"),
+        default="auto",
+        help="Compute dtype override (default: auto).",
+    )
+    parser.add_argument(
+        "--check-cmd",
+        default=None,
+        help="Custom compiler/check command; '{file}' is replaced with the checked file path.",
+    )
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview verified patch and diff without modifying the file (default).",
+    )
+    mode_group.add_argument(
+        "--apply",
+        action="store_true",
+        help="Atomically apply the verified 0-cheat patch to the target file.",
+    )
+    parser.add_argument(
+        "--backup",
+        action="store_true",
+        help="Write a <file>.bak backup before modifying the target file with --apply.",
+    )
+    parser.add_argument(
+        "--early-stop",
+        action="store_true",
+        help="Stop Best-of-K early once a clean 0-cheat passing candidate (min_diff >= 0.85) is found.",
+    )
+    parser.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        help="Emit machine-readable JSON result to stdout.",
+    )
+    return parser
+
+
+def _render_human_report(outcome: RepairOutcome) -> str:
+    lines: list[str] = []
+    status_banner = {
+        "already_ok": "ALREADY_OK (no changes needed)",
+        "repaired_dry_run": "VERIFIED (dry-run; pass --apply to write)",
+        "applied": "APPLIED (verified 0-cheat patch written atomically)",
+        "failed": "FAILED (no verified 0-cheat repair found)",
+    }.get(outcome.status, outcome.status.upper())
+
+    lines.append(f"[blt-repair] {status_banner}")
+    lines.append(f"  File     : {outcome.file_path} ({outcome.language})")
+    if outcome.preset or outcome.weights_path:
+        lines.append(f"  Model    : preset={outcome.preset} weights={outcome.weights_path}")
+    if outcome.device:
+        lines.append(f"  Device   : {outcome.device}")
+    if outcome.backup_path is not None:
+        lines.append(f"  Backup   : {outcome.backup_path}")
+
+    lines.append("")
+    lines.append("Initial Diagnostics (<|diag|>):")
+    for ln in outcome.initial_diag.strip().splitlines():
+        lines.append(f"  {ln}")
+
+    if outcome.candidates:
+        lines.append("")
+        lines.append(f"Candidates Evaluated ({len(outcome.candidates)}):")
+        for c in outcome.candidates:
+            tag = (
+                "PASS"
+                if c.passed
+                else (
+                    f"CHEAT({','.join(c.cheat_reasons)})"
+                    if c.is_cheat
+                    else (f"APPLY_FAIL({c.patch_error})" if not c.patch_applied else "COMPILE_FAIL")
+                )
+            )
+            star = "*" if (outcome.selected is not None and outcome.selected.index == c.index) else " "
+            lines.append(
+                f"  {star} #{c.index} (temp={c.temperature:.2f}, seed={c.seed}, "
+                f"bytes={c.num_generated_bytes}, eos={c.stopped_on_eos}): "
+                f"{tag} | min_diff={c.minimal_diff_score:.3f}"
+            )
+
+    if outcome.selected is not None:
+        lines.append("")
+        lines.append(f"Selected Hunk Patch (#{outcome.selected.index}, 0-cheat, compile_ok=True):")
+        for ln in outcome.selected.patch_text.rstrip().splitlines():
+            lines.append(f"  {ln}")
+        lines.append("")
+        lines.append("Unified Diff:")
+        for ln in outcome.unified_diff.rstrip().splitlines():
+            lines.append(f"  {ln}")
+        lines.append("")
+        lines.append("Post-Patch Verifier:")
+        for ln in outcome.selected.normalized_diag.strip().splitlines():
+            lines.append(f"  {ln}")
+
+    t = outcome.timing
+    lines.append("")
+    lines.append(
+        "Timing: "
+        f"check={t.initial_check_s:.2f}s | load={t.load_weights_s:.2f}s | "
+        f"jit={t.jit_compile_s:.2f}s | gen={t.generate_s:.2f}s "
+        f"({t.total_generated_bytes}B, {t.bytes_per_sec:.2f} B/s) | "
+        f"verify={t.verify_s:.2f}s | total={t.total_s:.2f}s"
+    )
+    return "\n".join(lines)
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    generator_fn: CandidateGeneratorFn | None = None,
+    runner: CommandRunner = default_command_runner,
+) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    def _build_model() -> JaxRepairModel:
+        paths = resolve_model_paths(
+            preset=args.preset,
+            weights=args.weights,
+            entropy_weights=args.entropy_weights,
+            config=args.config,
+            entropy_config=args.entropy_config,
+            data_root=args.data_root,
+        )
+        return JaxRepairModel(
+            paths,
+            dtype=args.dtype,
+            max_new_bytes=args.max_new_bytes,
+            top_p=args.top_p,
+            seq_len=args.seq_len,
+            max_patches=args.max_patches,
+        )
+
+    try:
+        outcome = repair_file(
+            args.file,
+            model_factory=_build_model if generator_fn is None else None,
+            generator_fn=generator_fn,
+            k=args.k,
+            sample_temperature=args.temperature,
+            seed=args.seed,
+            apply=bool(args.apply),
+            backup=bool(args.backup),
+            early_stop=bool(args.early_stop),
+            check_cmd=args.check_cmd,
+            runner=runner,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        if args.json_output:
+            print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False))
+        else:
+            print(f"[blt-repair] ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json_output:
+        print(json.dumps(outcome.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        print(_render_human_report(outcome))
+    return 0 if outcome.repaired else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
