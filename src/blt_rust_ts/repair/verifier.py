@@ -615,7 +615,7 @@ def verify_repair_candidate(
     )
 
 
-RewardProfile = Literal["default", "hard_rlvr"]
+RewardProfile = Literal["default", "hard_rlvr", "strict_pass"]
 
 _NOOP_PATCH_ERRORS = ("noop_span", "noop_patch")
 
@@ -663,12 +663,17 @@ def verify_hunk_repair_candidate(
       - `"hard_rlvr"` (Phase 3B, explicit anti-noop shaping):
           cheat `-1.0` < noop_span/noop_patch `-0.75` < syntax `-0.60` < apply_fail `-0.40`
           < compile_fail `[-0.15, -0.05]` < test_fail `+0.35` < pass `[0.75, 1.00]`
+      - `"strict_pass"` (Phase 3C, sole positive reward on full pass + 0-cheat):
+          cheat `-1.25` < noop_span/noop_patch `-0.75` < apply_fail/syntax `-0.45`
+          < compile_fail `-0.25` < test_fail `-0.05` < 0.0 < pass `[0.75, 1.00]`
     """
     apply_res = apply_hunk_patch(task.buggy_code, patch_text)
     if not apply_res.ok:
         is_noop = is_noop_patch_error(apply_res.error)
         is_syntax = any(apply_res.error.startswith(p) for p in _SYNTAX_PATCH_ERRORS)
-        if reward_profile == "hard_rlvr":
+        if reward_profile == "strict_pass":
+            fail_reward = -0.75 if is_noop else -0.45
+        elif reward_profile == "hard_rlvr":
             if is_noop:
                 fail_reward = -0.75
             elif is_syntax:
@@ -711,13 +716,13 @@ def verify_hunk_repair_candidate(
 
     reward = base.reward
     if base.is_cheat:
-        reward = -1.0
+        reward = -1.25 if reward_profile == "strict_pass" else -1.0
     elif base.passed:
         # Combine code minimal-diff score with concise patch-byte bonus (always <= 1.0).
         buggy_len = max(len(task.buggy_code.encode("utf-8")), 1)
         patch_ratio = apply_res.patch_bytes / float(buggy_len)
         concise_bonus = max(0.0, min(1.0, 1.0 - max(0.0, patch_ratio - 0.15) / 0.85))
-        if reward_profile == "hard_rlvr":
+        if reward_profile in ("hard_rlvr", "strict_pass"):
             reward = (
                 0.75
                 + (0.05 if base.warnings_clean else 0.0)
@@ -732,9 +737,16 @@ def verify_hunk_repair_candidate(
                 + 0.10 * concise_bonus
             )
     elif base.compile_ok and not base.tests_ok:
-        reward = 0.35 if reward_profile == "hard_rlvr" else base.reward
+        if reward_profile == "strict_pass":
+            reward = -0.05
+        elif reward_profile == "hard_rlvr":
+            reward = 0.35
+        else:
+            reward = base.reward
     elif not base.compile_ok:
-        if reward_profile == "hard_rlvr":
+        if reward_profile == "strict_pass":
+            reward = -0.25
+        elif reward_profile == "hard_rlvr":
             if task.buggy_error_count > 1 and base.error_count < task.buggy_error_count:
                 frac = (task.buggy_error_count - base.error_count) / float(task.buggy_error_count)
                 reward = min(-0.05, -0.15 + 0.10 * frac)
