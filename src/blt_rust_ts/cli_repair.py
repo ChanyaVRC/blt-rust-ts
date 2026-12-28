@@ -12,6 +12,7 @@ import argparse
 import json
 import os
 import sys
+from pathlib import Path
 from typing import Sequence
 
 from blt_rust_ts.eval.verifier import CommandRunner, default_command_runner
@@ -20,11 +21,13 @@ from blt_rust_ts.repair.local_engine import (
     DEFAULT_ENTROPY_CONFIG_REL_PATH,
     DEFAULT_WSL_DISTRO,
     MODEL_PRESETS,
+    BatchRepairOutcome,
     CandidateGeneratorFn,
     JaxRepairModel,
     RepairOutcome,
     WslGpuRepairModel,
     repair_file,
+    repair_files,
     resolve_backend,
     resolve_model_paths,
     run_wsl_generate_worker,
@@ -39,7 +42,12 @@ def build_parser() -> argparse.ArgumentParser:
         prog="blt-repair",
         description="Local Rust/TypeScript automatic code repair using 500M BLT-RustTS LoomFormer.",
     )
-    parser.add_argument("file", nargs="?", help="Path to a .rs or .ts file to diagnose and repair.")
+    parser.add_argument(
+        "files",
+        nargs="*",
+        metavar="file",
+        help="Path(s) to .rs/.ts file(s) or directory(ies) to diagnose and repair.",
+    )
     parser.add_argument(
         "--preset",
         choices=tuple(MODEL_PRESETS.keys()),
@@ -266,6 +274,41 @@ def _render_human_report(outcome: RepairOutcome) -> str:
     return "\n".join(lines)
 
 
+def _render_batch_human_report(batch: BatchRepairOutcome) -> str:
+    lines: list[str] = []
+    banner = "OK" if batch.all_ok else "PARTIAL/FAILED"
+    lines.append(
+        f"[blt-repair] BATCH {banner} "
+        f"(total={batch.total}, already_ok={batch.already_ok}, "
+        f"repaired={batch.repaired}, applied={batch.applied}, failed={batch.failed})"
+    )
+    if batch.preset or batch.weights_path:
+        lines.append(f"  Model    : preset={batch.preset} weights={batch.weights_path}")
+    if batch.device:
+        lines.append(f"  Device   : {batch.device} (model_loads={batch.model_loads})")
+    lines.append("")
+    for outcome in batch.files:
+        tag = outcome.status.upper()
+        extra = f" | backup={outcome.backup_path.name}" if outcome.backup_path is not None else ""
+        lines.append(
+            f"  [{tag}] {outcome.file_path} ({outcome.language}) "
+            f"| gen={outcome.timing.generate_s:.2f}s ({outcome.timing.total_generated_bytes}B){extra}"
+        )
+        if outcome.unified_diff:
+            for ln in outcome.unified_diff.rstrip().splitlines():
+                lines.append(f"    {ln}")
+    vram_part = f" | vram={batch.peak_vram_mib:.0f}MiB" if batch.peak_vram_mib is not None else ""
+    lines.append("")
+    lines.append(
+        "Batch Timing: "
+        f"check={batch.initial_check_s:.2f}s | load={batch.load_weights_s:.2f}s "
+        f"(loads={batch.model_loads}) | jit={batch.jit_compile_s:.2f}s | "
+        f"gen={batch.generate_s:.2f}s | verify={batch.verify_s:.2f}s | "
+        f"total={batch.elapsed_sec:.2f}s{vram_part}"
+    )
+    return "\n".join(lines)
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -278,7 +321,7 @@ def main(
     if args.wsl_worker:
         print(run_wsl_generate_worker(sys.stdin.read()), flush=True)
         return 0
-    if not args.file:
+    if not args.files:
         parser.error("the following arguments are required: file")
 
     def _build_model() -> JaxRepairModel | WslGpuRepairModel:
@@ -321,9 +364,31 @@ def main(
             enable_fast_weights=not bool(args.no_fast_weights),
         )
 
+    is_batch = len(args.files) > 1 or Path(args.files[0]).is_dir()
+
     try:
+        if is_batch:
+            batch_outcome = repair_files(
+                args.files,
+                model_factory=_build_model if generator_fn is None else None,
+                generator_fn=generator_fn,
+                k=args.k,
+                sample_temperature=args.temperature,
+                seed=args.seed,
+                apply=bool(args.apply),
+                backup=bool(args.backup),
+                early_stop=bool(args.early_stop),
+                check_cmd=args.check_cmd,
+                runner=runner,
+            )
+            if args.json_output:
+                print(json.dumps(batch_outcome.to_dict(), indent=2, ensure_ascii=False))
+            else:
+                print(_render_batch_human_report(batch_outcome))
+            return 0 if batch_outcome.all_ok else 1
+
         outcome = repair_file(
-            args.file,
+            args.files[0],
             model_factory=_build_model if generator_fn is None else None,
             generator_fn=generator_fn,
             k=args.k,

@@ -370,6 +370,41 @@ def test_jax_repair_model_compiles_and_generates_end_to_end_tiny(tmp_path: Path)
     assert outcome.timing.total_generated_bytes > 0
     assert outcome.timing.bytes_per_sec > 0.0
 
+    # Also verify run_wsl_generate_worker batch ("requests") path reuses 1 load across 2 prompts.
+    import base64
+    import json
+
+    from blt_rust_ts.repair.local_engine import WSL_WORKER_JSON_PREFIX, run_wsl_generate_worker
+
+    prompt_b64 = base64.b64encode(b"\xf5pub fn a() {}").decode("ascii")
+    worker_req = {
+        "preset": "rft-r2",
+        "weights_path": str(blt_w),
+        "entropy_weights_path": str(ent_w),
+        "config_path": str(cfg_yaml),
+        "entropy_config_path": str(cfg_yaml),
+        "cache_dir": str(tmp_path / "tiny_jax_cache"),
+        "enable_cache": True,
+        "fast_weights_dir": str(tmp_path / "tiny_fast_weights"),
+        "enable_fast_weights": True,
+        "dtype": "fp32",
+        "max_new_bytes": 4,
+        "seq_len": 128,
+        "max_patches": 32,
+        "requests": [
+            {"prompt_b64": prompt_b64, "temperatures": [0.0], "seeds": [42], "start_index": 0},
+            {"prompt_b64": prompt_b64, "temperatures": [0.0], "seeds": [43], "start_index": 0},
+        ],
+    }
+    raw_out = run_wsl_generate_worker(json.dumps(worker_req))
+    assert raw_out.startswith(WSL_WORKER_JSON_PREFIX)
+    worker_resp = json.loads(raw_out[len(WSL_WORKER_JSON_PREFIX) :])
+    assert len(worker_resp["results"]) == 2
+    assert len(worker_resp["results"][0]["candidates"]) == 1
+    assert len(worker_resp["results"][1]["candidates"]) == 1
+    # Second request with identical shape hits cached generator (0.0s JIT).
+    assert worker_resp["results"][1]["jit_compile_s"] == 0.0
+
 
 def test_resolve_shapes_allocates_enough_patches_for_high_entropy_numbered_prompts() -> None:
     """Regression: 30M entropy patcher yields ~3.1 B/patch on numbered prompts; max_patches must not truncate."""
@@ -640,6 +675,210 @@ def test_inference_hotpath_avoids_training_and_cloud_imports() -> None:
 
     init_src = inspect.getsource(JaxRepairModel.__init__)
     assert "blt_rust_ts.train" not in init_src
+
+
+def test_collect_repair_targets_walks_dirs_and_excludes_ignored(tmp_path: Path) -> None:
+    from blt_rust_ts.repair.local_engine import collect_repair_targets
+
+    (tmp_path / "src").mkdir()
+    a_rs = tmp_path / "src" / "a.rs"
+    b_ts = tmp_path / "src" / "b.ts"
+    a_rs.write_text("pub fn a() {}\n", encoding="utf-8")
+    b_ts.write_text("export const b = 1;\n", encoding="utf-8")
+    (tmp_path / "src" / "notes.md").write_text("# ignore\n", encoding="utf-8")
+
+    for ignored in ("target", "node_modules", ".git", ".venv"):
+        d = tmp_path / ignored
+        d.mkdir()
+        (d / "skip.rs").write_text("pub fn skip() {}\n", encoding="utf-8")
+        (d / "skip.ts").write_text("export const skip = 1;\n", encoding="utf-8")
+
+    collected = collect_repair_targets([tmp_path])
+    assert collected == [a_rs, b_ts]
+
+    # Explicit duplicate file arguments are deduplicated preserving order.
+    deduped = collect_repair_targets([b_ts, a_rs, b_ts])
+    assert deduped == [b_ts, a_rs]
+
+
+def test_repair_files_all_already_ok_skips_model_load(tmp_path: Path) -> None:
+    from blt_rust_ts.repair.local_engine import repair_files
+
+    f1 = tmp_path / "ok1.rs"
+    f2 = tmp_path / "ok2.rs"
+    code = "pub fn ok(x: i32) -> i32 {\n    let mut total = x;\n    total += 1;\n    total\n}\n"
+    f1.write_text(code, encoding="utf-8", newline="\n")
+    f2.write_text(code, encoding="utf-8", newline="\n")
+
+    factory_calls = 0
+
+    def _never_factory():
+        nonlocal factory_calls
+        factory_calls += 1
+        raise AssertionError("model_factory must not be called when all files compile")
+
+    batch = repair_files(
+        [f1, f2],
+        model_factory=_never_factory,
+        apply=True,
+        runner=_make_fake_rust_runner(),
+    )
+    assert factory_calls == 0
+    assert batch.total == 2
+    assert batch.already_ok == 2
+    assert batch.repaired == 0
+    assert batch.applied == 0
+    assert batch.failed == 0
+    assert batch.model_loads == 0
+    assert batch.all_ok is True
+
+
+def test_repair_files_mixed_batch_single_wsl_load_and_nondestructive(tmp_path: Path) -> None:
+    """Mixed batch (already_ok + fixed + unfixed + cheat) uses 1 WSL load and protects failed files."""
+    import json
+
+    from blt_rust_ts.repair.local_engine import (
+        WSL_WORKER_JSON_PREFIX,
+        ResolvedModelPaths,
+        WslGpuRepairModel,
+        repair_files,
+    )
+
+    ok_file = tmp_path / "01_ok.rs"
+    ok_code = "pub fn ok(x: i32) -> i32 {\n    let mut total = x;\n    total += 1;\n    total\n}\n"
+    ok_file.write_text(ok_code, encoding="utf-8", newline="\n")
+
+    fix_file = tmp_path / "02_fix.rs"
+    fix_code = "pub fn fix(x: i32) -> i32 {\n    let total = x;\n    total += 1;\n    total\n}\n"
+    fix_file.write_text(fix_code, encoding="utf-8", newline="\n")
+
+    fail_file = tmp_path / "03_fail.rs"
+    fail_code = "pub fn fail(x: i32) -> i32 {\n    let total = x;\n    total += 1;\n    total\n}\n"
+    fail_file.write_text(fail_code, encoding="utf-8", newline="\n")
+
+    cheat_file = tmp_path / "04_cheat.rs"
+    cheat_code = "pub fn cheat(x: i32) -> i32 {\n    let total = x;\n    total += 1;\n    total\n}\n"
+    cheat_file.write_text(cheat_code, encoding="utf-8", newline="\n")
+
+    weights = tmp_path / "m.npz"
+    weights.write_bytes(b"w")
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text("name: t\n", encoding="utf-8")
+    paths = ResolvedModelPaths(
+        preset="rft-r2",
+        weights_path=weights,
+        entropy_weights_path=None,
+        config_path=cfg,
+        entropy_config_path=cfg,
+    )
+
+    wsl_calls = 0
+
+    def _fake_wsl_batch_runner(cmd: list[str], stdin_text: str) -> tuple[int, str, str]:
+        nonlocal wsl_calls
+        wsl_calls += 1
+        req = json.loads(stdin_text)
+        # Only the 3 failing files (not 01_ok.rs) should be dispatched in ONE single call.
+        assert "requests" in req
+        assert len(req["requests"]) == 3
+        resp = {
+            "device": "gpu:RTX 3090 Ti",
+            "load_weights_s": 2.4,
+            "jit_compile_s": 0.7,
+            "generate_s": 1.5,
+            "peak_vram_mib": 1650.0,
+            "full_steps": 12,
+            "cached_steps": 24,
+            "results": [
+                {
+                    "jit_compile_s": 0.7,
+                    "generate_s": 0.5,
+                    "full_steps": 4,
+                    "cached_steps": 8,
+                    "candidates": [
+                        {
+                            "index": 0,
+                            "temperature": 0.0,
+                            "seed": 42,
+                            "patch_text": "@L02 s\n-let total\n+let mut total\n",
+                            "stopped_on_eos": True,
+                            "num_generated_bytes": 31,
+                        }
+                    ],
+                },
+                {
+                    "jit_compile_s": 0.0,
+                    "generate_s": 0.5,
+                    "full_steps": 4,
+                    "cached_steps": 8,
+                    "candidates": [
+                        {
+                            "index": 0,
+                            "temperature": 0.0,
+                            "seed": 42,
+                            "patch_text": "@L02 s\n-let nonexistent\n+let mut nonexistent\n",
+                            "stopped_on_eos": True,
+                            "num_generated_bytes": 35,
+                        }
+                    ],
+                },
+                {
+                    "jit_compile_s": 0.0,
+                    "generate_s": 0.5,
+                    "full_steps": 4,
+                    "cached_steps": 8,
+                    "candidates": [
+                        {
+                            "index": 0,
+                            "temperature": 0.0,
+                            "seed": 42,
+                            "patch_text": "@L02-L04 r\n+    todo!()\n",
+                            "stopped_on_eos": True,
+                            "num_generated_bytes": 22,
+                        }
+                    ],
+                },
+            ],
+        }
+        return 0, WSL_WORKER_JSON_PREFIX + json.dumps(resp) + "\n", ""
+
+    factory_calls = 0
+
+    def _factory():
+        nonlocal factory_calls
+        factory_calls += 1
+        return WslGpuRepairModel(paths, wsl_runner=_fake_wsl_batch_runner)
+
+    batch = repair_files(
+        [ok_file, fix_file, fail_file, cheat_file],
+        model_factory=_factory,
+        k=1,
+        apply=True,
+        backup=True,
+        runner=_make_fake_rust_runner(),
+    )
+    assert factory_calls == 1
+    assert wsl_calls == 1
+    assert batch.model_loads == 1
+    assert batch.total == 4
+    assert batch.already_ok == 1
+    assert batch.repaired == 1
+    assert batch.applied == 1
+    assert batch.failed == 2
+    assert batch.all_ok is False
+
+    # 01_ok.rs untouched, no backup
+    assert ok_file.read_text(encoding="utf-8") == ok_code
+    assert not (tmp_path / "01_ok.rs.bak").exists()
+    # 02_fix.rs atomically repaired + backup written
+    assert "let mut total = x;" in fix_file.read_text(encoding="utf-8")
+    assert (tmp_path / "02_fix.rs.bak").read_text(encoding="utf-8") == fix_code
+    # 03_fail.rs and 04_cheat.rs completely untouched (non-destructive)
+    assert fail_file.read_text(encoding="utf-8") == fail_code
+    assert not (tmp_path / "03_fail.rs.bak").exists()
+    assert cheat_file.read_text(encoding="utf-8") == cheat_code
+    assert not (tmp_path / "04_cheat.rs.bak").exists()
+    assert batch.files[3].candidates[0].is_cheat is True
 
 
 

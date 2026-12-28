@@ -29,7 +29,7 @@ def _fake_rust_runner(cmd, cwd, timeout):
 def test_cli_parser_defaults_and_flags() -> None:
     parser = build_parser()
     args = parser.parse_args(["demo.rs"])
-    assert args.file == "demo.rs"
+    assert args.files == ["demo.rs"]
     assert args.preset == "rft-r2"
     assert args.k == 1
     assert args.apply is False
@@ -191,3 +191,59 @@ def test_cli_module_help_invocation() -> None:
     assert "--apply" in proc.stdout
     assert "--dry-run" in proc.stdout
     assert "--json" in proc.stdout
+
+
+def test_cli_batch_files_and_directory_json_summary(tmp_path: Path, capsys) -> None:
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    ok_rs = proj / "01_ok.rs"
+    ok_code = "pub fn inc(x: i32) -> i32 {\n    let mut count = x;\n    count += 1;\n    count\n}\n"
+    ok_rs.write_text(ok_code, encoding="utf-8", newline="\n")
+
+    fix_rs = proj / "02_fix.rs"
+    fix_code = "pub fn inc(x: i32) -> i32 {\n    let count = x;\n    count += 1;\n    count\n}\n"
+    fix_rs.write_text(fix_code, encoding="utf-8", newline="\n")
+
+    # Ignored directory must be skipped even when passing the project directory.
+    target_dir = proj / "target"
+    target_dir.mkdir()
+    (target_dir / "ignored.rs").write_text(fix_code, encoding="utf-8", newline="\n")
+
+    def _gen(prompt_bytes: bytes, k: int, temperature: float, seed: int):
+        return [
+            GeneratedCandidate(
+                index=0,
+                temperature=0.0,
+                seed=seed,
+                patch_text="@L02 s\n-let count\n+let mut count\n",
+                stopped_on_eos=True,
+                num_generated_bytes=31,
+            )
+        ]
+
+    # Directory dry-run with --json emits structured batch summary.
+    rc = main([str(proj), "--json"], generator_fn=_gen, runner=_fake_rust_runner)
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    for key in ("total", "already_ok", "repaired", "applied", "failed", "elapsed_sec", "files"):
+        assert key in payload
+    assert payload["total"] == 2
+    assert payload["already_ok"] == 1
+    assert payload["repaired"] == 1
+    assert payload["applied"] == 0
+    assert payload["failed"] == 0
+    assert len(payload["files"]) == 2
+    assert fix_rs.read_text(encoding="utf-8") == fix_code
+
+    # Multi-file --apply --backup applies fix_rs while leaving ok_rs untouched.
+    rc2 = main(
+        [str(ok_rs), str(fix_rs), "--apply", "--backup", "--json"],
+        generator_fn=_gen,
+        runner=_fake_rust_runner,
+    )
+    assert rc2 == 0
+    payload2 = json.loads(capsys.readouterr().out)
+    assert payload2["applied"] == 1
+    assert "let mut count = x;" in fix_rs.read_text(encoding="utf-8")
+    assert (proj / "02_fix.rs.bak").read_text(encoding="utf-8") == fix_code
+    assert not (proj / "01_ok.rs.bak").exists()

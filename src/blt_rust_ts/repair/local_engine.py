@@ -399,6 +399,22 @@ def resolve_model_paths(
     )
 
 
+_BATCH_IGNORED_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        "node_modules",
+        "target",
+        ".venv",
+        "__pycache__",
+        "dist",
+        "build",
+        ".next",
+        ".turbo",
+    }
+)
+_SUPPORTED_SUFFIXES: frozenset[str] = frozenset({".rs", ".ts", ".tsx", ".mts", ".cts"})
+
+
 def detect_language(file_path: str | Path) -> str:
     """Infer supported source language (`rust` or `typescript`) from file suffix."""
     suffix = Path(file_path).suffix.lower()
@@ -407,6 +423,39 @@ def detect_language(file_path: str | Path) -> str:
     if suffix in (".ts", ".tsx", ".mts", ".cts"):
         return "typescript"
     raise ValueError(f"Unsupported file extension {suffix!r} for {file_path}; expected .rs or .ts")
+
+
+def collect_repair_targets(paths: Sequence[str | Path]) -> list[Path]:
+    """Expand file/directory arguments into a deduplicated, deterministic list of `.rs`/`.ts` files."""
+    if not paths:
+        raise ValueError("At least one file or directory path is required")
+    collected: list[Path] = []
+    seen: set[Path] = set()
+    for raw in paths:
+        p = Path(raw)
+        if p.is_file():
+            detect_language(p)
+            resolved = p.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                collected.append(p)
+        elif p.is_dir():
+            for root_str, dirnames, filenames in os.walk(p):
+                dirnames[:] = sorted(d for d in dirnames if d not in _BATCH_IGNORED_DIRS)
+                root_path = Path(root_str)
+                for fname in sorted(filenames):
+                    cand = root_path / fname
+                    if cand.suffix.lower() not in _SUPPORTED_SUFFIXES:
+                        continue
+                    resolved = cand.resolve()
+                    if resolved not in seen:
+                        seen.add(resolved)
+                        collected.append(cand)
+        else:
+            raise FileNotFoundError(f"Target path not found: {p}")
+    if not collected:
+        raise ValueError("No supported .rs or .ts files found in target path(s)")
+    return collected
 
 
 def _extract_required_declarations(language: str, code: str) -> tuple[str, ...]:
@@ -910,21 +959,14 @@ class WslGpuRepairModel:
         self.last_full_steps: int = 0
         self.last_cached_steps: int = 0
         self.peak_vram_mib: float | None = None
+        self.last_batch_item_stats: list[dict[str, Any]] = []
 
     def _resolve_shapes(self, prompt_len: int, k: int) -> tuple[int, int, int]:
         bs = max(1, int(self.gen_batch_size_override)) if self.gen_batch_size_override else max(1, min(k, 8))
         return bs, 0, 0
 
-    def generate_candidates(
-        self,
-        prompt_bytes: bytes,
-        *,
-        temperatures: Sequence[float],
-        seeds: Sequence[int],
-        start_index: int = 0,
-    ) -> list[GeneratedCandidate]:
-        payload: dict[str, Any] = {
-            "prompt_b64": base64.b64encode(prompt_bytes).decode("ascii"),
+    def _base_worker_payload(self) -> dict[str, Any]:
+        return {
             "preset": self.paths.preset,
             "weights_path": windows_to_wsl_path(self.paths.weights_path),
             "entropy_weights_path": (
@@ -949,10 +991,9 @@ class WslGpuRepairModel:
             "seq_len": self.seq_len_override,
             "max_patches": self.max_patches_override,
             "gen_batch_size": self.gen_batch_size_override,
-            "temperatures": [float(t) for t in temperatures],
-            "seeds": [int(s) for s in seeds],
-            "start_index": int(start_index),
         }
+
+    def _invoke_worker(self, payload: dict[str, Any]) -> dict[str, Any]:
         wsl_src = windows_to_wsl_path(_repo_root() / "src")
         cmd = [
             "wsl",
@@ -990,7 +1031,26 @@ class WslGpuRepairModel:
         vram = resp.get("peak_vram_mib")
         if vram is not None:
             self.peak_vram_mib = max(self.peak_vram_mib or 0.0, float(vram))
+        return resp
 
+    def generate_candidates(
+        self,
+        prompt_bytes: bytes,
+        *,
+        temperatures: Sequence[float],
+        seeds: Sequence[int],
+        start_index: int = 0,
+    ) -> list[GeneratedCandidate]:
+        payload = self._base_worker_payload()
+        payload.update(
+            {
+                "prompt_b64": base64.b64encode(prompt_bytes).decode("ascii"),
+                "temperatures": [float(t) for t in temperatures],
+                "seeds": [int(s) for s in seeds],
+                "start_index": int(start_index),
+            }
+        )
+        resp = self._invoke_worker(payload)
         return [
             GeneratedCandidate(
                 index=int(c["index"]),
@@ -1003,9 +1063,53 @@ class WslGpuRepairModel:
             for c in resp["candidates"]
         ]
 
+    def generate_candidates_batch(
+        self,
+        requests: Sequence[tuple[bytes, Sequence[float], Sequence[int], int]],
+    ) -> list[list[GeneratedCandidate]]:
+        """Generate candidates for multiple prompts in a single WSL2 GPU process & weight load."""
+        if not requests:
+            self.last_batch_item_stats = []
+            return []
+        payload = self._base_worker_payload()
+        payload["requests"] = [
+            {
+                "prompt_b64": base64.b64encode(p_bytes).decode("ascii"),
+                "temperatures": [float(t) for t in temps],
+                "seeds": [int(s) for s in seeds],
+                "start_index": int(start_idx),
+            }
+            for p_bytes, temps, seeds, start_idx in requests
+        ]
+        resp = self._invoke_worker(payload)
+        raw_results = resp["results"]
+        self.last_batch_item_stats = [
+            {
+                "jit_compile_s": float(item.get("jit_compile_s", 0.0)),
+                "generate_s": float(item.get("generate_s", 0.0)),
+                "full_steps": int(item.get("full_steps", 0)),
+                "cached_steps": int(item.get("cached_steps", 0)),
+            }
+            for item in raw_results
+        ]
+        return [
+            [
+                GeneratedCandidate(
+                    index=int(c["index"]),
+                    temperature=float(c["temperature"]),
+                    seed=int(c["seed"]),
+                    patch_text=str(c["patch_text"]),
+                    stopped_on_eos=bool(c["stopped_on_eos"]),
+                    num_generated_bytes=int(c["num_generated_bytes"]),
+                )
+                for c in item["candidates"]
+            ]
+            for item in raw_results
+        ]
+
 
 def run_wsl_generate_worker(stdin_text: str) -> str:
-    """Execute one single-shot GPU/local candidate generation request and return prefixed JSON."""
+    """Execute one single-shot GPU/local generation request (single or multi-file batch) and return prefixed JSON."""
     req = json.loads(stdin_text)
     paths = ResolvedModelPaths(
         preset=str(req["preset"]),
@@ -1028,6 +1132,49 @@ def run_wsl_generate_worker(stdin_text: str) -> str:
         fast_weights_dir=req.get("fast_weights_dir"),
         enable_fast_weights=bool(req.get("enable_fast_weights", True)),
     )
+    if "requests" in req:
+        batch_results: list[dict[str, Any]] = []
+        total_jit = 0.0
+        total_gen = 0.0
+        total_full = 0
+        total_cached = 0
+        for item in req["requests"]:
+            model.last_jit_compile_s = 0.0
+            model.last_generate_s = 0.0
+            model.last_full_steps = 0
+            model.last_cached_steps = 0
+            prompt_bytes = base64.b64decode(item["prompt_b64"])
+            cands = model.generate_candidates(
+                prompt_bytes,
+                temperatures=[float(t) for t in item["temperatures"]],
+                seeds=[int(s) for s in item["seeds"]],
+                start_index=int(item.get("start_index", 0)),
+            )
+            total_jit += model.last_jit_compile_s
+            total_gen += model.last_generate_s
+            total_full += model.last_full_steps
+            total_cached += model.last_cached_steps
+            batch_results.append(
+                {
+                    "jit_compile_s": model.last_jit_compile_s,
+                    "generate_s": model.last_generate_s,
+                    "full_steps": model.last_full_steps,
+                    "cached_steps": model.last_cached_steps,
+                    "candidates": [dataclasses.asdict(c) for c in cands],
+                }
+            )
+        resp: dict[str, Any] = {
+            "device": model.device_label,
+            "load_weights_s": model.load_weights_s,
+            "jit_compile_s": total_jit,
+            "generate_s": total_gen,
+            "peak_vram_mib": model.peak_vram_mib,
+            "full_steps": total_full,
+            "cached_steps": total_cached,
+            "results": batch_results,
+        }
+        return WSL_WORKER_JSON_PREFIX + json.dumps(resp, ensure_ascii=False)
+
     prompt_bytes = base64.b64decode(req["prompt_b64"])
     cands = model.generate_candidates(
         prompt_bytes,
@@ -1261,6 +1408,439 @@ def repair_file(
         candidates=tuple(candidate_results),
         unified_diff=unified_diff,
         timing=timing,
+        preset=preset_name,
+        weights_path=weights_str,
+        device=device_str,
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class BatchRepairOutcome:
+    """Aggregated outcome of repairing multiple files/directories with a single model load."""
+
+    files: tuple[RepairOutcome, ...]
+    elapsed_sec: float
+    initial_check_s: float = 0.0
+    load_weights_s: float = 0.0
+    jit_compile_s: float = 0.0
+    generate_s: float = 0.0
+    verify_s: float = 0.0
+    peak_vram_mib: float | None = None
+    model_loads: int = 0
+    preset: str | None = None
+    weights_path: str | None = None
+    device: str | None = None
+
+    @property
+    def total(self) -> int:
+        return len(self.files)
+
+    @property
+    def already_ok(self) -> int:
+        return sum(1 for f in self.files if f.status == "already_ok")
+
+    @property
+    def repaired(self) -> int:
+        return sum(1 for f in self.files if f.status in ("repaired_dry_run", "applied"))
+
+    @property
+    def applied(self) -> int:
+        return sum(1 for f in self.files if f.status == "applied")
+
+    @property
+    def failed(self) -> int:
+        return sum(1 for f in self.files if f.status == "failed")
+
+    @property
+    def all_ok(self) -> bool:
+        return self.failed == 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "total": self.total,
+            "already_ok": self.already_ok,
+            "repaired": self.repaired,
+            "applied": self.applied,
+            "failed": self.failed,
+            "elapsed_sec": round(self.elapsed_sec, 4),
+            "model_loads": int(self.model_loads),
+            "preset": self.preset,
+            "weights_path": self.weights_path,
+            "device": self.device,
+            "timing": {
+                "initial_check_s": round(self.initial_check_s, 4),
+                "load_weights_s": round(self.load_weights_s, 4),
+                "jit_compile_s": round(self.jit_compile_s, 4),
+                "generate_s": round(self.generate_s, 4),
+                "verify_s": round(self.verify_s, 4),
+                "total_s": round(self.elapsed_sec, 4),
+                "peak_vram_mib": round(self.peak_vram_mib, 1) if self.peak_vram_mib is not None else None,
+            },
+            "files": [f.to_dict() for f in self.files],
+        }
+
+
+def _finalize_file_outcome(
+    *,
+    target: Path,
+    language: str,
+    original_code: str,
+    initial_diag: str,
+    initial_check_s: float,
+    candidate_results: Sequence[CandidateResult],
+    apply: bool,
+    backup: bool,
+    load_s: float,
+    jit_s: float,
+    generate_s: float,
+    verify_s: float,
+    peak_vram_mib: float | None,
+    full_steps: int,
+    cached_steps: int,
+    preset_name: str | None,
+    weights_str: str | None,
+    device_str: str | None,
+) -> RepairOutcome:
+    selected = select_best_candidate(candidate_results)
+    total_gen_bytes = sum(r.num_generated_bytes for r in candidate_results)
+    unified_diff = (
+        format_unified_diff(original_code, selected.patched_code, target.name)
+        if selected is not None
+        else ""
+    )
+    applied = False
+    backup_path: Path | None = None
+    if selected is None:
+        status = "failed"
+    elif apply:
+        assert selected.passed and selected.compile_ok and selected.patch_applied and not selected.is_cheat
+        backup_path = atomic_write_text(target, selected.patched_code, backup=backup)
+        applied = True
+        status = "applied"
+    else:
+        status = "repaired_dry_run"
+
+    return RepairOutcome(
+        file_path=target,
+        language=language,
+        status=status,
+        already_ok=False,
+        repaired=selected is not None,
+        applied=applied,
+        backup_path=backup_path,
+        initial_diag=initial_diag,
+        selected=selected,
+        candidates=tuple(candidate_results),
+        unified_diff=unified_diff,
+        timing=TimingStats(
+            initial_check_s=initial_check_s,
+            load_weights_s=load_s,
+            jit_compile_s=jit_s,
+            generate_s=generate_s,
+            verify_s=verify_s,
+            total_s=initial_check_s + load_s + jit_s + generate_s + verify_s,
+            total_generated_bytes=total_gen_bytes,
+            peak_vram_mib=peak_vram_mib,
+            full_steps=full_steps,
+            cached_steps=cached_steps,
+        ),
+        preset=preset_name,
+        weights_path=weights_str,
+        device=device_str,
+    )
+
+
+def repair_files(
+    file_paths: Sequence[str | Path],
+    *,
+    model: JaxRepairModel | WslGpuRepairModel | None = None,
+    model_factory: Callable[[], JaxRepairModel | WslGpuRepairModel] | None = None,
+    generator_fn: CandidateGeneratorFn | None = None,
+    k: int = 1,
+    sample_temperature: float = 0.65,
+    seed: int = 42,
+    apply: bool = False,
+    backup: bool = False,
+    early_stop: bool = False,
+    check_cmd: str | None = None,
+    runner: CommandRunner = default_command_runner,
+    compile_timeout: float = 20.0,
+    temp_base: str | None = None,
+) -> BatchRepairOutcome:
+    """Repair multiple `.rs`/`.ts` files or directories with 1 model load & independent per-file apply."""
+    t_total0 = time.perf_counter()
+    if k < 1:
+        raise ValueError(f"k must be >= 1, got {k}")
+    if model is None and model_factory is None and generator_fn is None:
+        raise ValueError("One of `model`, `model_factory`, or `generator_fn` must be provided")
+
+    targets = collect_repair_targets(file_paths)
+    outcomes: list[RepairOutcome | None] = [None] * len(targets)
+    failing: list[dict[str, Any]] = []
+    total_initial_check_s = 0.0
+
+    # Stage 1: pre-diagnose every target locally; skip ALREADY_OK without touching the model.
+    for idx, target in enumerate(targets):
+        language = detect_language(target)
+        original_code = target.read_text(encoding="utf-8")
+        logical_path = target.name
+        t_chk0 = time.perf_counter()
+        initial_ok, _, initial_diag, _ = check_source_code(
+            language,
+            original_code,
+            logical_path,
+            check_cmd=check_cmd,
+            runner=runner,
+            timeout=compile_timeout,
+            temp_base=temp_base,
+        )
+        chk_s = time.perf_counter() - t_chk0
+        total_initial_check_s += chk_s
+        if initial_ok:
+            outcomes[idx] = RepairOutcome(
+                file_path=target,
+                language=language,
+                status="already_ok",
+                already_ok=True,
+                repaired=True,
+                applied=False,
+                backup_path=None,
+                initial_diag=initial_diag,
+                selected=None,
+                candidates=(),
+                unified_diff="",
+                timing=TimingStats(initial_check_s=chk_s, total_s=chk_s),
+                preset=model.paths.preset if model is not None else None,
+                weights_path=str(model.paths.weights_path) if model is not None else None,
+                device=model.device_label if model is not None else None,
+            )
+        else:
+            failing.append(
+                {
+                    "idx": idx,
+                    "target": target,
+                    "language": language,
+                    "original_code": original_code,
+                    "required_decls": _extract_required_declarations(language, original_code),
+                    "initial_diag": initial_diag,
+                    "initial_check_s": chk_s,
+                    "prompt_bytes": format_repair_prompt(
+                        logical_path,
+                        original_code,
+                        initial_diag,
+                        repair_format="hunk",
+                    ),
+                }
+            )
+
+    if not failing:
+        return BatchRepairOutcome(
+            files=tuple(o for o in outcomes if o is not None),
+            elapsed_sec=time.perf_counter() - t_total0,
+            initial_check_s=total_initial_check_s,
+            model_loads=0,
+            preset=model.paths.preset if model is not None else None,
+            weights_path=str(model.paths.weights_path) if model is not None else None,
+            device=model.device_label if model is not None else None,
+        )
+
+    # Stage 2: build/load model ONCE for all failing files.
+    model_loads = 0
+    if model is None and generator_fn is None:
+        assert model_factory is not None
+        model = model_factory()
+        model_loads = 1
+    elif model is not None and isinstance(model, WslGpuRepairModel):
+        model_loads = 1
+
+    preset_name = model.paths.preset if model is not None else None
+    weights_str = str(model.paths.weights_path) if model is not None else None
+    device_str = model.device_label if model is not None else None
+    temps = [0.0] + [float(sample_temperature)] * (k - 1)
+    seeds = [int(seed) + i for i in range(k)]
+
+    total_load_s = 0.0
+    total_jit_s = 0.0
+    total_gen_s = 0.0
+    total_verify_s = 0.0
+    peak_vram_mib: float | None = None
+
+    if generator_fn is not None:
+        for item in failing:
+            t_g0 = time.perf_counter()
+            raw_cands = list(generator_fn(item["prompt_bytes"], k, sample_temperature, seed))
+            gen_s = time.perf_counter() - t_g0
+            total_gen_s += gen_s
+            t_v0 = time.perf_counter()
+            verified = [
+                verify_file_candidate(
+                    item["language"],
+                    item["target"].name,
+                    item["original_code"],
+                    cand,
+                    required_declarations=item["required_decls"],
+                    check_cmd=check_cmd,
+                    runner=runner,
+                    compile_timeout=compile_timeout,
+                    temp_base=temp_base,
+                )
+                for cand in raw_cands
+            ]
+            ver_s = time.perf_counter() - t_v0
+            total_verify_s += ver_s
+            outcomes[item["idx"]] = _finalize_file_outcome(
+                target=item["target"],
+                language=item["language"],
+                original_code=item["original_code"],
+                initial_diag=item["initial_diag"],
+                initial_check_s=item["initial_check_s"],
+                candidate_results=verified,
+                apply=apply,
+                backup=backup,
+                load_s=0.0,
+                jit_s=0.0,
+                generate_s=gen_s,
+                verify_s=ver_s,
+                peak_vram_mib=None,
+                full_steps=0,
+                cached_steps=0,
+                preset_name=preset_name,
+                weights_str=weights_str,
+                device_str=device_str,
+            )
+    elif isinstance(model, WslGpuRepairModel):
+        # Single WSL2 GPU worker invocation for ALL failing files (1 weight load, 0 residual VRAM).
+        model.load_weights_s = 0.0
+        model.last_jit_compile_s = 0.0
+        model.last_generate_s = 0.0
+        model.last_full_steps = 0
+        model.last_cached_steps = 0
+        model.peak_vram_mib = None
+        batch_reqs = [(item["prompt_bytes"], temps, seeds, 0) for item in failing]
+        all_raw_cands = model.generate_candidates_batch(batch_reqs)
+        item_stats = model.last_batch_item_stats
+
+        device_str = model.device_label
+        total_load_s = model.load_weights_s
+        total_jit_s = model.last_jit_compile_s
+        total_gen_s = model.last_generate_s
+        peak_vram_mib = model.peak_vram_mib
+
+        for item, raw_cands, st in zip(failing, all_raw_cands, item_stats):
+            t_v0 = time.perf_counter()
+            verified = [
+                verify_file_candidate(
+                    item["language"],
+                    item["target"].name,
+                    item["original_code"],
+                    cand,
+                    required_declarations=item["required_decls"],
+                    check_cmd=check_cmd,
+                    runner=runner,
+                    compile_timeout=compile_timeout,
+                    temp_base=temp_base,
+                )
+                for cand in raw_cands
+            ]
+            ver_s = time.perf_counter() - t_v0
+            total_verify_s += ver_s
+            outcomes[item["idx"]] = _finalize_file_outcome(
+                target=item["target"],
+                language=item["language"],
+                original_code=item["original_code"],
+                initial_diag=item["initial_diag"],
+                initial_check_s=item["initial_check_s"],
+                candidate_results=verified,
+                apply=apply,
+                backup=backup,
+                load_s=0.0,
+                jit_s=float(st.get("jit_compile_s", 0.0)),
+                generate_s=float(st.get("generate_s", 0.0)),
+                verify_s=ver_s,
+                peak_vram_mib=peak_vram_mib,
+                full_steps=int(st.get("full_steps", 0)),
+                cached_steps=int(st.get("cached_steps", 0)),
+                preset_name=preset_name,
+                weights_str=weights_str,
+                device_str=device_str,
+            )
+    else:
+        assert model is not None
+        total_load_s = model.load_weights_s
+        for item in failing:
+            model.last_jit_compile_s = 0.0
+            model.last_generate_s = 0.0
+            model.last_full_steps = 0
+            model.last_cached_steps = 0
+            verified_all: list[CandidateResult] = []
+            ver_s = 0.0
+            bs, _, _ = model._resolve_shapes(len(item["prompt_bytes"]), k)
+            for start in range(0, k, bs):
+                raw_chunk = model.generate_candidates(
+                    item["prompt_bytes"],
+                    temperatures=temps[start : start + bs],
+                    seeds=seeds[start : start + bs],
+                    start_index=start,
+                )
+                t_v0 = time.perf_counter()
+                chunk_verified = [
+                    verify_file_candidate(
+                        item["language"],
+                        item["target"].name,
+                        item["original_code"],
+                        cand,
+                        required_declarations=item["required_decls"],
+                        check_cmd=check_cmd,
+                        runner=runner,
+                        compile_timeout=compile_timeout,
+                        temp_base=temp_base,
+                    )
+                    for cand in raw_chunk
+                ]
+                ver_s += time.perf_counter() - t_v0
+                verified_all.extend(chunk_verified)
+                if early_stop and any(
+                    r.passed and not r.is_cheat and r.minimal_diff_score >= 0.85
+                    for r in chunk_verified
+                ):
+                    break
+            total_jit_s += model.last_jit_compile_s
+            total_gen_s += model.last_generate_s
+            total_verify_s += ver_s
+            vram = getattr(model, "peak_vram_mib", None)
+            if vram is not None:
+                peak_vram_mib = max(peak_vram_mib or 0.0, float(vram))
+            outcomes[item["idx"]] = _finalize_file_outcome(
+                target=item["target"],
+                language=item["language"],
+                original_code=item["original_code"],
+                initial_diag=item["initial_diag"],
+                initial_check_s=item["initial_check_s"],
+                candidate_results=verified_all,
+                apply=apply,
+                backup=backup,
+                load_s=0.0,
+                jit_s=model.last_jit_compile_s,
+                generate_s=model.last_generate_s,
+                verify_s=ver_s,
+                peak_vram_mib=vram,
+                full_steps=int(getattr(model, "last_full_steps", 0)),
+                cached_steps=int(getattr(model, "last_cached_steps", 0)),
+                preset_name=preset_name,
+                weights_str=weights_str,
+                device_str=device_str,
+            )
+
+    return BatchRepairOutcome(
+        files=tuple(o for o in outcomes if o is not None),
+        elapsed_sec=time.perf_counter() - t_total0,
+        initial_check_s=total_initial_check_s,
+        load_weights_s=total_load_s,
+        jit_compile_s=total_jit_s,
+        generate_s=total_gen_s,
+        verify_s=total_verify_s,
+        peak_vram_mib=peak_vram_mib,
+        model_loads=model_loads,
         preset=preset_name,
         weights_path=weights_str,
         device=device_str,
