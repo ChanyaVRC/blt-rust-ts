@@ -36,6 +36,8 @@ def test_cli_parser_defaults_and_flags() -> None:
     assert args.backup is False
     assert args.json_output is False
     assert args.config == "configs/main_500m.yaml"
+    assert args.cache_dir is None
+    assert args.no_cache is False
 
     args2 = parser.parse_args(
         [
@@ -49,6 +51,9 @@ def test_cli_parser_defaults_and_flags() -> None:
             "--json",
             "--check-cmd",
             "tsc --noEmit --strict {file}",
+            "--cache-dir",
+            "F:/cache/custom-jax",
+            "--no-cache",
         ]
     )
     assert args2.preset == "surgery"
@@ -57,6 +62,8 @@ def test_cli_parser_defaults_and_flags() -> None:
     assert args2.backup is True
     assert args2.json_output is True
     assert args2.check_cmd == "tsc --noEmit --strict {file}"
+    assert args2.cache_dir == "F:/cache/custom-jax"
+    assert args2.no_cache is True
 
 
 def test_cli_exits_0_early_without_loading_model_when_file_compiles(

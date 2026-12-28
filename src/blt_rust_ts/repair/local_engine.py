@@ -41,6 +41,8 @@ from blt_rust_ts.repair.verifier import (
 )
 
 DEFAULT_DATA_ROOT = Path("F:/source/blt-rust-ts/data")
+DEFAULT_JAX_CACHE_WIN = Path("F:/cache/blt-rust-ts/jax-cache")
+DEFAULT_JAX_CACHE_WSL = Path("/mnt/f/cache/blt-rust-ts/jax-cache")
 DEFAULT_ENTROPY_REL_PATH = "phase0/entropy_30m_weights.npz"
 DEFAULT_CONFIG_REL_PATH = "configs/main_500m.yaml"
 DEFAULT_ENTROPY_CONFIG_REL_PATH = "configs/entropy_30m.yaml"
@@ -212,6 +214,48 @@ def _default_data_root() -> Path:
     if DEFAULT_DATA_ROOT.is_dir():
         return DEFAULT_DATA_ROOT
     return _repo_root() / "data"
+
+
+def default_jax_cache_dir() -> Path:
+    """Resolve persistent XLA/JAX compilation cache directory (preferring F:\\ / /mnt/f)."""
+    for env_key in ("BLT_JAX_CACHE_DIR", "JAX_COMPILATION_CACHE_DIR"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            return Path(raw)
+    if os.name == "nt":
+        if Path("F:/").exists():
+            return DEFAULT_JAX_CACHE_WIN
+        return Path(tempfile.gettempdir()) / "blt-rust-ts" / "jax-cache"
+    if Path("/mnt/f").exists():
+        return DEFAULT_JAX_CACHE_WSL
+    return Path.home() / ".cache" / "blt-rust-ts" / "jax-cache"
+
+
+def configure_jax_compilation_cache(
+    cache_dir: str | Path | None = None,
+    *,
+    enabled: bool = True,
+) -> Path | None:
+    """Configure JAX persistent on-disk compilation cache before JIT lowering/compiling."""
+    import jax
+    from jax.experimental.compilation_cache import compilation_cache as cc
+
+    if not enabled:
+        jax.config.update("jax_enable_compilation_cache", False)
+        cc.reset_cache()
+        return None
+
+    target = Path(cache_dir) if cache_dir is not None else default_jax_cache_dir()
+    target.mkdir(parents=True, exist_ok=True)
+    target_str = str(target)
+    if jax.config.jax_compilation_cache_dir != target_str:
+        cc.reset_cache()
+    jax.config.update("jax_enable_compilation_cache", True)
+    jax.config.update("jax_compilation_cache_dir", target_str)
+    jax.config.update("jax_persistent_cache_min_entry_size_bytes", 0)
+    jax.config.update("jax_persistent_cache_min_compile_time_secs", 0.0)
+    jax.config.update("jax_persistent_cache_enable_xla_caches", "all")
+    return target
 
 
 def resolve_model_paths(
@@ -527,6 +571,8 @@ class JaxRepairModel:
         seq_len: int | None = None,
         max_patches: int | None = None,
         gen_batch_size: int | None = None,
+        cache_dir: str | Path | None = None,
+        enable_cache: bool = True,
     ) -> None:
         import jax
         from flax import nnx
@@ -538,6 +584,7 @@ class JaxRepairModel:
 
         t0 = time.perf_counter()
         self.paths = paths
+        self.cache_dir = configure_jax_compilation_cache(cache_dir, enabled=enable_cache)
         self.max_new_bytes = int(max_new_bytes)
         self.top_p = float(top_p)
         self.seq_len_override = seq_len

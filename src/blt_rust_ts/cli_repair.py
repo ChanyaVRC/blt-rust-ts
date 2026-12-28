@@ -115,6 +115,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Compute dtype override (default: auto).",
     )
     parser.add_argument(
+        "--cache-dir",
+        default=None,
+        help="Directory for JAX persistent compilation cache (default: F:/cache/blt-rust-ts/jax-cache).",
+    )
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Disable JAX persistent compilation cache.",
+    )
+    parser.add_argument(
         "--check-cmd",
         default=None,
         help="Custom compiler/check command; '{file}' is replaced with the checked file path.",
@@ -243,6 +253,8 @@ def main(
             top_p=args.top_p,
             seq_len=args.seq_len,
             max_patches=args.max_patches,
+            cache_dir=args.cache_dir,
+            enable_cache=not bool(args.no_cache),
         )
 
     try:

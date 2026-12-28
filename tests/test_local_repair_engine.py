@@ -344,7 +344,14 @@ def test_jax_repair_model_compiles_and_generates_end_to_end_tiny(tmp_path: Path)
         config_path=cfg_yaml,
         entropy_config_path=cfg_yaml,
     )
-    jax_model = JaxRepairModel(paths, dtype="fp32", max_new_bytes=6, seq_len=128, max_patches=32)
+    jax_model = JaxRepairModel(
+        paths,
+        dtype="fp32",
+        max_new_bytes=6,
+        seq_len=128,
+        max_patches=32,
+        cache_dir=tmp_path / "tiny_jax_cache",
+    )
 
     src = tmp_path / "tiny.rs"
     src.write_text("pub fn f() -> i32 {\n    let total = 1;\n    total += 1;\n    total\n}\n", encoding="utf-8")
@@ -388,5 +395,50 @@ def test_resolve_shapes_allocates_enough_patches_for_high_entropy_numbered_promp
     _, eff_seq_small, eff_patches_small = dummy._resolve_shapes(prompt_len=320, k=1)
     assert eff_seq_small == 512
     assert eff_patches_small >= 256
+
+
+def test_configure_jax_compilation_cache_persists_and_respects_disable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import jax
+    import jax.numpy as jnp
+
+    from blt_rust_ts.repair.local_engine import (
+        configure_jax_compilation_cache,
+        default_jax_cache_dir,
+    )
+
+    custom_env_dir = tmp_path / "env_jax_cache"
+    monkeypatch.setenv("BLT_JAX_CACHE_DIR", str(custom_env_dir))
+    assert default_jax_cache_dir() == custom_env_dir
+
+    prev_dir = jax.config.jax_compilation_cache_dir
+    prev_enabled = jax.config.jax_enable_compilation_cache
+    try:
+        cache_dir = tmp_path / "unit_jax_cache"
+        configured = configure_jax_compilation_cache(cache_dir, enabled=True)
+        assert configured == cache_dir
+        assert cache_dir.is_dir()
+        assert jax.config.jax_compilation_cache_dir == str(cache_dir)
+        assert jax.config.jax_enable_compilation_cache is True
+
+        @jax.jit
+        def _tiny_fn(x):
+            return jnp.sin(x) + jnp.cos(x)
+
+        _ = _tiny_fn.lower(jnp.ones((8, 8), dtype=jnp.float32)).compile()
+        assert any(cache_dir.iterdir()), "Expected persistent JAX cache entry to be written"
+
+        disabled = configure_jax_compilation_cache(cache_dir, enabled=False)
+        assert disabled is None
+        assert jax.config.jax_enable_compilation_cache is False
+    finally:
+        from jax.experimental.compilation_cache import compilation_cache as cc
+
+        cc.reset_cache()
+        jax.config.update("jax_enable_compilation_cache", prev_enabled)
+        if prev_dir is not None:
+            jax.config.update("jax_compilation_cache_dir", prev_dir)
+
 
 
