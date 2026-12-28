@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from blt_rust_ts.generate import BatchedByteGenerator, GenerationResult
+from blt_rust_ts.model.config import TrainConfig
 from blt_rust_ts.repair.protocol import RepairTask
 from blt_rust_ts.repair.verifier import RepairVerification
 from blt_rust_ts.rft import (
+    RFTCollectConfig,
     build_rft_mixed_tasks,
+    collect_rft_rollouts,
     filter_rft_rollouts,
     should_accept_rft_checkpoint,
 )
@@ -203,3 +207,53 @@ def test_should_accept_rft_checkpoint_enforces_zero_cheat_and_bpb_guard() -> Non
         )
         is True
     )
+
+
+def test_collect_rft_rollouts_matches_batched_generator_signature(monkeypatch) -> None:
+    import inspect
+
+    real_sig = inspect.signature(BatchedByteGenerator.generate_batch)
+    task = _sample_task("t_sig", "rust")
+    seen_calls: list[dict[str, object]] = []
+
+    class _StubGen:
+        batch_size = 4
+
+        def generate_batch(self, *args, **kwargs):
+            # Enforce exact parameter compatibility with BatchedByteGenerator.generate_batch!
+            bound = real_sig.bind(self, *args, **kwargs)
+            seen_calls.append(dict(bound.arguments))
+            prompts = bound.arguments["prompts"]
+            patch = b"@@ -3,S\n-v;\n+v\n"
+            return [
+                GenerationResult(
+                    prompt_bytes=bytes(p),
+                    generated_bytes=patch,
+                    text=patch.decode("utf-8"),
+                    full_bytes=bytes(p) + patch,
+                    full_text=(bytes(p) + patch).decode("utf-8", errors="replace"),
+                    stopped_on_eos=True,
+                    num_generated_bytes=len(patch),
+                )
+                for p in prompts
+            ]
+
+    monkeypatch.setattr(
+        "blt_rust_ts.rft.verify_repair_batch",
+        lambda tasks, cands, **kw: [
+            _ver(t.task_id, passed=True, reward=0.96, min_diff=0.95, patched_code=t.fixed_code)
+            for t in tasks
+        ],
+    )
+    res = collect_rft_rollouts(
+        TrainConfig(),
+        {},
+        [task],
+        RFTCollectConfig(k=2, temperature=0.72, seed=123),
+        generator=_StubGen(),
+    )
+    assert len(seen_calls) == 1
+    assert seen_calls[0]["base_seed"] == 123
+    assert len(res["accepted_tasks"]) == 1
+    assert res["accepted_tasks"][0].task_id == "t_sig"
+

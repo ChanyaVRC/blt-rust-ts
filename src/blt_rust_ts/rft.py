@@ -275,55 +275,17 @@ def collect_rft_rollouts(
             flat_tasks.append(task)
             temps.append(0.0 if (collect_cfg.include_greedy and s_idx == 0) else float(collect_cfg.temperature))
 
-    total_n = len(prompt_list)
-    chunk_bs = gen.batch_size
-    n_chunks = (total_n + chunk_bs - 1) // chunk_bs
-    flat_cands: list[str] = []
-
-    for c_idx in range(n_chunks):
-        lo = c_idx * chunk_bs
-        hi = min(lo + chunk_bs, total_n)
-        chunk_prompts = prompt_list[lo:hi]
-        chunk_temps = temps[lo:hi]
-        tc0 = time.perf_counter()
-        if all(t == chunk_temps[0] for t in chunk_temps):
-            gens = gen.generate_batch(
-                params_pure,
-                chunk_prompts,
-                max_new_bytes=collect_cfg.max_new_bytes,
-                temperature=chunk_temps[0],
-                top_p=collect_cfg.top_p,
-                seed=collect_cfg.seed + c_idx * 97,
-                entropy_params=entropy_params,
-            )
-        else:
-            # Handle mixed greedy + stochastic chunk without recompiling by grouping identical temps.
-            gens_map: dict[int, Any] = {}
-            for uniq_t in sorted(set(chunk_temps)):
-                sub_idx = [j for j, tv in enumerate(chunk_temps) if tv == uniq_t]
-                sub_res = gen.generate_batch(
-                    params_pure,
-                    [chunk_prompts[j] for j in sub_idx],
-                    max_new_bytes=collect_cfg.max_new_bytes,
-                    temperature=uniq_t,
-                    top_p=collect_cfg.top_p,
-                    seed=collect_cfg.seed + c_idx * 97 + (0 if uniq_t == 0.0 else 1),
-                    entropy_params=entropy_params,
-                )
-                for j, r in zip(sub_idx, sub_res):
-                    gens_map[j] = r
-            gens = [gens_map[j] for j in range(len(chunk_prompts))]
-
-        for r in gens:
-            flat_cands.append(extract_repair_completion(r.full_bytes))
-        if c_idx == 0 or (c_idx + 1) % 10 == 0 or c_idx + 1 == n_chunks:
-            eos_n = sum(1 for r in gens if r.stopped_on_eos)
-            avg_b = sum(r.num_generated_bytes for r in gens) / max(len(gens), 1)
-            print(
-                f"[rft-collect] chunk {c_idx + 1:3d}/{n_chunks} ({hi}/{total_n}, "
-                f"eos={eos_n}/{len(gens)}, avg_bytes={avg_b:.0f}, dt={time.perf_counter() - tc0:.1f}s)",
-                flush=True,
-            )
+    gens = gen.generate_batch(
+        params_pure,
+        prompt_list,
+        max_new_bytes=collect_cfg.max_new_bytes,
+        temperature=temps,
+        top_p=collect_cfg.top_p,
+        base_seed=collect_cfg.seed,
+        entropy_params=entropy_params,
+        log_prefix="rft-collect",
+    )
+    flat_cands = [extract_repair_completion(r.full_bytes) for r in gens]
 
     t_v0 = time.perf_counter()
     flat_vers = verify_repair_batch(
