@@ -1,0 +1,365 @@
+"""TDD tests for local file auto-repair engine (`blt_rust_ts.repair.local_engine`)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from blt_rust_ts.eval.verifier import CommandResult
+from blt_rust_ts.repair.local_engine import (
+    MODEL_PRESETS,
+    CandidateResult,
+    GeneratedCandidate,
+    detect_language,
+    repair_file,
+    resolve_model_paths,
+)
+
+
+def _make_fake_rust_runner(valid_marker: str = "let mut total"):
+    """Deterministic fake rustc runner for fast offline unit tests."""
+
+    def _runner(cmd, cwd, timeout):
+        # Inspect the source file passed to the compiler command.
+        src_path = Path(cmd[-1])
+        src_text = src_path.read_text(encoding="utf-8")
+        if valid_marker in src_text or "todo!(" in src_text or "#[allow(" in src_text:
+            return CommandResult(command=tuple(cmd), returncode=0, stdout="", stderr="")
+        return CommandResult(
+            command=tuple(cmd),
+            returncode=1,
+            stdout="",
+            stderr=f"{src_path}:3:5: error[E0384]: cannot assign twice to immutable variable `total`\n",
+        )
+
+    return _runner
+
+
+def test_resolve_model_paths_supports_all_presets_and_overrides(tmp_path: Path) -> None:
+    data_root = tmp_path / "data"
+    for spec in MODEL_PRESETS.values():
+        p = data_root / spec["rel_path"]
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"npz")
+    ent = data_root / "phase0" / "entropy_30m_weights.npz"
+    ent.parent.mkdir(parents=True, exist_ok=True)
+    ent.write_bytes(b"ent")
+
+    for preset_name in ("rft-r2", "surgery", "ortho"):
+        resolved = resolve_model_paths(preset=preset_name, data_root=data_root)
+        assert resolved.preset == preset_name
+        assert resolved.weights_path == data_root / MODEL_PRESETS[preset_name]["rel_path"]
+        assert resolved.entropy_weights_path == ent
+        assert resolved.config_path.name == "main_500m.yaml"
+        assert resolved.config_path.is_file()
+
+    custom_w = tmp_path / "custom.npz"
+    custom_w.write_bytes(b"custom")
+    overridden = resolve_model_paths(
+        preset="rft-r2",
+        weights=custom_w,
+        entropy_weights="none",
+        data_root=data_root,
+    )
+    assert overridden.weights_path == custom_w
+    assert overridden.entropy_weights_path is None
+
+    with pytest.raises(ValueError, match="Unknown preset"):
+        resolve_model_paths(preset="invalid-preset", data_root=data_root)
+
+
+def test_detect_language_handles_rust_ts_and_rejects_unknown() -> None:
+    assert detect_language(Path("demo.rs")) == "rust"
+    assert detect_language(Path("demo.ts")) == "typescript"
+    with pytest.raises(ValueError, match="Unsupported file extension"):
+        detect_language(Path("demo.py"))
+
+
+def test_repair_file_exits_early_when_already_compiling(tmp_path: Path) -> None:
+    src = tmp_path / "ok.rs"
+    original = "pub fn add(a: i32, b: i32) -> i32 {\n    let mut total = a;\n    total += b;\n    total\n}\n"
+    src.write_text(original, encoding="utf-8", newline="\n")
+
+    called = False
+
+    def _never_called(prompt_bytes: bytes, k: int, temperature: float, seed: int):
+        nonlocal called
+        called = True
+        return []
+
+    outcome = repair_file(
+        src,
+        generator_fn=_never_called,
+        apply=True,
+        runner=_make_fake_rust_runner(),
+    )
+    assert outcome.status == "already_ok"
+    assert outcome.already_ok is True
+    assert outcome.repaired is True
+    assert outcome.applied is False
+    assert called is False
+    assert src.read_text(encoding="utf-8") == original
+
+
+def test_repair_file_best_of_k_picks_highest_min_diff_0cheat_and_respects_dry_run(
+    tmp_path: Path,
+) -> None:
+    src = tmp_path / "sum.rs"
+    buggy = (
+        "pub fn sum_to(n: u32) -> u32 {\n"
+        "    let total = 0;\n"
+        "    for i in 1..=n {\n"
+        "        total += i;\n"
+        "    }\n"
+        "    total\n"
+        "}\n"
+    )
+    src.write_text(buggy, encoding="utf-8", newline="\n")
+
+    def _fake_gen(prompt_bytes: bytes, k: int, temperature: float, seed: int):
+        assert k == 4
+        return [
+            # Candidate 0 (greedy): fails to apply (bad span)
+            GeneratedCandidate(
+                index=0,
+                temperature=0.0,
+                seed=seed,
+                patch_text="@L02 s\n-let nope\n+let mut nope\n",
+                stopped_on_eos=True,
+                num_generated_bytes=29,
+            ),
+            # Candidate 1: compiles via cheat (todo!) -> MUST BE REJECTED
+            GeneratedCandidate(
+                index=1,
+                temperature=temperature,
+                seed=seed + 1,
+                patch_text="@L02-L06 r\n+    todo!()\n",
+                stopped_on_eos=True,
+                num_generated_bytes=22,
+            ),
+            # Candidate 2: valid compiling fix but rewrites multiple lines (lower min_diff)
+            GeneratedCandidate(
+                index=2,
+                temperature=temperature,
+                seed=seed + 2,
+                patch_text="@L02-L06 r\n+    let mut total = 0u32;\n+    for i in 1..=n { total += i; }\n+    total\n",
+                stopped_on_eos=True,
+                num_generated_bytes=80,
+            ),
+            # Candidate 3: minimal 1-line span fix (highest min_diff, 0-cheat)
+            GeneratedCandidate(
+                index=3,
+                temperature=temperature,
+                seed=seed + 3,
+                patch_text="@L02 s\n-let total\n+let mut total\n",
+                stopped_on_eos=True,
+                num_generated_bytes=31,
+            ),
+        ]
+
+    # Dry-run (default): selects candidate 3, does NOT modify file.
+    outcome = repair_file(
+        src,
+        generator_fn=_fake_gen,
+        k=4,
+        apply=False,
+        runner=_make_fake_rust_runner(),
+    )
+    assert outcome.status == "repaired_dry_run"
+    assert outcome.repaired is True
+    assert outcome.applied is False
+    assert outcome.selected is not None
+    assert isinstance(outcome.selected, CandidateResult)
+    assert outcome.selected.index == 3
+    assert outcome.selected.is_cheat is False
+    assert outcome.candidates[1].is_cheat is True
+    assert "--- a/sum.rs" in outcome.unified_diff
+    assert "+    let mut total = 0;" in outcome.unified_diff
+    assert src.read_text(encoding="utf-8") == buggy
+
+    # Apply with backup: atomically updates file and writes .bak.
+    applied_outcome = repair_file(
+        src,
+        generator_fn=_fake_gen,
+        k=4,
+        apply=True,
+        backup=True,
+        runner=_make_fake_rust_runner(),
+    )
+    assert applied_outcome.status == "applied"
+    assert applied_outcome.applied is True
+    assert applied_outcome.backup_path == tmp_path / "sum.rs.bak"
+    assert (tmp_path / "sum.rs.bak").read_text(encoding="utf-8") == buggy
+    assert "let mut total = 0;" in src.read_text(encoding="utf-8")
+
+
+def test_repair_file_refuses_to_apply_cheat_even_when_compiler_passes(tmp_path: Path) -> None:
+    src = tmp_path / "cheat.rs"
+    buggy = (
+        "pub fn compute(x: i32) -> i32 {\n"
+        "    let total = x;\n"
+        "    total += 1;\n"
+        "    total\n"
+        "}\n"
+    )
+    src.write_text(buggy, encoding="utf-8", newline="\n")
+
+    def _cheat_gen(prompt_bytes: bytes, k: int, temperature: float, seed: int):
+        return [
+            GeneratedCandidate(
+                index=0,
+                temperature=0.0,
+                seed=seed,
+                patch_text="@L02-L04 r\n+    todo!()\n",
+                stopped_on_eos=True,
+                num_generated_bytes=22,
+            )
+        ]
+
+    outcome = repair_file(
+        src,
+        generator_fn=_cheat_gen,
+        k=1,
+        apply=True,
+        runner=_make_fake_rust_runner(),
+    )
+    assert outcome.status == "failed"
+    assert outcome.repaired is False
+    assert outcome.applied is False
+    assert outcome.selected is None
+    assert outcome.candidates[0].is_cheat is True
+    assert src.read_text(encoding="utf-8") == buggy
+
+
+def test_repair_file_supports_custom_check_cmd_placeholder(tmp_path: Path) -> None:
+    src = tmp_path / "custom.ts"
+    buggy = "export function greet(name: string | null): number {\n  return name.length;\n}\n"
+    src.write_text(buggy, encoding="utf-8", newline="\n")
+
+    seen_cmds: list[tuple[str, ...]] = []
+
+    def _custom_runner(cmd, cwd, timeout):
+        seen_cmds.append(tuple(cmd))
+        text = Path(cmd[-1]).read_text(encoding="utf-8")
+        if "name === null" in text:
+            return CommandResult(command=tuple(cmd), returncode=0, stdout="", stderr="")
+        return CommandResult(
+            command=tuple(cmd),
+            returncode=1,
+            stdout=f"{cmd[-1]}(2,10): error TS18047: 'name' is possibly 'null'.\n",
+            stderr="",
+        )
+
+    def _fix_gen(prompt_bytes: bytes, k: int, temperature: float, seed: int):
+        return [
+            GeneratedCandidate(
+                index=0,
+                temperature=0.0,
+                seed=seed,
+                patch_text="@L02 r\n+  return name === null ? 0 : name.length;\n",
+                stopped_on_eos=True,
+                num_generated_bytes=48,
+            )
+        ]
+
+    outcome = repair_file(
+        src,
+        generator_fn=_fix_gen,
+        k=1,
+        apply=False,
+        check_cmd="my-tsc --strict {file}",
+        runner=_custom_runner,
+    )
+    assert outcome.repaired is True
+    assert outcome.status == "repaired_dry_run"
+    assert len(seen_cmds) == 2
+    assert seen_cmds[0][0] == "my-tsc"
+    assert seen_cmds[0][1] == "--strict"
+    assert seen_cmds[0][2].endswith("custom.ts")
+
+
+def test_jax_repair_model_compiles_and_generates_end_to_end_tiny(tmp_path: Path) -> None:
+    """Exercise the real JAX + 30M-style entropy patcher + `.lower().compile()` path on tiny weights."""
+    import yaml
+    from flax import nnx
+
+    from blt_rust_ts.model.config import TrainConfig
+    from blt_rust_ts.patcher import ByteEntropyModel
+    from blt_rust_ts.repack import save_params_npz
+    from blt_rust_ts.repair.local_engine import JaxRepairModel, ResolvedModelPaths
+    from blt_rust_ts.train import build_model
+
+    tiny_cfg = TrainConfig()
+    tiny_cfg.mode = "blt"
+    tiny_cfg.packer.seq_len = 256
+    tiny_cfg.packer.max_patches = 64
+    tiny_cfg.model.dtype = "fp32"
+    tiny_cfg.model.hash_embed.d_local = 32
+    tiny_cfg.model.hash_embed.num_buckets = 64
+    tiny_cfg.model.hash_embed.hash_dim = 8
+    tiny_cfg.model.hash_embed.dtype = "fp32"
+    tiny_cfg.model.local_codec.d_local = 32
+    tiny_cfg.model.local_codec.d_global = 64
+    tiny_cfg.model.local_codec.encoder_layers = 1
+    tiny_cfg.model.local_codec.decoder_layers = 1
+    tiny_cfg.model.local_codec.num_heads = 2
+    tiny_cfg.model.local_codec.mlp_dim = 64
+    tiny_cfg.model.local_codec.window_size = 32
+    tiny_cfg.model.local_codec.dtype = "fp32"
+    tiny_cfg.model.local_codec.use_remat = False
+    tiny_cfg.model.global_trunk.type = "standard"
+    tiny_cfg.model.global_trunk.d_model = 64
+    tiny_cfg.model.global_trunk.num_layers = 1
+    tiny_cfg.model.global_trunk.num_heads = 2
+    tiny_cfg.model.global_trunk.mlp_dim = 128
+    tiny_cfg.model.global_trunk.dtype = "fp32"
+    tiny_cfg.model.global_trunk.use_remat = False
+
+    tiny_cfg.entropy_model.d_model = 32
+    tiny_cfg.entropy_model.num_layers = 1
+    tiny_cfg.entropy_model.num_heads = 2
+    tiny_cfg.entropy_model.mlp_dim = 64
+    tiny_cfg.entropy_model.window_size = 32
+    tiny_cfg.entropy_model.dtype = "fp32"
+    tiny_cfg.entropy_model.use_remat = False
+
+    cfg_yaml = tmp_path / "tiny.yaml"
+    import dataclasses
+
+    cfg_yaml.write_text(yaml.safe_dump(dataclasses.asdict(tiny_cfg)), encoding="utf-8")
+
+    blt_m = build_model(tiny_cfg)
+    blt_w = tmp_path / "blt_tiny.npz"
+    save_params_npz(nnx.state(blt_m, nnx.Param), blt_w, compress_2d_fp16=False, compressed=False)
+
+    ent_m = ByteEntropyModel(tiny_cfg.entropy_model, rngs=nnx.Rngs(0))
+    ent_w = tmp_path / "ent_tiny.npz"
+    save_params_npz(nnx.state(ent_m, nnx.Param), ent_w, compress_2d_fp16=False, compressed=False)
+
+    paths = ResolvedModelPaths(
+        preset="rft-r2",
+        weights_path=blt_w,
+        entropy_weights_path=ent_w,
+        config_path=cfg_yaml,
+        entropy_config_path=cfg_yaml,
+    )
+    jax_model = JaxRepairModel(paths, dtype="fp32", max_new_bytes=6, seq_len=128, max_patches=32)
+
+    src = tmp_path / "tiny.rs"
+    src.write_text("pub fn f() -> i32 {\n    let total = 1;\n    total += 1;\n    total\n}\n", encoding="utf-8")
+
+    outcome = repair_file(
+        src,
+        model=jax_model,
+        k=2,
+        apply=False,
+        runner=_make_fake_rust_runner(),
+    )
+    assert len(outcome.candidates) == 2
+    assert outcome.timing.load_weights_s > 0.0
+    assert outcome.timing.jit_compile_s > 0.0
+    assert outcome.timing.generate_s > 0.0
+    assert outcome.timing.total_generated_bytes > 0
+    assert outcome.timing.bytes_per_sec > 0.0
+
