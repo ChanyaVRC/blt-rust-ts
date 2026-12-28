@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import io
 import json
 import os
 import tempfile
@@ -135,7 +136,8 @@ def load_params_npz(
     if not npz_path.is_file():
         raise FileNotFoundError(f"Weights .npz file not found: {npz_path}")
 
-    with np.load(npz_path, allow_pickle=False) as npz:
+    # Single sequential read avoids hundreds of small zip seeks over WSL2 /mnt/f (9p).
+    with np.load(io.BytesIO(npz_path.read_bytes()), allow_pickle=False) as npz:
         actual_keys = set(npz.files)
         expected_keys = set(expected_leaves.keys())
         if actual_keys != expected_keys:

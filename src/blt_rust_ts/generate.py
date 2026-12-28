@@ -140,7 +140,7 @@ class ByteGenerator:
         self.max_patches = eff_max_patches
         self.max_patch_len = int(model_cfg.local_codec.max_patch_len)
 
-        blt_model = BLTModel(model_cfg, rngs=nnx.Rngs(0))
+        blt_model = nnx.eval_shape(lambda: BLTModel(model_cfg, rngs=nnx.Rngs(0)))
         blt_graphdef, _, blt_rest = nnx.split(blt_model, nnx.Param, ...)
 
         @jax.jit
@@ -165,7 +165,7 @@ class ByteGenerator:
 
         self._entropy_fn: Any = None
         if entropy_model_cfg is not None:
-            ent_model = ByteEntropyModel(entropy_model_cfg, rngs=nnx.Rngs(0))
+            ent_model = nnx.eval_shape(lambda: ByteEntropyModel(entropy_model_cfg, rngs=nnx.Rngs(0)))
             ent_graphdef, _, ent_rest = nnx.split(ent_model, nnx.Param, ...)
 
             @jax.jit
@@ -315,7 +315,7 @@ class BatchedByteGenerator:
         self.last_full_steps: int = 0
         self.last_cached_steps: int = 0
 
-        blt_model = BLTModel(infer_cfg, rngs=nnx.Rngs(0))
+        blt_model = nnx.eval_shape(lambda: BLTModel(infer_cfg, rngs=nnx.Rngs(0)))
         blt_graphdef, _, blt_rest = nnx.split(blt_model, nnx.Param, ...)
         max_patch_len = self.max_patch_len
 
@@ -380,7 +380,7 @@ class BatchedByteGenerator:
         if entropy_model_cfg is not None:
             ent_infer_cfg = copy.deepcopy(entropy_model_cfg)
             ent_infer_cfg.use_remat = False
-            ent_model = ByteEntropyModel(ent_infer_cfg, rngs=nnx.Rngs(0))
+            ent_model = nnx.eval_shape(lambda: ByteEntropyModel(ent_infer_cfg, rngs=nnx.Rngs(0)))
             ent_graphdef, _, ent_rest = nnx.split(ent_model, nnx.Param, ...)
 
             @jax.jit
