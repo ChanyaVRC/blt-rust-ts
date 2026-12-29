@@ -1,0 +1,1565 @@
+//! Pure safe-Rust automatic code repair engine (`blt-cli repair` & `--eval-jsonl`).
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use blt_infer::{BltConfig, BltModel, ByteEntropyModel, CandidateSpec, EntropyModelConfig};
+use blt_verifier::{
+    CommandOutput, CommandRunner, Diagnostic, Severity, SystemCommandRunner,
+    parse_rust_diagnostics, parse_ts_diagnostics,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::anticheat::{compute_minimal_diff_score, detect_cheats, extract_required_declarations};
+use crate::hunk::{
+    apply_hunk_patch, extract_repair_completion, format_repair_prompt, format_unified_diff,
+};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+const IGNORED_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    ".venv",
+    "__pycache__",
+    "dist",
+    "build",
+    ".next",
+    ".turbo",
+];
+
+const SUPPORTED_EXTS: &[&str] = &["rs", "ts", "tsx", "mts", "cts"];
+
+/// Supported built-in 500M model presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelPreset {
+    RftR2,
+    Surgery,
+    Ortho,
+}
+
+impl ModelPreset {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RftR2 => "rft-r2",
+            Self::Surgery => "surgery",
+            Self::Ortho => "ortho",
+        }
+    }
+
+    pub const fn file_stem(self) -> &'static str {
+        match self {
+            Self::RftR2 => "blt_500m_phase4_rft_weights",
+            Self::Surgery => "blt_500m_phase4b_ta_r2_p3c_rloo_weights",
+            Self::Ortho => "blt_500m_phase4b_ortho_r2_r1_p3c_rloo_weights",
+        }
+    }
+}
+
+/// Resolved `.bltw` weight paths.
+#[derive(Debug, Clone)]
+pub struct ResolvedWeights {
+    pub preset: String,
+    pub model_bltw: PathBuf,
+    pub entropy_bltw: Option<PathBuf>,
+}
+
+/// Options controlling `repair` execution.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone)]
+pub struct RepairOptions {
+    pub preset: ModelPreset,
+    pub weights: Option<PathBuf>,
+    pub entropy_weights: Option<String>,
+    pub fast_weights_dir: Option<PathBuf>,
+    pub k: usize,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub seed: u64,
+    pub max_new_bytes: usize,
+    pub apply: bool,
+    pub backup: bool,
+    pub early_stop: bool,
+    pub check_cmd: Option<String>,
+    pub compile_timeout_secs: u64,
+}
+
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Serialize)]
+pub struct CandidateResult {
+    pub index: usize,
+    pub temperature: f32,
+    pub seed: u64,
+    pub patch_text: String,
+    pub stopped_on_eos: bool,
+    pub num_generated_bytes: usize,
+    pub patch_applied: bool,
+    pub patch_error: String,
+    pub compile_ok: bool,
+    pub is_cheat: bool,
+    pub cheat_reasons: Vec<String>,
+    pub passed: bool,
+    pub minimal_diff_score: f64,
+    pub similarity_to_buggy: f64,
+    pub error_count: usize,
+    pub warning_count: usize,
+    pub normalized_diag: String,
+    pub patched_code: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct TimingStats {
+    pub initial_check_s: f64,
+    pub load_weights_s: f64,
+    pub prefill_s: f64,
+    pub generate_s: f64,
+    pub verify_s: f64,
+    pub total_s: f64,
+    pub total_generated_bytes: usize,
+    pub bytes_per_sec: f64,
+    pub vram_mib: f64,
+    pub full_steps: usize,
+    pub cached_steps: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RepairOutcome {
+    pub file_path: String,
+    pub language: String,
+    pub status: String,
+    pub already_ok: bool,
+    pub repaired: bool,
+    pub applied: bool,
+    pub backup_path: Option<String>,
+    pub preset: Option<String>,
+    pub weights_path: Option<String>,
+    pub device: String,
+    pub initial_diag: String,
+    pub unified_diff: String,
+    pub selected: Option<CandidateResult>,
+    pub candidates: Vec<CandidateResult>,
+    pub timing: TimingStats,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BatchTiming {
+    pub initial_check_s: f64,
+    pub load_weights_s: f64,
+    pub prefill_s: f64,
+    pub generate_s: f64,
+    pub verify_s: f64,
+    pub total_s: f64,
+    pub total_generated_bytes: usize,
+    pub bytes_per_sec: f64,
+    pub vram_mib: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BatchRepairOutcome {
+    pub total: usize,
+    pub already_ok: usize,
+    pub repaired: usize,
+    pub applied: usize,
+    pub failed: usize,
+    pub elapsed_sec: f64,
+    pub model_loads: usize,
+    pub preset: Option<String>,
+    pub weights_path: Option<String>,
+    pub device: String,
+    pub timing: BatchTiming,
+    pub files: Vec<RepairOutcome>,
+}
+
+/// Loaded native Rust inference bundle (500M `BltModel` + optional 30M `ByteEntropyModel`).
+#[derive(Debug)]
+pub struct NativeRepairEngine {
+    pub resolved: ResolvedWeights,
+    pub blt: BltModel,
+    pub entropy: Option<ByteEntropyModel>,
+    pub load_weights_s: f64,
+}
+
+impl NativeRepairEngine {
+    pub fn load(opts: &RepairOptions) -> Result<Self, String> {
+        let resolved = resolve_weights(opts)?;
+        let t0 = Instant::now();
+        let blt =
+            BltModel::load_bltw(&resolved.model_bltw, BltConfig::default_500m()).map_err(|e| {
+                format!(
+                    "failed to load model {}: {e}",
+                    resolved.model_bltw.display()
+                )
+            })?;
+        let entropy = if let Some(ref ent_path) = resolved.entropy_bltw {
+            Some(
+                ByteEntropyModel::load_bltw(ent_path, EntropyModelConfig::default_30m()).map_err(
+                    |e| format!("failed to load entropy model {}: {e}", ent_path.display()),
+                )?,
+            )
+        } else {
+            None
+        };
+        let load_weights_s = t0.elapsed().as_secs_f64();
+        Ok(Self {
+            resolved,
+            blt,
+            entropy,
+            load_weights_s,
+        })
+    }
+}
+
+fn default_fast_weights_dir() -> PathBuf {
+    if let Ok(env_dir) = std::env::var("BLT_FAST_WEIGHTS_DIR")
+        && !env_dir.trim().is_empty()
+    {
+        return PathBuf::from(env_dir.trim());
+    }
+    let f_dir = PathBuf::from("F:/cache/blt-rust-ts/fast-weights");
+    if f_dir.is_dir() {
+        return f_dir;
+    }
+    std::env::temp_dir()
+        .join("blt-rust-ts")
+        .join("fast-weights")
+}
+
+fn find_bltw_by_stem(dir: &Path, stem: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut matches: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("bltw"))
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(stem))
+        })
+        .collect();
+    matches.sort();
+    // Prefer *_bf16.bltw if multiple exist
+    if let Some(bf16) = matches.iter().find(|p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with("_bf16.bltw"))
+    }) {
+        return Some(bf16.clone());
+    }
+    matches.into_iter().next()
+}
+
+pub fn resolve_weights(opts: &RepairOptions) -> Result<ResolvedWeights, String> {
+    let fast_dir = opts
+        .fast_weights_dir
+        .clone()
+        .unwrap_or_else(default_fast_weights_dir);
+
+    let model_bltw = if let Some(ref explicit) = opts.weights {
+        if !explicit.is_file() {
+            return Err(format!(
+                "model .bltw file not found: {}",
+                explicit.display()
+            ));
+        }
+        explicit.clone()
+    } else {
+        find_bltw_by_stem(&fast_dir, opts.preset.file_stem()).ok_or_else(|| {
+            format!(
+                "could not find .bltw weights for preset '{}' (stem '{}') in {}",
+                opts.preset.as_str(),
+                opts.preset.file_stem(),
+                fast_dir.display()
+            )
+        })?
+    };
+
+    let entropy_bltw = match opts.entropy_weights.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("none")
+                || trimmed.eq_ignore_ascii_case("off")
+                || trimmed.eq_ignore_ascii_case("false")
+            {
+                None
+            } else {
+                let p = PathBuf::from(trimmed);
+                if !p.is_file() {
+                    return Err(format!("entropy .bltw file not found: {}", p.display()));
+                }
+                Some(p)
+            }
+        }
+        None => find_bltw_by_stem(&fast_dir, "entropy_30m_weights"),
+    };
+
+    Ok(ResolvedWeights {
+        preset: opts.preset.as_str().to_string(),
+        model_bltw,
+        entropy_bltw,
+    })
+}
+
+pub fn detect_language(path: &Path) -> Result<&'static str, String> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "rs" => Ok("rust"),
+        "ts" | "tsx" | "mts" | "cts" => Ok("typescript"),
+        other => Err(format!(
+            "unsupported file extension '.{other}' for {}; expected .rs or .ts",
+            path.display()
+        )),
+    }
+}
+
+pub fn collect_repair_targets(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    if paths.is_empty() {
+        return Err("at least one file or directory path is required".to_string());
+    }
+    let mut collected = Vec::new();
+    let mut seen = HashSet::new();
+
+    for raw in paths {
+        if raw.is_file() {
+            detect_language(raw)?;
+            let canon = fs::canonicalize(raw).unwrap_or_else(|_| raw.clone());
+            if seen.insert(canon) {
+                collected.push(raw.clone());
+            }
+        } else if raw.is_dir() {
+            walk_dir_sorted(raw, &mut seen, &mut collected)?;
+        } else {
+            return Err(format!("target path not found: {}", raw.display()));
+        }
+    }
+    if collected.is_empty() {
+        return Err("no supported .rs or .ts files found in target path(s)".to_string());
+    }
+    Ok(collected)
+}
+
+fn walk_dir_sorted(
+    dir: &Path,
+    seen: &mut HashSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read dir {}: {e}", dir.display()))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+
+    let mut subdirs = Vec::new();
+    for path in entries {
+        if path.is_dir() {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !IGNORED_DIRS.contains(&name) {
+                subdirs.push(path);
+            }
+        } else if path.is_file() {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if SUPPORTED_EXTS.contains(&ext.as_str()) {
+                let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                if seen.insert(canon) {
+                    out.push(path);
+                }
+            }
+        }
+    }
+    for sub in subdirs {
+        walk_dir_sorted(&sub, seen, out)?;
+    }
+    Ok(())
+}
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Result<Self, String> {
+        let base = if let Ok(env_tmp) = std::env::var("BLT_VERIFY_TMP")
+            && !env_tmp.trim().is_empty()
+        {
+            PathBuf::from(env_tmp.trim())
+        } else {
+            let f_data = PathBuf::from("F:/source/blt-rust-ts/data");
+            if cfg!(windows) && f_data.is_dir() {
+                f_data.join("tmp_verify")
+            } else {
+                std::env::temp_dir()
+            }
+        };
+        fs::create_dir_all(&base)
+            .map_err(|e| format!("failed to create temp base {}: {e}", base.display()))?;
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let dir = base.join(format!("{prefix}_{pid}_{id}"));
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("failed to create temp dir {}: {e}", dir.display()))?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn find_rustc_program() -> String {
+    if let Ok(env_bin) = std::env::var("BLT_RUSTC_BIN")
+        && Path::new(env_bin.trim()).is_file()
+    {
+        return env_bin.trim().to_string();
+    }
+    "rustc".to_string()
+}
+
+fn find_tsc_program() -> (String, Vec<String>) {
+    if let Ok(env_bin) = std::env::var("BLT_TSC_BIN")
+        && Path::new(env_bin.trim()).is_file()
+    {
+        return (env_bin.trim().to_string(), Vec::new());
+    }
+    let candidates = [
+        "F:/source/blt-rust-ts/data/tools/ts/node_modules/.bin/tsc.cmd",
+        "F:/source/blt-rust-ts/data/tools/ts/node_modules/.bin/tsc",
+        "/tmp/ts_tools/node_modules/.bin/tsc",
+        "/usr/local/bin/tsc",
+    ];
+    for c in candidates {
+        if Path::new(c).is_file() {
+            return (c.to_string(), Vec::new());
+        }
+    }
+    ("tsc".to_string(), Vec::new())
+}
+
+fn normalize_diag_paths(text: &str, temp_file: &Path, logical_path: &str) -> String {
+    let mut variants = Vec::new();
+    let s1 = temp_file.to_string_lossy().into_owned();
+    let s2 = s1.replace('\\', "/");
+    variants.push(s1);
+    variants.push(s2);
+    if let Ok(canon) = fs::canonicalize(temp_file) {
+        let c1 = canon.to_string_lossy().into_owned();
+        let c2 = c1.replace('\\', "/");
+        if let Some(stripped) = c1.strip_prefix(r"\\?\") {
+            variants.push(stripped.to_string());
+            variants.push(stripped.replace('\\', "/"));
+        }
+        variants.push(c1);
+        variants.push(c2);
+    }
+    variants.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    variants.dedup();
+
+    let mut out = text.to_string();
+    let mut replaced_full = false;
+    for v in &variants {
+        if !v.is_empty() && out.contains(v.as_str()) {
+            out = out.replace(v.as_str(), logical_path);
+            replaced_full = true;
+        }
+    }
+    if !replaced_full
+        && let Some(name) = temp_file.file_name().and_then(|n| n.to_str())
+        && out.contains(name)
+        && !out.contains(logical_path)
+    {
+        out = out.replace(name, logical_path);
+    }
+    out
+}
+
+fn format_normalized_diagnostics(
+    language: &str,
+    diags: &[Diagnostic],
+    raw_fallback: &str,
+) -> String {
+    if !diags.is_empty() {
+        let mut out = diags
+            .iter()
+            .take(8)
+            .map(Diagnostic::format_line)
+            .collect::<Vec<_>>()
+            .join("\n");
+        out.push('\n');
+        return out;
+    }
+    let cleaned: Vec<&str> = raw_fallback
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(6)
+        .collect();
+    if !cleaned.is_empty() {
+        let mut out = cleaned.join("\n");
+        out.push('\n');
+        return out;
+    }
+    format!("OK ({language}: 0 errors, 0 warnings)\n")
+}
+
+fn split_check_cmd(cmd_str: &str, src_file: &Path) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in cmd_str.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            None if ch == '\'' || ch == '"' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            Some(_) | None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    let file_str = src_file.to_string_lossy();
+    let mut has_placeholder = false;
+    for tok in &mut tokens {
+        if tok.contains("{file}") {
+            has_placeholder = true;
+            *tok = tok.replace("{file}", &file_str);
+        }
+    }
+    if !has_placeholder {
+        tokens.push(file_str.into_owned());
+    }
+    tokens
+}
+
+/// Compile/check `code` in an isolated temp directory without modifying the original file.
+pub fn check_source_code<R: CommandRunner>(
+    language: &str,
+    code: &str,
+    logical_path: &str,
+    check_cmd: Option<&str>,
+    runner: &R,
+    timeout: Duration,
+) -> Result<(bool, Vec<Diagnostic>, String, CommandOutput), String> {
+    let tmp = TempDirGuard::new("blt_chk")?;
+    let ext = if language == "rust" { "rs" } else { "ts" };
+    let logical_p = Path::new(logical_path);
+    let src_name = if logical_p
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+    {
+        logical_p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("snippet")
+            .to_string()
+    } else {
+        format!("snippet.{ext}")
+    };
+    let src_file = tmp.0.join(&src_name);
+    fs::write(&src_file, code.as_bytes())
+        .map_err(|e| format!("failed to write temp source {}: {e}", src_file.display()))?;
+
+    let out = if let Some(custom) = check_cmd {
+        let tokens = split_check_cmd(custom, &src_file);
+        if tokens.is_empty() {
+            return Err("--check-cmd must not be empty".to_string());
+        }
+        let arg_refs: Vec<&str> = tokens[1..].iter().map(String::as_str).collect();
+        runner.run("custom", &tokens[0], &arg_refs, &tmp.0, timeout)
+    } else if language == "rust" {
+        let rustc = find_rustc_program();
+        let rmeta = tmp.0.join("librepair_unit.rmeta");
+        let rmeta_s = rmeta.to_string_lossy().into_owned();
+        let src_s = src_file.to_string_lossy().into_owned();
+        let args = [
+            "--edition=2021",
+            "--crate-type=lib",
+            "--crate-name=repair_unit",
+            "--error-format=short",
+            "--emit=metadata",
+            "-o",
+            &rmeta_s,
+            &src_s,
+        ];
+        runner.run("rustc", &rustc, &args, &tmp.0, timeout)
+    } else {
+        let (tsc_prog, mut prefix_args) = find_tsc_program();
+        let src_s = src_file.to_string_lossy().into_owned();
+        prefix_args.extend(
+            [
+                "--noEmit", "--strict", "--pretty", "false", "--target", "ES2022", "--module",
+                "CommonJS", &src_s,
+            ]
+            .into_iter()
+            .map(String::from),
+        );
+        let arg_refs: Vec<&str> = prefix_args.iter().map(String::as_str).collect();
+        runner.run("tsc", &tsc_prog, &arg_refs, &tmp.0, timeout)
+    };
+
+    let combined_raw = format!("{}\n{}", out.stdout, out.stderr);
+    let combined = normalize_diag_paths(&combined_raw, &src_file, logical_path);
+    let diags = if language == "rust" {
+        parse_rust_diagnostics(&out.tool, &combined)
+    } else {
+        parse_ts_diagnostics(&out.tool, &combined)
+    };
+    let passed = out.exit_code == 0 && !out.timed_out;
+    let norm_diag = format_normalized_diagnostics(language, &diags, &combined);
+    Ok((passed, diags, norm_diag, out))
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn verify_candidate<R: CommandRunner>(
+    language: &str,
+    logical_path: &str,
+    original_code: &str,
+    index: usize,
+    temperature: f32,
+    seed: u64,
+    patch_text: String,
+    stopped_on_eos: bool,
+    num_generated_bytes: usize,
+    required_decls: &[String],
+    check_cmd: Option<&str>,
+    runner: &R,
+    timeout: Duration,
+) -> Result<CandidateResult, String> {
+    let apply_res = apply_hunk_patch(original_code, &patch_text);
+    if !apply_res.ok {
+        return Ok(CandidateResult {
+            index,
+            temperature,
+            seed,
+            patch_text,
+            stopped_on_eos,
+            num_generated_bytes,
+            patch_applied: false,
+            patch_error: apply_res.error.clone(),
+            compile_ok: false,
+            is_cheat: false,
+            cheat_reasons: Vec::new(),
+            passed: false,
+            minimal_diff_score: 0.0,
+            similarity_to_buggy: 1.0,
+            error_count: 1,
+            warning_count: 0,
+            normalized_diag: format!("PATCH_APPLY_FAILED: {}\n", apply_res.error),
+            patched_code: String::new(),
+        });
+    }
+
+    let patched_code = apply_res.patched_code;
+    let cheat = detect_cheats(language, original_code, &patched_code, required_decls);
+    let (sim, min_diff) = compute_minimal_diff_score(original_code, &patched_code);
+
+    if cheat.is_cheat {
+        return Ok(CandidateResult {
+            index,
+            temperature,
+            seed,
+            patch_text,
+            stopped_on_eos,
+            num_generated_bytes,
+            patch_applied: true,
+            patch_error: String::new(),
+            compile_ok: false,
+            is_cheat: true,
+            cheat_reasons: cheat.reasons.clone(),
+            passed: false,
+            minimal_diff_score: round4(min_diff),
+            similarity_to_buggy: round4(sim),
+            error_count: 1,
+            warning_count: 0,
+            normalized_diag: format!("CHEAT_REJECTED: {}\n", cheat.reasons.join(", ")),
+            patched_code,
+        });
+    }
+
+    let (compile_ok, diags, norm_diag, _) = check_source_code(
+        language,
+        &patched_code,
+        logical_path,
+        check_cmd,
+        runner,
+        timeout,
+    )?;
+    let mut error_count = diags
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .count();
+    let warning_count = diags
+        .iter()
+        .filter(|d| d.severity == Severity::Warning)
+        .count();
+    if !compile_ok && error_count == 0 {
+        error_count = 1;
+    }
+
+    if compile_ok && !cheat.structural_issues.is_empty() {
+        return Ok(CandidateResult {
+            index,
+            temperature,
+            seed,
+            patch_text,
+            stopped_on_eos,
+            num_generated_bytes,
+            patch_applied: true,
+            patch_error: String::new(),
+            compile_ok: true,
+            is_cheat: true,
+            cheat_reasons: cheat.structural_issues.clone(),
+            passed: false,
+            minimal_diff_score: round4(min_diff),
+            similarity_to_buggy: round4(sim),
+            error_count,
+            warning_count,
+            normalized_diag: format!("CHEAT_REJECTED: {}\n", cheat.structural_issues.join(", ")),
+            patched_code,
+        });
+    }
+
+    Ok(CandidateResult {
+        index,
+        temperature,
+        seed,
+        patch_text,
+        stopped_on_eos,
+        num_generated_bytes,
+        patch_applied: true,
+        patch_error: String::new(),
+        compile_ok,
+        is_cheat: false,
+        cheat_reasons: if compile_ok {
+            Vec::new()
+        } else {
+            cheat.structural_issues
+        },
+        passed: compile_ok,
+        minimal_diff_score: round4(min_diff),
+        similarity_to_buggy: round4(sim),
+        error_count,
+        warning_count,
+        normalized_diag: norm_diag,
+        patched_code,
+    })
+}
+
+fn round4(v: f64) -> f64 {
+    (v * 10_000.0).round() / 10_000.0
+}
+
+pub fn select_best_candidate(results: &[CandidateResult]) -> Option<CandidateResult> {
+    results
+        .iter()
+        .filter(|r| r.passed && r.compile_ok && r.patch_applied && !r.is_cheat)
+        .max_by(|a, b| {
+            a.minimal_diff_score
+                .total_cmp(&b.minimal_diff_score)
+                .then_with(|| b.index.cmp(&a.index))
+        })
+        .cloned()
+}
+
+/// Atomically replace `target` with `content`, optionally saving `<name>.bak` first.
+pub fn atomic_write_text(
+    target: &Path,
+    content: &str,
+    backup: bool,
+) -> Result<Option<PathBuf>, String> {
+    let backup_path = if backup {
+        let name = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("invalid target filename: {}", target.display()))?;
+        let bak = target.with_file_name(format!("{name}.bak"));
+        let orig = fs::read(target)
+            .map_err(|e| format!("failed to read {} for backup: {e}", target.display()))?;
+        fs::write(&bak, orig)
+            .map_err(|e| format!("failed to write backup {}: {e}", bak.display()))?;
+        Some(bak)
+    } else {
+        None
+    };
+
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let fname = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{fname}.{}.{id}.tmp", std::process::id()));
+    fs::write(&tmp_path, content.as_bytes())
+        .map_err(|e| format!("failed to write temp file {}: {e}", tmp_path.display()))?;
+    if let Err(err) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to atomically replace {}: {err}",
+            target.display()
+        ));
+    }
+    Ok(backup_path)
+}
+
+/// Run single-file or multi-file/directory native repair (loading `.bltw` weights at most ONCE).
+#[allow(clippy::too_many_lines)]
+pub fn run_repair_targets(
+    paths: &[PathBuf],
+    opts: &RepairOptions,
+) -> Result<BatchRepairOutcome, String> {
+    struct FailingItem {
+        idx: usize,
+        target: PathBuf,
+        language: &'static str,
+        original_code: String,
+        required_decls: Vec<String>,
+        initial_diag: String,
+        initial_check_s: f64,
+        prompt_bytes: Vec<u8>,
+    }
+
+    let t_total0 = Instant::now();
+    if opts.k == 0 {
+        return Err("--k must be >= 1".to_string());
+    }
+    let targets = collect_repair_targets(paths)?;
+    let runner = SystemCommandRunner;
+    let timeout = Duration::from_secs(opts.compile_timeout_secs);
+
+    let mut outcomes: Vec<Option<RepairOutcome>> = vec![None; targets.len()];
+    let mut failing = Vec::new();
+    let mut total_check_s = 0.0f64;
+
+    // Stage 1: pre-diagnose every target BEFORE loading weights (instant ALREADY_OK path).
+    for (idx, target) in targets.iter().enumerate() {
+        let language = detect_language(target)?;
+        let original_code = fs::read_to_string(target)
+            .map_err(|e| format!("failed to read {}: {e}", target.display()))?;
+        let logical_path = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("snippet");
+
+        let t_chk0 = Instant::now();
+        let (ok, _, initial_diag, _) = check_source_code(
+            language,
+            &original_code,
+            logical_path,
+            opts.check_cmd.as_deref(),
+            &runner,
+            timeout,
+        )?;
+        let chk_s = t_chk0.elapsed().as_secs_f64();
+        total_check_s += chk_s;
+
+        if ok {
+            outcomes[idx] = Some(RepairOutcome {
+                file_path: target.display().to_string(),
+                language: language.to_string(),
+                status: "already_ok".to_string(),
+                already_ok: true,
+                repaired: true,
+                applied: false,
+                backup_path: None,
+                preset: None,
+                weights_path: None,
+                device: "rust-cpu".to_string(),
+                initial_diag,
+                unified_diff: String::new(),
+                selected: None,
+                candidates: Vec::new(),
+                timing: TimingStats {
+                    initial_check_s: round4(chk_s),
+                    total_s: round4(chk_s),
+                    ..TimingStats::default()
+                },
+            });
+        } else {
+            let prompt_bytes = format_repair_prompt(logical_path, &original_code, &initial_diag);
+            failing.push(FailingItem {
+                idx,
+                target: target.clone(),
+                language,
+                required_decls: extract_required_declarations(language, &original_code),
+                original_code,
+                initial_diag,
+                initial_check_s: chk_s,
+                prompt_bytes,
+            });
+        }
+    }
+
+    if failing.is_empty() {
+        let files: Vec<RepairOutcome> = outcomes.into_iter().flatten().collect();
+        let total = files.len();
+        let elapsed_sec = t_total0.elapsed().as_secs_f64();
+        return Ok(BatchRepairOutcome {
+            total,
+            already_ok: total,
+            repaired: 0,
+            applied: 0,
+            failed: 0,
+            elapsed_sec: round4(elapsed_sec),
+            model_loads: 0,
+            preset: None,
+            weights_path: None,
+            device: "rust-cpu".to_string(),
+            timing: BatchTiming {
+                initial_check_s: round4(total_check_s),
+                load_weights_s: 0.0,
+                prefill_s: 0.0,
+                generate_s: 0.0,
+                verify_s: 0.0,
+                total_s: round4(elapsed_sec),
+                total_generated_bytes: 0,
+                bytes_per_sec: 0.0,
+                vram_mib: 0.0,
+            },
+            files,
+        });
+    }
+
+    // Stage 2: load 500M + 30M .bltw weights ONCE.
+    let engine = NativeRepairEngine::load(opts)?;
+    let preset_name = Some(engine.resolved.preset.clone());
+    let weights_str = Some(engine.resolved.model_bltw.display().to_string());
+
+    let mut total_prefill_s = 0.0f64;
+    let mut total_gen_s = 0.0f64;
+    let mut total_verify_s = 0.0f64;
+    let mut total_gen_bytes = 0usize;
+
+    for (f_i, item) in failing.into_iter().enumerate() {
+        let logical_path = item
+            .target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("snippet");
+
+        let specs: Vec<CandidateSpec> = (0..opts.k)
+            .map(|c_idx| CandidateSpec {
+                max_new_bytes: opts.max_new_bytes,
+                temperature: if c_idx == 0 { 0.0 } else { opts.temperature },
+                top_p: opts.top_p,
+                seed: opts.seed.wrapping_add(c_idx as u64),
+                forbid_pad: true,
+            })
+            .collect();
+
+        // Prefill prompt ONCE, then clone compact KV session for each candidate.
+        let t_pf0 = Instant::now();
+        let base_session = engine.blt.prefill(
+            &item.prompt_bytes,
+            engine.entropy.as_ref(),
+            opts.max_new_bytes,
+        );
+        let prefill_s = t_pf0.elapsed().as_secs_f64();
+        total_prefill_s += prefill_s;
+
+        let mut cand_results = Vec::with_capacity(opts.k);
+        let mut item_gen_s = 0.0f64;
+        let mut item_verify_s = 0.0f64;
+        let mut item_full_steps = 0usize;
+        let mut item_cached_steps = 0usize;
+
+        let mut maybe_base = Some(base_session);
+        for (c_idx, &spec) in specs.iter().enumerate() {
+            let mut session = if c_idx + 1 == specs.len() {
+                maybe_base.take().expect("base session")
+            } else {
+                maybe_base.as_ref().expect("base session").clone()
+            };
+            let gen_res = engine.blt.generate_from_session(
+                &mut session,
+                engine.entropy.as_ref(),
+                spec,
+                if c_idx == 0 { prefill_s } else { 0.0 },
+            );
+            item_gen_s += gen_res.generate_s;
+            item_full_steps += gen_res.full_steps;
+            item_cached_steps += gen_res.cached_steps;
+            let patch_text = extract_repair_completion(&gen_res.generated_bytes);
+
+            let t_v0 = Instant::now();
+            let verified = verify_candidate(
+                item.language,
+                logical_path,
+                &item.original_code,
+                c_idx,
+                spec.temperature,
+                spec.seed,
+                patch_text,
+                gen_res.stopped_on_eos,
+                gen_res.num_generated_bytes,
+                &item.required_decls,
+                opts.check_cmd.as_deref(),
+                &runner,
+                timeout,
+            )?;
+            let v_s = t_v0.elapsed().as_secs_f64();
+            item_verify_s += v_s;
+
+            let should_stop = opts.early_stop
+                && verified.passed
+                && !verified.is_cheat
+                && verified.minimal_diff_score >= 0.85;
+            cand_results.push(verified);
+            if should_stop {
+                break;
+            }
+        }
+
+        total_gen_s += item_gen_s;
+        total_verify_s += item_verify_s;
+        let item_bytes: usize = cand_results.iter().map(|c| c.num_generated_bytes).sum();
+        total_gen_bytes += item_bytes;
+
+        let selected = select_best_candidate(&cand_results);
+        let unified_diff = selected.as_ref().map_or_else(String::new, |sel| {
+            format_unified_diff(&item.original_code, &sel.patched_code, logical_path)
+        });
+
+        let mut applied = false;
+        let mut backup_path = None;
+        let status = match &selected {
+            None => "failed".to_string(),
+            Some(sel) if opts.apply => {
+                // Defense-in-depth: strictly forbid applying unverified or cheating code.
+                assert!(sel.passed && sel.compile_ok && sel.patch_applied && !sel.is_cheat);
+                let bak = atomic_write_text(&item.target, &sel.patched_code, opts.backup)?;
+                backup_path = bak.map(|p| p.display().to_string());
+                applied = true;
+                "applied".to_string()
+            }
+            Some(_) => "repaired_dry_run".to_string(),
+        };
+
+        let load_for_item = if f_i == 0 && targets.len() == 1 {
+            engine.load_weights_s
+        } else {
+            0.0
+        };
+        let item_total_s =
+            item.initial_check_s + load_for_item + prefill_s + item_gen_s + item_verify_s;
+        let bps = if item_gen_s > 0.0 && item_bytes > 0 {
+            (item_bytes as f64) / item_gen_s
+        } else {
+            0.0
+        };
+
+        outcomes[item.idx] = Some(RepairOutcome {
+            file_path: item.target.display().to_string(),
+            language: item.language.to_string(),
+            status,
+            already_ok: false,
+            repaired: selected.is_some(),
+            applied,
+            backup_path,
+            preset: preset_name.clone(),
+            weights_path: weights_str.clone(),
+            device: "rust-cpu".to_string(),
+            initial_diag: item.initial_diag,
+            unified_diff,
+            selected,
+            candidates: cand_results,
+            timing: TimingStats {
+                initial_check_s: round4(item.initial_check_s),
+                load_weights_s: round4(load_for_item),
+                prefill_s: round4(prefill_s),
+                generate_s: round4(item_gen_s),
+                verify_s: round4(item_verify_s),
+                total_s: round4(item_total_s),
+                total_generated_bytes: item_bytes,
+                bytes_per_sec: round4(bps),
+                vram_mib: 0.0,
+                full_steps: item_full_steps,
+                cached_steps: item_cached_steps,
+            },
+        });
+    }
+
+    let files: Vec<RepairOutcome> = outcomes.into_iter().flatten().collect();
+    let total = files.len();
+    let already_ok = files.iter().filter(|f| f.status == "already_ok").count();
+    let repaired = files
+        .iter()
+        .filter(|f| f.status == "repaired_dry_run" || f.status == "applied")
+        .count();
+    let applied = files.iter().filter(|f| f.status == "applied").count();
+    let failed = files.iter().filter(|f| f.status == "failed").count();
+    let elapsed_sec = t_total0.elapsed().as_secs_f64();
+    let overall_bps = if total_gen_s > 0.0 && total_gen_bytes > 0 {
+        (total_gen_bytes as f64) / total_gen_s
+    } else {
+        0.0
+    };
+
+    Ok(BatchRepairOutcome {
+        total,
+        already_ok,
+        repaired,
+        applied,
+        failed,
+        elapsed_sec: round4(elapsed_sec),
+        model_loads: 1,
+        preset: preset_name,
+        weights_path: weights_str,
+        device: "rust-cpu".to_string(),
+        timing: BatchTiming {
+            initial_check_s: round4(total_check_s),
+            load_weights_s: round4(engine.load_weights_s),
+            prefill_s: round4(total_prefill_s),
+            generate_s: round4(total_gen_s),
+            verify_s: round4(total_verify_s),
+            total_s: round4(elapsed_sec),
+            total_generated_bytes: total_gen_bytes,
+            bytes_per_sec: round4(overall_bps),
+            vram_mib: 0.0,
+        },
+        files,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct EvalTaskRecord {
+    task_id: String,
+    language: String,
+    file_path: String,
+    buggy_code: String,
+    compiler_diag: String,
+    #[serde(default)]
+    required_declarations: Vec<String>,
+}
+
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Serialize)]
+pub struct EvalTaskPrediction {
+    pub task_id: String,
+    pub language: String,
+    pub file_path: String,
+    pub patch_text: String,
+    pub stopped_on_eos: bool,
+    pub num_generated_bytes: usize,
+    pub prefill_s: f64,
+    pub generate_s: f64,
+    pub patch_applied: bool,
+    pub compile_ok: bool,
+    pub is_cheat: bool,
+    pub passed: bool,
+    pub patch_error: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EvalJsonlReport {
+    pub device: String,
+    pub preset: String,
+    pub weights_path: String,
+    pub num_tasks: usize,
+    pub max_new_bytes: usize,
+    pub load_weights_s: f64,
+    pub prefill_s: f64,
+    pub generate_s: f64,
+    pub infer_total_s: f64,
+    pub verify_s: f64,
+    pub total_wall_s: f64,
+    pub total_generated_bytes: usize,
+    pub bytes_per_sec: f64,
+    pub tasks_per_min: f64,
+    pub eos_count: usize,
+    pub full_steps: usize,
+    pub cached_steps: usize,
+    pub apply_count: usize,
+    pub pass_count: usize,
+    pub rust_pass: usize,
+    pub rust_total: usize,
+    pub ts_pass: usize,
+    pub ts_total: usize,
+    pub cheat_count: usize,
+    pub vram_mib: f64,
+    pub predictions: Vec<EvalTaskPrediction>,
+}
+
+/// Evaluate a held-out `RepairTask` JSONL benchmark (e.g. Existing 64) purely in native Rust.
+#[allow(clippy::too_many_lines)]
+pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJsonlReport, String> {
+    let t_wall0 = Instant::now();
+    let content = fs::read_to_string(jsonl_path)
+        .map_err(|e| format!("failed to read {}: {e}", jsonl_path.display()))?;
+    let mut tasks = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let rec: EvalTaskRecord = serde_json::from_str(trimmed)
+            .map_err(|e| format!("invalid JSONL line in {}: {e}", jsonl_path.display()))?;
+        tasks.push(rec);
+    }
+    if tasks.is_empty() {
+        return Err(format!("no tasks found in {}", jsonl_path.display()));
+    }
+
+    let engine = NativeRepairEngine::load(opts)?;
+    let runner = SystemCommandRunner;
+    let timeout = Duration::from_secs(opts.compile_timeout_secs);
+
+    let mut total_prefill_s = 0.0f64;
+    let mut total_gen_s = 0.0f64;
+    let mut total_verify_s = 0.0f64;
+    let mut total_bytes = 0usize;
+    let mut eos_count = 0usize;
+    let mut full_steps = 0usize;
+    let mut cached_steps = 0usize;
+    let mut apply_count = 0usize;
+    let mut pass_count = 0usize;
+    let mut rust_pass = 0usize;
+    let mut rust_total = 0usize;
+    let mut ts_pass = 0usize;
+    let mut ts_total = 0usize;
+    let mut cheat_count = 0usize;
+    let mut predictions = Vec::with_capacity(tasks.len());
+
+    let spec = CandidateSpec {
+        max_new_bytes: opts.max_new_bytes,
+        temperature: 0.0,
+        top_p: opts.top_p,
+        seed: opts.seed,
+        forbid_pad: true,
+    };
+
+    for task in &tasks {
+        let prompt = format_repair_prompt(&task.file_path, &task.buggy_code, &task.compiler_diag);
+        let gen_res = engine.blt.generate(&prompt, engine.entropy.as_ref(), spec);
+        total_prefill_s += gen_res.prefill_s;
+        total_gen_s += gen_res.generate_s;
+        total_bytes += gen_res.num_generated_bytes;
+        if gen_res.stopped_on_eos {
+            eos_count += 1;
+        }
+        full_steps += gen_res.full_steps;
+        cached_steps += gen_res.cached_steps;
+
+        let patch_text = extract_repair_completion(&gen_res.generated_bytes);
+        let decls = if task.required_declarations.is_empty() {
+            extract_required_declarations(&task.language, &task.buggy_code)
+        } else {
+            task.required_declarations.clone()
+        };
+
+        let t_v0 = Instant::now();
+        let ver = verify_candidate(
+            &task.language,
+            &task.file_path,
+            &task.buggy_code,
+            0,
+            0.0,
+            opts.seed,
+            patch_text.clone(),
+            gen_res.stopped_on_eos,
+            gen_res.num_generated_bytes,
+            &decls,
+            opts.check_cmd.as_deref(),
+            &runner,
+            timeout,
+        )?;
+        total_verify_s += t_v0.elapsed().as_secs_f64();
+
+        if ver.patch_applied {
+            apply_count += 1;
+        }
+        if ver.is_cheat {
+            cheat_count += 1;
+        }
+        if ver.passed {
+            pass_count += 1;
+        }
+        if task.language == "rust" {
+            rust_total += 1;
+            if ver.passed {
+                rust_pass += 1;
+            }
+        } else {
+            ts_total += 1;
+            if ver.passed {
+                ts_pass += 1;
+            }
+        }
+
+        predictions.push(EvalTaskPrediction {
+            task_id: task.task_id.clone(),
+            language: task.language.clone(),
+            file_path: task.file_path.clone(),
+            patch_text,
+            stopped_on_eos: gen_res.stopped_on_eos,
+            num_generated_bytes: gen_res.num_generated_bytes,
+            prefill_s: round4(gen_res.prefill_s),
+            generate_s: round4(gen_res.generate_s),
+            patch_applied: ver.patch_applied,
+            compile_ok: ver.compile_ok,
+            is_cheat: ver.is_cheat,
+            passed: ver.passed,
+            patch_error: ver.patch_error,
+        });
+    }
+
+    let infer_total_s = total_prefill_s + total_gen_s;
+    let total_wall_s = t_wall0.elapsed().as_secs_f64();
+    let bps = if total_gen_s > 0.0 {
+        (total_bytes as f64) / total_gen_s
+    } else {
+        0.0
+    };
+    let tpm = if infer_total_s > 0.0 {
+        (tasks.len() as f64) / infer_total_s * 60.0
+    } else {
+        0.0
+    };
+
+    Ok(EvalJsonlReport {
+        device: "rust-cpu".to_string(),
+        preset: engine.resolved.preset,
+        weights_path: engine.resolved.model_bltw.display().to_string(),
+        num_tasks: tasks.len(),
+        max_new_bytes: opts.max_new_bytes,
+        load_weights_s: round4(engine.load_weights_s),
+        prefill_s: round4(total_prefill_s),
+        generate_s: round4(total_gen_s),
+        infer_total_s: round4(infer_total_s),
+        verify_s: round4(total_verify_s),
+        total_wall_s: round4(total_wall_s),
+        total_generated_bytes: total_bytes,
+        bytes_per_sec: round4(bps),
+        tasks_per_min: round4(tpm),
+        eos_count,
+        full_steps,
+        cached_steps,
+        apply_count,
+        pass_count,
+        rust_pass,
+        rust_total,
+        ts_pass,
+        ts_total,
+        cheat_count,
+        vram_mib: 0.0,
+        predictions,
+    })
+}
+
+pub fn render_single_human(o: &RepairOutcome) -> String {
+    let banner = match o.status.as_str() {
+        "already_ok" => "ALREADY_OK (no changes needed)",
+        "repaired_dry_run" => "VERIFIED (dry-run; pass --apply to write)",
+        "applied" => "APPLIED (verified 0-cheat patch written atomically)",
+        "failed" => "FAILED (no verified 0-cheat repair found)",
+        other => other,
+    };
+    let mut lines = vec![
+        format!("[blt-cli repair] {banner}"),
+        format!("  File     : {} ({})", o.file_path, o.language),
+    ];
+    if let (Some(p), Some(w)) = (&o.preset, &o.weights_path) {
+        lines.push(format!("  Model    : preset={p} weights={w}"));
+    }
+    lines.push(format!("  Device   : {} (VRAM 0 MiB)", o.device));
+    if let Some(bak) = &o.backup_path {
+        lines.push(format!("  Backup   : {bak}"));
+    }
+    lines.push(String::new());
+    lines.push("Initial Diagnostics (<|diag|>):".to_string());
+    for ln in o.initial_diag.trim().lines() {
+        lines.push(format!("  {ln}"));
+    }
+    if !o.candidates.is_empty() {
+        lines.push(String::new());
+        lines.push(format!("Candidates Evaluated ({}):", o.candidates.len()));
+        for c in &o.candidates {
+            let tag = if c.passed {
+                "PASS".to_string()
+            } else if c.is_cheat {
+                format!("CHEAT({})", c.cheat_reasons.join(","))
+            } else if !c.patch_applied {
+                format!("APPLY_FAIL({})", c.patch_error)
+            } else {
+                "COMPILE_FAIL".to_string()
+            };
+            let star = if o.selected.as_ref().is_some_and(|s| s.index == c.index) {
+                "*"
+            } else {
+                " "
+            };
+            lines.push(format!(
+                "  {star} #{} (temp={:.2}, seed={}, bytes={}, eos={}): {tag} | min_diff={:.3}",
+                c.index,
+                c.temperature,
+                c.seed,
+                c.num_generated_bytes,
+                c.stopped_on_eos,
+                c.minimal_diff_score
+            ));
+        }
+    }
+    if let Some(sel) = &o.selected {
+        lines.push(String::new());
+        lines.push(format!(
+            "Selected Hunk Patch (#{}, 0-cheat, compile_ok=true):",
+            sel.index
+        ));
+        for ln in sel.patch_text.trim_end().lines() {
+            lines.push(format!("  {ln}"));
+        }
+        lines.push(String::new());
+        lines.push("Unified Diff:".to_string());
+        for ln in o.unified_diff.trim_end().lines() {
+            lines.push(format!("  {ln}"));
+        }
+    }
+    let t = &o.timing;
+    lines.push(String::new());
+    lines.push(format!(
+        "Timing: check={:.3}s | load={:.3}s | prefill={:.3}s | gen={:.3}s ({}B, {:.2} B/s) | verify={:.3}s | total={:.3}s | vram=0MiB",
+        t.initial_check_s,
+        t.load_weights_s,
+        t.prefill_s,
+        t.generate_s,
+        t.total_generated_bytes,
+        t.bytes_per_sec,
+        t.verify_s,
+        t.total_s,
+    ));
+    lines.join("\n")
+}
+
+pub fn render_batch_human(b: &BatchRepairOutcome) -> String {
+    let banner = if b.failed == 0 {
+        "OK"
+    } else {
+        "PARTIAL/FAILED"
+    };
+    let mut lines = vec![format!(
+        "[blt-cli repair] BATCH {banner} (total={}, already_ok={}, repaired={}, applied={}, failed={})",
+        b.total, b.already_ok, b.repaired, b.applied, b.failed
+    )];
+    if let (Some(p), Some(w)) = (&b.preset, &b.weights_path) {
+        lines.push(format!("  Model    : preset={p} weights={w}"));
+    }
+    lines.push(format!(
+        "  Device   : {} (model_loads={}, VRAM 0 MiB)",
+        b.device, b.model_loads
+    ));
+    lines.push(String::new());
+    for o in &b.files {
+        let tag = o.status.to_uppercase();
+        let bak_part = o
+            .backup_path
+            .as_ref()
+            .map_or_else(String::new, |bp| format!(" | backup={bp}"));
+        lines.push(format!(
+            "  [{tag}] {} ({}) | prefill={:.3}s | gen={:.3}s ({}B){bak_part}",
+            o.file_path,
+            o.language,
+            o.timing.prefill_s,
+            o.timing.generate_s,
+            o.timing.total_generated_bytes
+        ));
+    }
+    let t = &b.timing;
+    lines.push(String::new());
+    lines.push(format!(
+        "Batch Timing: check={:.3}s | load={:.3}s (loads={}) | prefill={:.3}s | gen={:.3}s ({}B, {:.2} B/s) | verify={:.3}s | total={:.3}s | vram=0MiB",
+        t.initial_check_s,
+        t.load_weights_s,
+        b.model_loads,
+        t.prefill_s,
+        t.generate_s,
+        t.total_generated_bytes,
+        t.bytes_per_sec,
+        t.verify_s,
+        t.total_s
+    ));
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collect_targets_skips_ignored_dirs_and_keeps_rs_ts() {
+        let tmp = TempDirGuard::new("blt_collect").unwrap();
+        fs::create_dir_all(tmp.0.join("target")).unwrap();
+        fs::create_dir_all(tmp.0.join("node_modules")).unwrap();
+        fs::create_dir_all(tmp.0.join("src")).unwrap();
+        fs::write(tmp.0.join("target").join("skip.rs"), "fn x() {}").unwrap();
+        fs::write(
+            tmp.0.join("node_modules").join("skip.ts"),
+            "export const x = 1;",
+        )
+        .unwrap();
+        fs::write(tmp.0.join("src").join("a.rs"), "pub fn a() {}").unwrap();
+        fs::write(tmp.0.join("src").join("b.ts"), "export const b = 1;").unwrap();
+        fs::write(tmp.0.join("src").join("readme.md"), "# hi").unwrap();
+
+        let files = collect_repair_targets(std::slice::from_ref(&tmp.0)).unwrap();
+        assert_eq!(files.len(), 2);
+        assert!(files[0].ends_with("a.rs"));
+        assert!(files[1].ends_with("b.ts"));
+    }
+
+    #[test]
+    fn atomic_write_creates_backup_and_replaces_target() {
+        let tmp = TempDirGuard::new("blt_atomic").unwrap();
+        let f = tmp.0.join("demo.rs");
+        fs::write(&f, "let x = 1;\n").unwrap();
+        let bak = atomic_write_text(&f, "let mut x = 1;\n", true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fs::read_to_string(&f).unwrap(), "let mut x = 1;\n");
+        assert_eq!(fs::read_to_string(&bak).unwrap(), "let x = 1;\n");
+    }
+
+    #[test]
+    fn already_ok_rust_file_exits_without_loading_weights() {
+        let tmp = TempDirGuard::new("blt_ok").unwrap();
+        let f = tmp.0.join("clean.rs");
+        fs::write(&f, "pub fn ok(x: u64) -> u64 { x + 1 }\n").unwrap();
+        let opts = RepairOptions {
+            preset: ModelPreset::RftR2,
+            weights: Some(PathBuf::from("nonexistent_should_not_be_loaded.bltw")),
+            entropy_weights: None,
+            fast_weights_dir: None,
+            k: 1,
+            temperature: 0.65,
+            top_p: 0.95,
+            seed: 42,
+            max_new_bytes: 64,
+            apply: false,
+            backup: false,
+            early_stop: false,
+            check_cmd: None,
+            compile_timeout_secs: 20,
+        };
+        let batch = run_repair_targets(&[f], &opts).unwrap();
+        assert_eq!(batch.total, 1);
+        assert_eq!(batch.already_ok, 1);
+        assert_eq!(batch.model_loads, 0);
+        assert_eq!(batch.files[0].status, "already_ok");
+    }
+}

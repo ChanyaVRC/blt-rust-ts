@@ -3,14 +3,23 @@ name = "blt-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "CLI for BLT-RustTS static-shape packing, shard inspection, and RLVR verification"
+description = "CLI for BLT-RustTS static-shape packing, shard inspection, RLVR verification, and native Rust code repair"
+
+[lib]
+name = "blt_cli"
+path = "src/lib.rs"
 
 [[bin]]
 name = "blt-rust-ts"
 path = "src/main.rs"
 
+[[bin]]
+name = "blt-cli"
+path = "src/bin/blt_cli.rs"
+
 [dependencies]
 blt-bytes.workspace = true
+blt-infer.workspace = true
 blt-packer.workspace = true
 blt-verifier.workspace = true
 clap.workspace = true
