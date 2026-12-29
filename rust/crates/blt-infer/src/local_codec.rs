@@ -3,11 +3,12 @@
 use blt_bytes::VOCAB_SIZE;
 use rayon::prelude::*;
 
-use crate::bltw::{BltwError, BltwFile};
+use crate::bltw::BltwError;
 use crate::ops::{
     RopeFreqs, WeightMatrix, add_residual, attn_multi_head_step, dot_f32_slice, gemm, gemv,
     gemv_multi, maybe_round_bf16, rms_norm, round_bf16, softmax_inplace, swiglu_inplace,
 };
+use crate::quant::WeightReader;
 use crate::transformer::{CausalBlock, LayerKvCache, StepScratch};
 
 /// Configuration for `LocalEncoder` & `LocalDecoder`.
@@ -98,7 +99,10 @@ impl PoolScratch {
 }
 
 impl PatchCrossAttentionPool {
-    pub fn from_archive(archive: &mut BltwFile, cfg: &LocalCodecConfig) -> Result<Self, BltwError> {
+    pub fn from_archive(
+        archive: &mut impl WeightReader,
+        cfg: &LocalCodecConfig,
+    ) -> Result<Self, BltwError> {
         let d_local = cfg.d_local;
         let d_global = cfg.d_global;
         let head_dim = d_local / cfg.num_heads;
@@ -260,7 +264,10 @@ impl LocalEncoderCache {
 }
 
 impl LocalEncoder {
-    pub fn from_archive(archive: &mut BltwFile, cfg: LocalCodecConfig) -> Result<Self, BltwError> {
+    pub fn from_archive(
+        archive: &mut impl WeightReader,
+        cfg: LocalCodecConfig,
+    ) -> Result<Self, BltwError> {
         let head_dim = cfg.d_local / cfg.num_heads;
         let layers = CausalBlock::load_stacked(
             archive,
@@ -358,7 +365,7 @@ impl DecoderLayerCache {
 
 impl LocalDecoderBlock {
     fn load_stacked(
-        archive: &mut BltwFile,
+        archive: &mut impl WeightReader,
         cfg: &LocalCodecConfig,
     ) -> Result<Vec<Self>, BltwError> {
         let nl = cfg.decoder_layers;
@@ -805,7 +812,10 @@ impl LocalDecoderCache {
 }
 
 impl LocalDecoder {
-    pub fn from_archive(archive: &mut BltwFile, cfg: LocalCodecConfig) -> Result<Self, BltwError> {
+    pub fn from_archive(
+        archive: &mut impl WeightReader,
+        cfg: LocalCodecConfig,
+    ) -> Result<Self, BltwError> {
         let d_local = cfg.d_local;
         let d_global = cfg.d_global;
         let head_dim = d_local / cfg.num_heads;

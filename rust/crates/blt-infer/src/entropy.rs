@@ -8,6 +8,7 @@ use crate::bltw::{BltwError, BltwFile};
 use crate::ops::{
     EmbeddingTable, RopeFreqs, WeightMatrix, gemv, maybe_round_bf16, nll_at_target, rms_norm,
 };
+use crate::quant::{BltqFile, QuantMode, WeightReader, ensure_bltq_cache};
 use crate::transformer::{CausalBlock, LayerKvCache, StepScratch};
 
 /// Configuration for `ByteEntropyModel` (defaults match `configs/entropy_30m.yaml`).
@@ -113,9 +114,25 @@ impl ByteEntropyModel {
         Self::from_archive(&mut archive, cfg)
     }
 
-    /// Load from an already-opened [`BltwFile`].
+    /// Load `ByteEntropyModel` with requested [`QuantMode`], auto-building/reusing a sibling `.bltq` cache when quantized.
+    pub fn load_quantized(
+        bltw_path: impl AsRef<Path>,
+        cfg: EntropyModelConfig,
+        quant: QuantMode,
+    ) -> Result<Self, BltwError> {
+        match quant {
+            QuantMode::Bf16 => Self::load_bltw(bltw_path, cfg),
+            QuantMode::Q8 | QuantMode::Q4 => {
+                let (bltq_path, _) = ensure_bltq_cache(bltw_path.as_ref(), quant)?;
+                let mut archive = BltqFile::open(&bltq_path)?;
+                Self::from_archive(&mut archive, cfg)
+            }
+        }
+    }
+
+    /// Load from an already-opened `.bltw` or `.bltq` archive.
     pub fn from_archive(
-        archive: &mut BltwFile,
+        archive: &mut impl WeightReader,
         cfg: EntropyModelConfig,
     ) -> Result<Self, BltwError> {
         assert_eq!(cfg.d_model % cfg.num_heads, 0);

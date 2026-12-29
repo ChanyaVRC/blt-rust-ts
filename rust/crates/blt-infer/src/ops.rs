@@ -50,11 +50,27 @@ pub fn add_residual(dst: &mut [f32], delta: &[f32], bf16: bool) {
     }
 }
 
+/// Group size for symmetric `Q8_0` (INT8) quantization (4 x 16-lane AVX-512 vectors).
+pub const Q8_GROUP_SIZE: usize = 64;
+/// Group size for symmetric `Q4_0` (INT4) quantization (2 x 16-lane AVX-512 vectors, 16 packed bytes).
+pub const Q4_GROUP_SIZE: usize = 32;
+
 /// Compact backing storage for weight matrices and embedding tables.
 #[derive(Debug, Clone)]
 pub enum WeightStorage {
     Bf16(Vec<u16>),
     F32(Vec<f32>),
+    /// Symmetric group-64 INT8 quantization (`quants: [out_dim * in_dim]`, `scales: [out_dim * (in_dim / 64)]`).
+    Q8_0 {
+        quants: Vec<i8>,
+        scales: Vec<f32>,
+    },
+    /// Symmetric group-32 INT4 quantization (`packed: [out_dim * (in_dim / 2)]`, `scales: [out_dim * (in_dim / 32)]` in `bf16` bits).
+    /// Within each 32-element group, byte `j` (`0..16`) packs low nibble `u[j]` (`0..15`, value `u-8`) and high nibble `u[j+16]`.
+    Q4_0 {
+        packed: Vec<u8>,
+        scales: Vec<u16>,
+    },
 }
 
 impl WeightStorage {
@@ -63,6 +79,8 @@ impl WeightStorage {
         match self {
             Self::Bf16(v) => v.len(),
             Self::F32(v) => v.len(),
+            Self::Q8_0 { quants, .. } => quants.len(),
+            Self::Q4_0 { packed, .. } => packed.len() * 2,
         }
     }
 
@@ -76,6 +94,8 @@ impl WeightStorage {
         match self {
             Self::Bf16(v) => v.len() * 2,
             Self::F32(v) => v.len() * 4,
+            Self::Q8_0 { quants, scales } => quants.len() + scales.len() * 4,
+            Self::Q4_0 { packed, scales } => packed.len() + scales.len() * 2,
         }
     }
 }
@@ -114,6 +134,9 @@ impl EmbeddingTable {
             WeightStorage::F32(v) => {
                 dst.copy_from_slice(&v[start..end]);
             }
+            WeightStorage::Q8_0 { .. } | WeightStorage::Q4_0 { .. } => {
+                unreachable!("embedding tables are kept in bf16/f32 storage");
+            }
         }
     }
 }
@@ -133,6 +156,33 @@ impl WeightMatrix {
             in_dim * out_dim,
             "weight matrix storage length mismatch"
         );
+        match &storage {
+            WeightStorage::Q8_0 { scales, .. } => {
+                assert_eq!(
+                    in_dim % Q8_GROUP_SIZE,
+                    0,
+                    "Q8_0 in_dim ({in_dim}) must be a multiple of {Q8_GROUP_SIZE}"
+                );
+                assert_eq!(
+                    scales.len(),
+                    out_dim * (in_dim / Q8_GROUP_SIZE),
+                    "Q8_0 scales length mismatch"
+                );
+            }
+            WeightStorage::Q4_0 { scales, .. } => {
+                assert_eq!(
+                    in_dim % Q4_GROUP_SIZE,
+                    0,
+                    "Q4_0 in_dim ({in_dim}) must be a multiple of {Q4_GROUP_SIZE}"
+                );
+                assert_eq!(
+                    scales.len(),
+                    out_dim * (in_dim / Q4_GROUP_SIZE),
+                    "Q4_0 scales length mismatch"
+                );
+            }
+            WeightStorage::Bf16(_) | WeightStorage::F32(_) => {}
+        }
         Self {
             in_dim,
             out_dim,
@@ -544,6 +594,497 @@ impl WithSimd for GemvTileF32<'_> {
     }
 }
 
+#[inline(always)]
+fn i8_chunk16_to_f32(src: &[i8; 16]) -> [f32; 16] {
+    [
+        f32::from(src[0]),
+        f32::from(src[1]),
+        f32::from(src[2]),
+        f32::from(src[3]),
+        f32::from(src[4]),
+        f32::from(src[5]),
+        f32::from(src[6]),
+        f32::from(src[7]),
+        f32::from(src[8]),
+        f32::from(src[9]),
+        f32::from(src[10]),
+        f32::from(src[11]),
+        f32::from(src[12]),
+        f32::from(src[13]),
+        f32::from(src[14]),
+        f32::from(src[15]),
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn q8_group64_dot<S: Simd>(
+    simd: S,
+    x0: &[S::f32s],
+    x1: &[S::f32s],
+    x2: &[S::f32s],
+    x3: &[S::f32s],
+    q64: &[i8; 64],
+    scale: f32,
+    acc: &mut [S::f32s],
+) {
+    let (q_chunks, _) = q64.as_chunks::<16>();
+    let mut g_buf = [0.0f32; 16];
+    let (g_v, _) = S::as_mut_simd_f32s(&mut g_buf);
+
+    let wf0 = i8_chunk16_to_f32(&q_chunks[0]);
+    let (w0, _) = S::as_simd_f32s(&wf0);
+    for ((g, &xv), &wv) in g_v.iter_mut().zip(x0).zip(w0) {
+        *g = simd.mul_f32s(xv, wv);
+    }
+    let wf1 = i8_chunk16_to_f32(&q_chunks[1]);
+    let (w1, _) = S::as_simd_f32s(&wf1);
+    for ((g, &xv), &wv) in g_v.iter_mut().zip(x1).zip(w1) {
+        *g = simd.mul_add_f32s(xv, wv, *g);
+    }
+    let wf2 = i8_chunk16_to_f32(&q_chunks[2]);
+    let (w2, _) = S::as_simd_f32s(&wf2);
+    for ((g, &xv), &wv) in g_v.iter_mut().zip(x2).zip(w2) {
+        *g = simd.mul_add_f32s(xv, wv, *g);
+    }
+    let wf3 = i8_chunk16_to_f32(&q_chunks[3]);
+    let (w3, _) = S::as_simd_f32s(&wf3);
+    for ((g, &xv), &wv) in g_v.iter_mut().zip(x3).zip(w3) {
+        *g = simd.mul_add_f32s(xv, wv, *g);
+    }
+
+    let sv = simd.splat_f32s(scale);
+    for (a, &gv) in acc.iter_mut().zip(g_v.iter()) {
+        *a = simd.mul_add_f32s(gv, sv, *a);
+    }
+}
+
+#[inline(always)]
+fn dot1_q8_simd<S: Simd>(simd: S, x: &[f32], q: &[i8], scales: &[f32]) -> f32 {
+    let (x_groups, _) = x.as_chunks::<Q8_GROUP_SIZE>();
+    let (q_groups, _) = q.as_chunks::<Q8_GROUP_SIZE>();
+    let mut b0 = [0.0f32; 16];
+    let (a0, _) = S::as_mut_simd_f32s(&mut b0);
+    for (g, (xg, qg)) in x_groups.iter().zip(q_groups.iter()).enumerate() {
+        let (xc, _) = xg.as_chunks::<16>();
+        let (x0, _) = S::as_simd_f32s(&xc[0]);
+        let (x1, _) = S::as_simd_f32s(&xc[1]);
+        let (x2, _) = S::as_simd_f32s(&xc[2]);
+        let (x3, _) = S::as_simd_f32s(&xc[3]);
+        q8_group64_dot(simd, x0, x1, x2, x3, qg, scales[g], a0);
+    }
+    reduce_acc(simd, a0)
+}
+
+#[inline(always)]
+fn dot4_q8_simd<S: Simd>(
+    simd: S,
+    x: &[f32],
+    q_tile: &[i8],
+    s_tile: &[f32],
+    in_dim: usize,
+) -> [f32; 4] {
+    let n_groups = in_dim / Q8_GROUP_SIZE;
+    let (x_groups, _) = x.as_chunks::<Q8_GROUP_SIZE>();
+    let (q0, _) = q_tile[0..in_dim].as_chunks::<Q8_GROUP_SIZE>();
+    let (q1, _) = q_tile[in_dim..2 * in_dim].as_chunks::<Q8_GROUP_SIZE>();
+    let (q2, _) = q_tile[2 * in_dim..3 * in_dim].as_chunks::<Q8_GROUP_SIZE>();
+    let (q3, _) = q_tile[3 * in_dim..4 * in_dim].as_chunks::<Q8_GROUP_SIZE>();
+    let s0 = &s_tile[0..n_groups];
+    let s1 = &s_tile[n_groups..2 * n_groups];
+    let s2 = &s_tile[2 * n_groups..3 * n_groups];
+    let s3 = &s_tile[3 * n_groups..4 * n_groups];
+
+    let mut b0 = [0.0f32; 16];
+    let mut b1 = [0.0f32; 16];
+    let mut b2 = [0.0f32; 16];
+    let mut b3 = [0.0f32; 16];
+    let (a0, _) = S::as_mut_simd_f32s(&mut b0);
+    let (a1, _) = S::as_mut_simd_f32s(&mut b1);
+    let (a2, _) = S::as_mut_simd_f32s(&mut b2);
+    let (a3, _) = S::as_mut_simd_f32s(&mut b3);
+
+    for (g, xg) in x_groups.iter().enumerate() {
+        let (xc, _) = xg.as_chunks::<16>();
+        let (x0, _) = S::as_simd_f32s(&xc[0]);
+        let (x1, _) = S::as_simd_f32s(&xc[1]);
+        let (x2, _) = S::as_simd_f32s(&xc[2]);
+        let (x3, _) = S::as_simd_f32s(&xc[3]);
+        q8_group64_dot(simd, x0, x1, x2, x3, &q0[g], s0[g], a0);
+        q8_group64_dot(simd, x0, x1, x2, x3, &q1[g], s1[g], a1);
+        q8_group64_dot(simd, x0, x1, x2, x3, &q2[g], s2[g], a2);
+        q8_group64_dot(simd, x0, x1, x2, x3, &q3[g], s3[g], a3);
+    }
+    [
+        reduce_acc(simd, a0),
+        reduce_acc(simd, a1),
+        reduce_acc(simd, a2),
+        reduce_acc(simd, a3),
+    ]
+}
+
+#[inline(always)]
+fn dot8_q8_simd<S: Simd>(
+    simd: S,
+    x: &[f32],
+    q_tile: &[i8],
+    s_tile: &[f32],
+    in_dim: usize,
+) -> [f32; 8] {
+    let n_groups = in_dim / Q8_GROUP_SIZE;
+    let (x_groups, _) = x.as_chunks::<Q8_GROUP_SIZE>();
+    let (q0, _) = q_tile[0..in_dim].as_chunks::<Q8_GROUP_SIZE>();
+    let (q1, _) = q_tile[in_dim..2 * in_dim].as_chunks::<Q8_GROUP_SIZE>();
+    let (q2, _) = q_tile[2 * in_dim..3 * in_dim].as_chunks::<Q8_GROUP_SIZE>();
+    let (q3, _) = q_tile[3 * in_dim..4 * in_dim].as_chunks::<Q8_GROUP_SIZE>();
+    let (q4, _) = q_tile[4 * in_dim..5 * in_dim].as_chunks::<Q8_GROUP_SIZE>();
+    let (q5, _) = q_tile[5 * in_dim..6 * in_dim].as_chunks::<Q8_GROUP_SIZE>();
+    let (q6, _) = q_tile[6 * in_dim..7 * in_dim].as_chunks::<Q8_GROUP_SIZE>();
+    let (q7, _) = q_tile[7 * in_dim..8 * in_dim].as_chunks::<Q8_GROUP_SIZE>();
+
+    let s0 = &s_tile[0..n_groups];
+    let s1 = &s_tile[n_groups..2 * n_groups];
+    let s2 = &s_tile[2 * n_groups..3 * n_groups];
+    let s3 = &s_tile[3 * n_groups..4 * n_groups];
+    let s4 = &s_tile[4 * n_groups..5 * n_groups];
+    let s5 = &s_tile[5 * n_groups..6 * n_groups];
+    let s6 = &s_tile[6 * n_groups..7 * n_groups];
+    let s7 = &s_tile[7 * n_groups..8 * n_groups];
+
+    let mut b0 = [0.0f32; 16];
+    let mut b1 = [0.0f32; 16];
+    let mut b2 = [0.0f32; 16];
+    let mut b3 = [0.0f32; 16];
+    let mut b4 = [0.0f32; 16];
+    let mut b5 = [0.0f32; 16];
+    let mut b6 = [0.0f32; 16];
+    let mut b7 = [0.0f32; 16];
+    let (a0, _) = S::as_mut_simd_f32s(&mut b0);
+    let (a1, _) = S::as_mut_simd_f32s(&mut b1);
+    let (a2, _) = S::as_mut_simd_f32s(&mut b2);
+    let (a3, _) = S::as_mut_simd_f32s(&mut b3);
+    let (a4, _) = S::as_mut_simd_f32s(&mut b4);
+    let (a5, _) = S::as_mut_simd_f32s(&mut b5);
+    let (a6, _) = S::as_mut_simd_f32s(&mut b6);
+    let (a7, _) = S::as_mut_simd_f32s(&mut b7);
+
+    for (g, xg) in x_groups.iter().enumerate() {
+        let (xc, _) = xg.as_chunks::<16>();
+        let (x0, _) = S::as_simd_f32s(&xc[0]);
+        let (x1, _) = S::as_simd_f32s(&xc[1]);
+        let (x2, _) = S::as_simd_f32s(&xc[2]);
+        let (x3, _) = S::as_simd_f32s(&xc[3]);
+        q8_group64_dot(simd, x0, x1, x2, x3, &q0[g], s0[g], a0);
+        q8_group64_dot(simd, x0, x1, x2, x3, &q1[g], s1[g], a1);
+        q8_group64_dot(simd, x0, x1, x2, x3, &q2[g], s2[g], a2);
+        q8_group64_dot(simd, x0, x1, x2, x3, &q3[g], s3[g], a3);
+        q8_group64_dot(simd, x0, x1, x2, x3, &q4[g], s4[g], a4);
+        q8_group64_dot(simd, x0, x1, x2, x3, &q5[g], s5[g], a5);
+        q8_group64_dot(simd, x0, x1, x2, x3, &q6[g], s6[g], a6);
+        q8_group64_dot(simd, x0, x1, x2, x3, &q7[g], s7[g], a7);
+    }
+    [
+        reduce_acc(simd, a0),
+        reduce_acc(simd, a1),
+        reduce_acc(simd, a2),
+        reduce_acc(simd, a3),
+        reduce_acc(simd, a4),
+        reduce_acc(simd, a5),
+        reduce_acc(simd, a6),
+        reduce_acc(simd, a7),
+    ]
+}
+
+struct GemvTileQ8<'a> {
+    x: &'a [f32],
+    q_tile: &'a [i8],
+    s_tile: &'a [f32],
+    in_dim: usize,
+    out_tile: &'a mut [f32],
+}
+
+impl WithSimd for GemvTileQ8<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn with_simd<S: Simd>(self, simd: S) -> Self::Output {
+        let Self {
+            x,
+            q_tile,
+            s_tile,
+            in_dim,
+            out_tile,
+        } = self;
+        let n_groups = in_dim / Q8_GROUP_SIZE;
+        let n = out_tile.len();
+        let mut o = 0;
+        if S::F32_LANES >= 16 {
+            while o + 8 <= n {
+                let qb = o * in_dim;
+                let sb = o * n_groups;
+                let r = dot8_q8_simd(
+                    simd,
+                    x,
+                    &q_tile[qb..qb + 8 * in_dim],
+                    &s_tile[sb..sb + 8 * n_groups],
+                    in_dim,
+                );
+                out_tile[o..o + 8].copy_from_slice(&r);
+                o += 8;
+            }
+        }
+        while o + 4 <= n {
+            let qb = o * in_dim;
+            let sb = o * n_groups;
+            let r = dot4_q8_simd(
+                simd,
+                x,
+                &q_tile[qb..qb + 4 * in_dim],
+                &s_tile[sb..sb + 4 * n_groups],
+                in_dim,
+            );
+            out_tile[o..o + 4].copy_from_slice(&r);
+            o += 4;
+        }
+        while o < n {
+            let qb = o * in_dim;
+            let sb = o * n_groups;
+            out_tile[o] = dot1_q8_simd(
+                simd,
+                x,
+                &q_tile[qb..qb + in_dim],
+                &s_tile[sb..sb + n_groups],
+            );
+            o += 1;
+        }
+    }
+}
+
+#[inline(always)]
+fn q4_block16_to_f32(src: &[u8; 16]) -> ([f32; 16], [f32; 16]) {
+    let mut lo = [0.0f32; 16];
+    let mut hi = [0.0f32; 16];
+    for j in 0..16 {
+        let b = src[j];
+        lo[j] = f32::from((b & 0x0F).cast_signed() - 8);
+        hi[j] = f32::from((b >> 4).cast_signed() - 8);
+    }
+    (lo, hi)
+}
+
+#[inline(always)]
+fn q4_group32_dot<S: Simd>(
+    simd: S,
+    x_lo: &[S::f32s],
+    x_hi: &[S::f32s],
+    p16: &[u8; 16],
+    scale_bf16: u16,
+    acc: &mut [S::f32s],
+) {
+    let (lo_f, hi_f) = q4_block16_to_f32(p16);
+    let (lo_v, _) = S::as_simd_f32s(&lo_f);
+    let (hi_v, _) = S::as_simd_f32s(&hi_f);
+    let sv = simd.splat_f32s(bf16_to_f32(scale_bf16));
+    for ((((a, &xl), &xh), &wl), &wh) in acc.iter_mut().zip(x_lo).zip(x_hi).zip(lo_v).zip(hi_v) {
+        let g = simd.mul_add_f32s(xh, wh, simd.mul_f32s(xl, wl));
+        *a = simd.mul_add_f32s(g, sv, *a);
+    }
+}
+
+#[inline(always)]
+fn dot1_q4_simd<S: Simd>(simd: S, x: &[f32], packed: &[u8], scales: &[u16]) -> f32 {
+    let (x_groups, _) = x.as_chunks::<Q4_GROUP_SIZE>();
+    let (p_groups, _) = packed.as_chunks::<16>();
+    let mut b0 = [0.0f32; 16];
+    let (a0, _) = S::as_mut_simd_f32s(&mut b0);
+    for (g, (xg, pg)) in x_groups.iter().zip(p_groups.iter()).enumerate() {
+        let (x_lo, _) = S::as_simd_f32s(&xg[0..16]);
+        let (x_hi, _) = S::as_simd_f32s(&xg[16..32]);
+        q4_group32_dot(simd, x_lo, x_hi, pg, scales[g], a0);
+    }
+    reduce_acc(simd, a0)
+}
+
+#[inline(always)]
+fn dot4_q4_simd<S: Simd>(
+    simd: S,
+    x: &[f32],
+    p_tile: &[u8],
+    s_tile: &[u16],
+    in_dim: usize,
+) -> [f32; 4] {
+    let row_bytes = in_dim / 2;
+    let n_groups = in_dim / Q4_GROUP_SIZE;
+    let (x_groups, _) = x.as_chunks::<Q4_GROUP_SIZE>();
+    let (p0, _) = p_tile[0..row_bytes].as_chunks::<16>();
+    let (p1, _) = p_tile[row_bytes..2 * row_bytes].as_chunks::<16>();
+    let (p2, _) = p_tile[2 * row_bytes..3 * row_bytes].as_chunks::<16>();
+    let (p3, _) = p_tile[3 * row_bytes..4 * row_bytes].as_chunks::<16>();
+    let s0 = &s_tile[0..n_groups];
+    let s1 = &s_tile[n_groups..2 * n_groups];
+    let s2 = &s_tile[2 * n_groups..3 * n_groups];
+    let s3 = &s_tile[3 * n_groups..4 * n_groups];
+
+    let mut b0 = [0.0f32; 16];
+    let mut b1 = [0.0f32; 16];
+    let mut b2 = [0.0f32; 16];
+    let mut b3 = [0.0f32; 16];
+    let (a0, _) = S::as_mut_simd_f32s(&mut b0);
+    let (a1, _) = S::as_mut_simd_f32s(&mut b1);
+    let (a2, _) = S::as_mut_simd_f32s(&mut b2);
+    let (a3, _) = S::as_mut_simd_f32s(&mut b3);
+
+    for (g, xg) in x_groups.iter().enumerate() {
+        let (x_lo, _) = S::as_simd_f32s(&xg[0..16]);
+        let (x_hi, _) = S::as_simd_f32s(&xg[16..32]);
+        q4_group32_dot(simd, x_lo, x_hi, &p0[g], s0[g], a0);
+        q4_group32_dot(simd, x_lo, x_hi, &p1[g], s1[g], a1);
+        q4_group32_dot(simd, x_lo, x_hi, &p2[g], s2[g], a2);
+        q4_group32_dot(simd, x_lo, x_hi, &p3[g], s3[g], a3);
+    }
+    [
+        reduce_acc(simd, a0),
+        reduce_acc(simd, a1),
+        reduce_acc(simd, a2),
+        reduce_acc(simd, a3),
+    ]
+}
+
+#[inline(always)]
+fn dot8_q4_simd<S: Simd>(
+    simd: S,
+    x: &[f32],
+    p_tile: &[u8],
+    s_tile: &[u16],
+    in_dim: usize,
+) -> [f32; 8] {
+    let row_bytes = in_dim / 2;
+    let n_groups = in_dim / Q4_GROUP_SIZE;
+    let (x_groups, _) = x.as_chunks::<Q4_GROUP_SIZE>();
+    let (p0, _) = p_tile[0..row_bytes].as_chunks::<16>();
+    let (p1, _) = p_tile[row_bytes..2 * row_bytes].as_chunks::<16>();
+    let (p2, _) = p_tile[2 * row_bytes..3 * row_bytes].as_chunks::<16>();
+    let (p3, _) = p_tile[3 * row_bytes..4 * row_bytes].as_chunks::<16>();
+    let (p4, _) = p_tile[4 * row_bytes..5 * row_bytes].as_chunks::<16>();
+    let (p5, _) = p_tile[5 * row_bytes..6 * row_bytes].as_chunks::<16>();
+    let (p6, _) = p_tile[6 * row_bytes..7 * row_bytes].as_chunks::<16>();
+    let (p7, _) = p_tile[7 * row_bytes..8 * row_bytes].as_chunks::<16>();
+    let s0 = &s_tile[0..n_groups];
+    let s1 = &s_tile[n_groups..2 * n_groups];
+    let s2 = &s_tile[2 * n_groups..3 * n_groups];
+    let s3 = &s_tile[3 * n_groups..4 * n_groups];
+    let s4 = &s_tile[4 * n_groups..5 * n_groups];
+    let s5 = &s_tile[5 * n_groups..6 * n_groups];
+    let s6 = &s_tile[6 * n_groups..7 * n_groups];
+    let s7 = &s_tile[7 * n_groups..8 * n_groups];
+
+    let mut b0 = [0.0f32; 16];
+    let mut b1 = [0.0f32; 16];
+    let mut b2 = [0.0f32; 16];
+    let mut b3 = [0.0f32; 16];
+    let mut b4 = [0.0f32; 16];
+    let mut b5 = [0.0f32; 16];
+    let mut b6 = [0.0f32; 16];
+    let mut b7 = [0.0f32; 16];
+    let (a0, _) = S::as_mut_simd_f32s(&mut b0);
+    let (a1, _) = S::as_mut_simd_f32s(&mut b1);
+    let (a2, _) = S::as_mut_simd_f32s(&mut b2);
+    let (a3, _) = S::as_mut_simd_f32s(&mut b3);
+    let (a4, _) = S::as_mut_simd_f32s(&mut b4);
+    let (a5, _) = S::as_mut_simd_f32s(&mut b5);
+    let (a6, _) = S::as_mut_simd_f32s(&mut b6);
+    let (a7, _) = S::as_mut_simd_f32s(&mut b7);
+
+    for (g, xg) in x_groups.iter().enumerate() {
+        let (x_lo, _) = S::as_simd_f32s(&xg[0..16]);
+        let (x_hi, _) = S::as_simd_f32s(&xg[16..32]);
+        q4_group32_dot(simd, x_lo, x_hi, &p0[g], s0[g], a0);
+        q4_group32_dot(simd, x_lo, x_hi, &p1[g], s1[g], a1);
+        q4_group32_dot(simd, x_lo, x_hi, &p2[g], s2[g], a2);
+        q4_group32_dot(simd, x_lo, x_hi, &p3[g], s3[g], a3);
+        q4_group32_dot(simd, x_lo, x_hi, &p4[g], s4[g], a4);
+        q4_group32_dot(simd, x_lo, x_hi, &p5[g], s5[g], a5);
+        q4_group32_dot(simd, x_lo, x_hi, &p6[g], s6[g], a6);
+        q4_group32_dot(simd, x_lo, x_hi, &p7[g], s7[g], a7);
+    }
+    [
+        reduce_acc(simd, a0),
+        reduce_acc(simd, a1),
+        reduce_acc(simd, a2),
+        reduce_acc(simd, a3),
+        reduce_acc(simd, a4),
+        reduce_acc(simd, a5),
+        reduce_acc(simd, a6),
+        reduce_acc(simd, a7),
+    ]
+}
+
+struct GemvTileQ4<'a> {
+    x: &'a [f32],
+    p_tile: &'a [u8],
+    s_tile: &'a [u16],
+    in_dim: usize,
+    out_tile: &'a mut [f32],
+}
+
+impl WithSimd for GemvTileQ4<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn with_simd<S: Simd>(self, simd: S) -> Self::Output {
+        let Self {
+            x,
+            p_tile,
+            s_tile,
+            in_dim,
+            out_tile,
+        } = self;
+        let row_bytes = in_dim / 2;
+        let n_groups = in_dim / Q4_GROUP_SIZE;
+        let n = out_tile.len();
+        let mut o = 0;
+        if S::F32_LANES >= 16 {
+            while o + 8 <= n {
+                let pb = o * row_bytes;
+                let sb = o * n_groups;
+                let r = dot8_q4_simd(
+                    simd,
+                    x,
+                    &p_tile[pb..pb + 8 * row_bytes],
+                    &s_tile[sb..sb + 8 * n_groups],
+                    in_dim,
+                );
+                out_tile[o..o + 8].copy_from_slice(&r);
+                o += 8;
+            }
+        }
+        while o + 4 <= n {
+            let pb = o * row_bytes;
+            let sb = o * n_groups;
+            let r = dot4_q4_simd(
+                simd,
+                x,
+                &p_tile[pb..pb + 4 * row_bytes],
+                &s_tile[sb..sb + 4 * n_groups],
+                in_dim,
+            );
+            out_tile[o..o + 4].copy_from_slice(&r);
+            o += 4;
+        }
+        while o < n {
+            let pb = o * row_bytes;
+            let sb = o * n_groups;
+            out_tile[o] = dot1_q4_simd(
+                simd,
+                x,
+                &p_tile[pb..pb + row_bytes],
+                &s_tile[sb..sb + n_groups],
+            );
+            o += 1;
+        }
+    }
+}
+
 #[inline]
 fn gemv_tile(x: &[f32], w: &WeightMatrix, row_start: usize, out_tile: &mut [f32]) {
     let in_dim = w.in_dim;
@@ -561,6 +1102,27 @@ fn gemv_tile(x: &[f32], w: &WeightMatrix, row_start: usize, out_tile: &mut [f32]
             in_dim,
             out_tile,
         }),
+        WeightStorage::Q8_0 { quants, scales } => {
+            let ng = in_dim / Q8_GROUP_SIZE;
+            ARCH.dispatch(GemvTileQ8 {
+                x,
+                q_tile: &quants[row_start * in_dim..row_end * in_dim],
+                s_tile: &scales[row_start * ng..row_end * ng],
+                in_dim,
+                out_tile,
+            });
+        }
+        WeightStorage::Q4_0 { packed, scales } => {
+            let rb = in_dim / 2;
+            let ng = in_dim / Q4_GROUP_SIZE;
+            ARCH.dispatch(GemvTileQ4 {
+                x,
+                p_tile: &packed[row_start * rb..row_end * rb],
+                s_tile: &scales[row_start * ng..row_end * ng],
+                in_dim,
+                out_tile,
+            });
+        }
     }
 }
 
@@ -930,6 +1492,184 @@ impl WithSimd for GemmBlockF32<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn unpack_panel_q8_0(
+    quants: &[i8],
+    scales: &[f32],
+    in_dim: usize,
+    o_start: usize,
+    nr: usize,
+    k0: usize,
+    k_len: usize,
+    panel: &mut [f32; GEMM_KC * GEMM_NR],
+) {
+    let ng = in_dim / Q8_GROUP_SIZE;
+    let g0 = k0 / Q8_GROUP_SIZE;
+    let g_count = k_len / Q8_GROUP_SIZE;
+    if nr < GEMM_NR {
+        for k in 0..k_len {
+            panel[k * GEMM_NR..(k + 1) * GEMM_NR].fill(0.0);
+        }
+    }
+    for n in 0..nr {
+        let row_q = &quants[(o_start + n) * in_dim + k0..(o_start + n) * in_dim + k0 + k_len];
+        let row_s = &scales[(o_start + n) * ng + g0..(o_start + n) * ng + g0 + g_count];
+        for (lg, &sc) in row_s.iter().enumerate() {
+            let base = lg * Q8_GROUP_SIZE;
+            for j in 0..Q8_GROUP_SIZE {
+                panel[(base + j) * GEMM_NR + n] = f32::from(row_q[base + j]) * sc;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn unpack_panel_q4_0(
+    packed: &[u8],
+    scales: &[u16],
+    in_dim: usize,
+    o_start: usize,
+    nr: usize,
+    k0: usize,
+    k_len: usize,
+    panel: &mut [f32; GEMM_KC * GEMM_NR],
+) {
+    let rb = in_dim / 2;
+    let ng = in_dim / Q4_GROUP_SIZE;
+    let g0 = k0 / Q4_GROUP_SIZE;
+    let g_count = k_len / Q4_GROUP_SIZE;
+    let b0 = k0 / 2;
+    if nr < GEMM_NR {
+        for k in 0..k_len {
+            panel[k * GEMM_NR..(k + 1) * GEMM_NR].fill(0.0);
+        }
+    }
+    for n in 0..nr {
+        let row_p = &packed[(o_start + n) * rb + b0..(o_start + n) * rb + b0 + k_len / 2];
+        let row_s = &scales[(o_start + n) * ng + g0..(o_start + n) * ng + g0 + g_count];
+        for (lg, &sc_bits) in row_s.iter().enumerate() {
+            let sc = bf16_to_f32(sc_bits);
+            let k_base = lg * Q4_GROUP_SIZE;
+            let p_base = lg * 16;
+            for j in 0..16 {
+                let byte = row_p[p_base + j];
+                panel[(k_base + j) * GEMM_NR + n] =
+                    f32::from((byte & 0x0F).cast_signed() - 8) * sc;
+                panel[(k_base + 16 + j) * GEMM_NR + n] =
+                    f32::from((byte >> 4).cast_signed() - 8) * sc;
+            }
+        }
+    }
+}
+
+struct GemmBlockQ8<'a> {
+    x_block: &'a [f32],
+    tb: usize,
+    in_dim: usize,
+    out_dim: usize,
+    quants: &'a [i8],
+    scales: &'a [f32],
+    out_block: &'a mut [f32],
+}
+
+impl WithSimd for GemmBlockQ8<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn with_simd<S: Simd>(self, simd: S) -> Self::Output {
+        let Self {
+            x_block,
+            tb,
+            in_dim,
+            out_dim,
+            quants,
+            scales,
+            out_block,
+        } = self;
+        let mut panel = [0.0f32; GEMM_KC * GEMM_NR];
+        let mut o = 0;
+        while o < out_dim {
+            let nr = (out_dim - o).min(GEMM_NR);
+            let mut k0 = 0;
+            while k0 < in_dim {
+                let k_len = (in_dim - k0).min(GEMM_KC);
+                unpack_panel_q8_0(quants, scales, in_dim, o, nr, k0, k_len, &mut panel);
+                gemm_panel_accum(
+                    simd,
+                    x_block,
+                    tb,
+                    in_dim,
+                    out_dim,
+                    o,
+                    nr,
+                    k0,
+                    k_len,
+                    &panel,
+                    out_block,
+                    k0 == 0,
+                );
+                k0 += k_len;
+            }
+            o += nr;
+        }
+    }
+}
+
+struct GemmBlockQ4<'a> {
+    x_block: &'a [f32],
+    tb: usize,
+    in_dim: usize,
+    out_dim: usize,
+    packed: &'a [u8],
+    scales: &'a [u16],
+    out_block: &'a mut [f32],
+}
+
+impl WithSimd for GemmBlockQ4<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn with_simd<S: Simd>(self, simd: S) -> Self::Output {
+        let Self {
+            x_block,
+            tb,
+            in_dim,
+            out_dim,
+            packed,
+            scales,
+            out_block,
+        } = self;
+        let mut panel = [0.0f32; GEMM_KC * GEMM_NR];
+        let mut o = 0;
+        while o < out_dim {
+            let nr = (out_dim - o).min(GEMM_NR);
+            let mut k0 = 0;
+            while k0 < in_dim {
+                let k_len = (in_dim - k0).min(GEMM_KC);
+                unpack_panel_q4_0(packed, scales, in_dim, o, nr, k0, k_len, &mut panel);
+                gemm_panel_accum(
+                    simd,
+                    x_block,
+                    tb,
+                    in_dim,
+                    out_dim,
+                    o,
+                    nr,
+                    k0,
+                    k_len,
+                    &panel,
+                    out_block,
+                    k0 == 0,
+                );
+                k0 += k_len;
+            }
+            o += nr;
+        }
+    }
+}
+
 #[inline]
 fn gemm_block(
     x_block: &[f32],
@@ -952,6 +1692,24 @@ fn gemm_block(
             in_dim: w.in_dim,
             out_dim: w.out_dim,
             w_data: data,
+            out_block,
+        }),
+        WeightStorage::Q8_0 { quants, scales } => ARCH.dispatch(GemmBlockQ8 {
+            x_block,
+            tb,
+            in_dim: w.in_dim,
+            out_dim: w.out_dim,
+            quants,
+            scales,
+            out_block,
+        }),
+        WeightStorage::Q4_0 { packed, scales } => ARCH.dispatch(GemmBlockQ4 {
+            x_block,
+            tb,
+            in_dim: w.in_dim,
+            out_dim: w.out_dim,
+            packed,
+            scales,
             out_block,
         }),
     }

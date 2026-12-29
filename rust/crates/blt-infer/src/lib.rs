@@ -11,6 +11,7 @@ pub mod hash_embed;
 pub mod local_codec;
 pub mod loomformer;
 pub mod ops;
+pub mod quant;
 pub mod transformer;
 
 pub use blt::{
@@ -25,4 +26,8 @@ pub use entropy::{
 pub use hash_embed::{ByteHashEmbedding, HashEmbedConfig};
 pub use local_codec::{LocalCodecConfig, LocalDecoder, LocalEncoder};
 pub use loomformer::{GlobalTrunkConfig, LoomFormerTrunk, LoomHyperParams};
-pub use ops::{EmbeddingTable, WeightMatrix, WeightStorage};
+pub use ops::{EmbeddingTable, Q4_GROUP_SIZE, Q8_GROUP_SIZE, WeightMatrix, WeightStorage};
+pub use quant::{
+    BLTQ_FORMAT_VERSION, BLTQ_MAGIC, BltqEncoding, BltqFile, QuantMode, WeightReader,
+    build_bltq_from_bltw, default_bltq_path, ensure_bltq_cache,
+};

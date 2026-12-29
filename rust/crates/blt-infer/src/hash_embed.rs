@@ -2,8 +2,9 @@
 
 use blt_bytes::VOCAB_SIZE;
 
-use crate::bltw::{BltwError, BltwFile};
+use crate::bltw::BltwError;
 use crate::ops::{EmbeddingTable, WeightMatrix, gemm, gemv, maybe_round_bf16, round_bf16};
+use crate::quant::WeightReader;
 
 /// Distinct odd 32-bit FNV/polynomial multipliers matching `model/hash_embed.py::_NGRAM_PRIMES`.
 const NGRAM_PRIMES: [u32; 8] = [
@@ -77,7 +78,10 @@ pub struct ByteHashEmbedding {
 }
 
 impl ByteHashEmbedding {
-    pub fn from_archive(archive: &mut BltwFile, cfg: HashEmbedConfig) -> Result<Self, BltwError> {
+    pub fn from_archive(
+        archive: &mut impl WeightReader,
+        cfg: HashEmbedConfig,
+    ) -> Result<Self, BltwError> {
         let byte_embed = archive.read_embedding(
             "hash_embed.byte_embed.embedding",
             cfg.vocab_size,

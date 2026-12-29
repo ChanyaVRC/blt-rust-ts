@@ -2,11 +2,12 @@
 
 use rayon::prelude::*;
 
-use crate::bltw::{BltwError, BltwFile};
+use crate::bltw::BltwError;
 use crate::ops::{
     RopeFreqs, WeightMatrix, add_residual, attn_multi_head_step, gemm, gemv, gemv_multi,
     maybe_round_bf16, rms_norm, round_bf16, swiglu_inplace,
 };
+use crate::quant::WeightReader;
 
 /// KV cache for a single causal self-attention layer (`[seq_len, num_heads, head_dim]`).
 #[derive(Debug, Clone)]
@@ -111,7 +112,7 @@ impl CausalBlock {
     /// (e.g. `""` for `ByteEntropyModel`, `"local_encoder."` for `LocalEncoder`).
     #[allow(clippy::too_many_arguments)]
     pub fn load_stacked(
-        archive: &mut BltwFile,
+        archive: &mut impl WeightReader,
         prefix: &str,
         num_layers: usize,
         d_model: usize,

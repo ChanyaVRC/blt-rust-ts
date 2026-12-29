@@ -411,6 +411,57 @@ impl BltwFile {
     }
 }
 
+impl crate::quant::WeightReader for BltwFile {
+    fn storage_mode(&self) -> &str {
+        Self::storage_mode(self)
+    }
+
+    fn read_f32(&mut self, key: &str, expected_shape: &[usize]) -> Result<Vec<f32>, BltwError> {
+        Self::read_f32(self, key, expected_shape)
+    }
+
+    fn read_stacked_f32(
+        &mut self,
+        key: &str,
+        num_layers: usize,
+        per_layer_shape: &[usize],
+    ) -> Result<Vec<Vec<f32>>, BltwError> {
+        Self::read_stacked_f32(self, key, num_layers, per_layer_shape)
+    }
+
+    fn read_embedding(
+        &mut self,
+        key: &str,
+        rows: usize,
+        dim: usize,
+    ) -> Result<EmbeddingTable, BltwError> {
+        Self::read_embedding(self, key, rows, dim)
+    }
+
+    fn read_linear(
+        &mut self,
+        key: &str,
+        in_dim: usize,
+        out_dim: usize,
+    ) -> Result<WeightMatrix, BltwError> {
+        Self::read_linear(self, key, in_dim, out_dim)
+    }
+
+    fn read_stacked_linear(
+        &mut self,
+        key: &str,
+        num_layers: usize,
+        in_dim: usize,
+        out_dim: usize,
+    ) -> Result<Vec<WeightMatrix>, BltwError> {
+        Self::read_stacked_linear(self, key, num_layers, in_dim, out_dim)
+    }
+
+    fn shrink_staging(&mut self) {
+        Self::shrink_staging(self);
+    }
+}
+
 fn decode_staging_to_f32(raw: &[u8], dtype: TensorDtype) -> Vec<f32> {
     match dtype {
         TensorDtype::Float32 => raw

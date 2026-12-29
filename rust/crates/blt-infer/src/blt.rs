@@ -15,6 +15,7 @@ use crate::local_codec::{
     LocalCodecConfig, LocalDecoder, LocalDecoderCache, LocalEncoder, LocalEncoderCache,
 };
 use crate::loomformer::{GlobalTrunkConfig, LoomFormerTrunk, LoomTrunkCache};
+use crate::quant::{BltqFile, QuantMode, WeightReader, ensure_bltq_cache};
 
 /// Full `BLTModel` configuration.
 #[derive(Debug, Clone)]
@@ -132,7 +133,26 @@ impl BltModel {
         Self::from_archive(&mut archive, cfg)
     }
 
-    pub fn from_archive(archive: &mut BltwFile, cfg: BltConfig) -> Result<Self, BltwError> {
+    /// Load `BLTModel` with requested [`QuantMode`], auto-building/reusing a sibling `.bltq` cache when quantized.
+    pub fn load_quantized(
+        bltw_path: impl AsRef<Path>,
+        cfg: BltConfig,
+        quant: QuantMode,
+    ) -> Result<Self, BltwError> {
+        match quant {
+            QuantMode::Bf16 => Self::load_bltw(bltw_path, cfg),
+            QuantMode::Q8 | QuantMode::Q4 => {
+                let (bltq_path, _) = ensure_bltq_cache(bltw_path.as_ref(), quant)?;
+                let mut archive = BltqFile::open(&bltq_path)?;
+                Self::from_archive(&mut archive, cfg)
+            }
+        }
+    }
+
+    pub fn from_archive(
+        archive: &mut impl WeightReader,
+        cfg: BltConfig,
+    ) -> Result<Self, BltwError> {
         assert_eq!(cfg.hash_embed.d_local, cfg.local_codec.d_local);
         assert_eq!(cfg.local_codec.d_global, cfg.global_trunk.d_model);
 

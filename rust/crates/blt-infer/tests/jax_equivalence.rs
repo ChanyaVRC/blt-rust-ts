@@ -13,8 +13,9 @@ use std::path::PathBuf;
 
 use blt_infer::ops::softmax_inplace;
 use blt_infer::{
-    BltConfig, BltModel, ByteEntropyModel, CandidateSpec, EntropyKvCache, EntropyModelConfig,
-    GlobalTrunkConfig, HashEmbedConfig, LocalCodecConfig, LoomHyperParams, PatcherConfig,
+    BltConfig, BltModel, BltqFile, ByteEntropyModel, CandidateSpec, EntropyKvCache,
+    EntropyModelConfig, GlobalTrunkConfig, HashEmbedConfig, LocalCodecConfig, LoomHyperParams,
+    PatcherConfig, QuantMode, build_bltq_from_bltw,
 };
 use serde::Deserialize;
 
@@ -332,4 +333,60 @@ fn bf16_bltw_incremental_kv_matches_prefill() {
         diff < 1e-5,
         "bf16 .bltw incremental KV vs full prefill max_abs_diff={diff}"
     );
+}
+
+#[test]
+fn quantized_bltq_q8_and_q4_kv_cache_matches_prefill() {
+    let dir = golden_dir();
+    let ent_bltw = dir.join("tiny_entropy_bf16.bltw");
+    let blt_bltw = dir.join("tiny_blt_loom_bf16.bltw");
+    let golden_path = dir.join("golden_bf16.json");
+    let golden: Bf16GoldenFixture =
+        serde_json::from_str(&std::fs::read_to_string(&golden_path).unwrap()).unwrap();
+
+    let tmp_dir = std::env::temp_dir().join(format!("blt_quant_test_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+
+    for mode in [QuantMode::Q8, QuantMode::Q4] {
+        let ent_quant_path = tmp_dir.join(format!("tiny_ent_{mode}.bltq"));
+        let blt_quant_path = tmp_dir.join(format!("tiny_blt_{mode}.bltq"));
+        build_bltq_from_bltw(&ent_bltw, &ent_quant_path, mode).unwrap();
+        build_bltq_from_bltw(&blt_bltw, &blt_quant_path, mode).unwrap();
+
+        let mut ent_reader = BltqFile::open(&ent_quant_path).unwrap();
+        let ent_model =
+            ByteEntropyModel::from_archive(&mut ent_reader, tiny_entropy_cfg()).unwrap();
+        let mut blt_reader = BltqFile::open(&blt_quant_path).unwrap();
+        let blt_model = BltModel::from_archive(
+            &mut blt_reader,
+            tiny_blt_cfg(golden.tau, golden.delta_tau),
+        )
+        .unwrap();
+
+        let mut inc_session = blt_model.prefill(&golden.prompt_bytes, Some(&ent_model), 24);
+        let gen_res = blt_model.generate(
+            &golden.prompt_bytes,
+            Some(&ent_model),
+            CandidateSpec {
+                max_new_bytes: 12,
+                temperature: 0.0,
+                top_p: 1.0,
+                seed: 0,
+                forbid_pad: true,
+            },
+        );
+        for &b in &gen_res.generated_bytes {
+            blt_model.step(b, Some(&ent_model), &mut inc_session);
+        }
+        let mut full_bytes = golden.prompt_bytes.clone();
+        full_bytes.extend_from_slice(&gen_res.generated_bytes);
+        let full_session = blt_model.prefill(&full_bytes, Some(&ent_model), 0);
+        let diff = max_abs_diff(&inc_session.last_logits, &full_session.last_logits);
+        assert!(
+            diff < 1e-5,
+            "{mode} .bltq incremental KV vs full prefill max_abs_diff={diff}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

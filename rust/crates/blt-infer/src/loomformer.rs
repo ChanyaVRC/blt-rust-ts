@@ -2,12 +2,13 @@
 
 use rayon::prelude::*;
 
-use crate::bltw::{BltwError, BltwFile};
+use crate::bltw::BltwError;
 use crate::ops::{
     RopeFreqs, WeightMatrix, attn_multi_head_step, gelu_approx, gemm, gemv, gemv_multi,
     maybe_round_bf16, rms_norm, rms_norm_unit, rms_norm_unit_inplace, round_bf16, sigmoid,
     swiglu_inplace,
 };
+use crate::quant::WeightReader;
 use crate::transformer::LayerKvCache;
 
 /// `LoomFormer`-specific dual-stream matrix-memory hyperparameters.
@@ -293,7 +294,7 @@ impl LoomTrunkCache {
 }
 
 fn load_single_mread(
-    archive: &mut BltwFile,
+    archive: &mut impl WeightReader,
     prefix: &str,
     d_model: usize,
     num_heads: usize,
@@ -314,7 +315,7 @@ fn load_single_mread(
 
 #[allow(clippy::similar_names)]
 fn load_stacked_mread(
-    archive: &mut BltwFile,
+    archive: &mut impl WeightReader,
     prefix: &str,
     nl: usize,
     d_model: usize,
@@ -348,7 +349,7 @@ fn load_stacked_mread(
 }
 
 fn load_single_mwrite(
-    archive: &mut BltwFile,
+    archive: &mut impl WeightReader,
     prefix: &str,
     d_model: usize,
     num_heads: usize,
@@ -366,7 +367,7 @@ fn load_single_mwrite(
 
 #[allow(clippy::similar_names)]
 fn load_stacked_mwrite(
-    archive: &mut BltwFile,
+    archive: &mut impl WeightReader,
     prefix: &str,
     nl: usize,
     d_model: usize,
@@ -394,7 +395,10 @@ fn load_stacked_mwrite(
 
 impl LoomFormerTrunk {
     #[allow(clippy::too_many_lines, clippy::similar_names)]
-    pub fn from_archive(archive: &mut BltwFile, cfg: GlobalTrunkConfig) -> Result<Self, BltwError> {
+    pub fn from_archive(
+        archive: &mut impl WeightReader,
+        cfg: GlobalTrunkConfig,
+    ) -> Result<Self, BltwError> {
         assert!(cfg.num_layers >= 1);
         let d = cfg.d_model;
         let nh = cfg.num_heads;
