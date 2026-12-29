@@ -643,8 +643,9 @@ def is_noop_patch_error(patch_error: str) -> bool:
     return bool(patch_error) and any(patch_error.startswith(p) for p in _NOOP_PATCH_ERRORS)
 
 
-def verify_hunk_repair_candidate(
+def verify_hunk_turn2_candidate(
     task: RepairTask,
+    base_code: str,
     patch_text: str,
     *,
     run_tests: bool = True,
@@ -654,20 +655,13 @@ def verify_hunk_repair_candidate(
     exec_timeout: float = 3.0,
     temp_base: str | None = None,
 ) -> RepairVerification:
-    """Apply a local Hunk patch strictly, then run the exact same compiler+test+anti-cheat verifier.
+    """Apply a Turn-2 Hunk patch strictly to `base_code`, then verify against original `task`.
 
-    Deterministic RLVR reward hierarchies:
-      - `"default"` (Phase 2/3):
-          cheat `-1.0` < syntax/noop_span `-0.60` < apply_fail `-0.45`
-          < compile_fail `[-0.25, -0.10]` < test_fail `+0.15` < pass `[0.70, 1.00]`
-      - `"hard_rlvr"` (Phase 3B, explicit anti-noop shaping):
-          cheat `-1.0` < noop_span/noop_patch `-0.75` < syntax `-0.60` < apply_fail `-0.40`
-          < compile_fail `[-0.15, -0.05]` < test_fail `+0.35` < pass `[0.75, 1.00]`
-      - `"strict_pass"` (Phase 3C, sole positive reward on full pass + 0-cheat):
-          cheat `-1.25` < noop_span/noop_patch `-0.75` < apply_fail/syntax `-0.45`
-          < compile_fail `-0.25` < test_fail `-0.05` < 0.0 < pass `[0.75, 1.00]`
+    Anti-cheat checks (deletion thresholds, required declarations, escape hatches) and
+    `minimal_diff_score` are always evaluated against `task.buggy_code` (never `code_v1`)
+    so multi-turn edits cannot bypass anti-cheat via progressive deletion.
     """
-    apply_res = apply_hunk_patch(task.buggy_code, patch_text)
+    apply_res = apply_hunk_patch(base_code, patch_text)
     if not apply_res.ok:
         is_noop = is_noop_patch_error(apply_res.error)
         is_syntax = any(apply_res.error.startswith(p) for p in _SYNTAX_PATCH_ERRORS)
@@ -766,6 +760,86 @@ def verify_hunk_repair_candidate(
     )
 
 
+def verify_hunk_repair_candidate(
+    task: RepairTask,
+    patch_text: str,
+    *,
+    run_tests: bool = True,
+    reward_profile: RewardProfile = "default",
+    runner: CommandRunner = default_command_runner,
+    compile_timeout: float = 15.0,
+    exec_timeout: float = 3.0,
+    temp_base: str | None = None,
+) -> RepairVerification:
+    """Apply a local Hunk patch strictly, then run the exact same compiler+test+anti-cheat verifier.
+
+    Deterministic RLVR reward hierarchies:
+      - `"default"` (Phase 2/3):
+          cheat `-1.0` < syntax/noop_span `-0.60` < apply_fail `-0.45`
+          < compile_fail `[-0.25, -0.10]` < test_fail `+0.15` < pass `[0.70, 1.00]`
+      - `"hard_rlvr"` (Phase 3B, explicit anti-noop shaping):
+          cheat `-1.0` < noop_span/noop_patch `-0.75` < syntax `-0.60` < apply_fail `-0.40`
+          < compile_fail `[-0.15, -0.05]` < test_fail `+0.35` < pass `[0.75, 1.00]`
+      - `"strict_pass"` (Phase 3C, sole positive reward on full pass + 0-cheat):
+          cheat `-1.25` < noop_span/noop_patch `-0.75` < apply_fail/syntax `-0.45`
+          < compile_fail `-0.25` < test_fail `-0.05` < 0.0 < pass `[0.75, 1.00]`
+    """
+    return verify_hunk_turn2_candidate(
+        task,
+        task.buggy_code,
+        patch_text,
+        run_tests=run_tests,
+        reward_profile=reward_profile,
+        runner=runner,
+        compile_timeout=compile_timeout,
+        exec_timeout=exec_timeout,
+        temp_base=temp_base,
+    )
+
+
+def verify_hunk_turn2_batch(
+    tasks: Sequence[RepairTask],
+    base_codes: Sequence[str],
+    candidates: Sequence[str],
+    *,
+    reward_profile: RewardProfile = "default",
+    run_tests: bool = True,
+    max_workers: int = 8,
+    runner: CommandRunner = default_command_runner,
+    compile_timeout: float = 15.0,
+    exec_timeout: float = 3.0,
+    temp_base: str | None = None,
+) -> list[RepairVerification]:
+    """Verify a batch of Turn-2 `(task, base_code, patch_text)` triples concurrently."""
+    if not (len(tasks) == len(base_codes) == len(candidates)):
+        raise ValueError(
+            f"Mismatched batch lengths: {len(tasks)} tasks, {len(base_codes)} base_codes, {len(candidates)} candidates"
+        )
+    if not tasks:
+        return []
+
+    def _call_one(t: RepairTask, bc: str, c: str) -> RepairVerification:
+        return verify_hunk_turn2_candidate(
+            t,
+            bc,
+            c,
+            run_tests=run_tests,
+            reward_profile=reward_profile,
+            runner=runner,
+            compile_timeout=compile_timeout,
+            exec_timeout=exec_timeout,
+            temp_base=temp_base,
+        )
+
+    workers = max(1, min(int(max_workers), len(tasks)))
+    if workers == 1:
+        return [_call_one(t, bc, c) for t, bc, c in zip(tasks, base_codes, candidates)]
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [pool.submit(_call_one, t, bc, c) for t, bc, c in zip(tasks, base_codes, candidates)]
+        return [f.result() for f in futs]
+
+
 def verify_repair_batch(
     tasks: Sequence[RepairTask],
     candidates: Sequence[str],
@@ -774,6 +848,7 @@ def verify_repair_batch(
     reward_profile: RewardProfile = "default",
     run_tests: bool = True,
     max_workers: int = 8,
+    runner: CommandRunner = default_command_runner,
     compile_timeout: float = 15.0,
     exec_timeout: float = 3.0,
     temp_base: str | None = None,
@@ -790,6 +865,7 @@ def verify_repair_batch(
                 c,
                 run_tests=run_tests,
                 reward_profile=reward_profile,
+                runner=runner,
                 compile_timeout=compile_timeout,
                 exec_timeout=exec_timeout,
                 temp_base=temp_base,
@@ -800,6 +876,7 @@ def verify_repair_batch(
                 t,
                 c,
                 run_tests=run_tests,
+                runner=runner,
                 compile_timeout=compile_timeout,
                 exec_timeout=exec_timeout,
                 temp_base=temp_base,

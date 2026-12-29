@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -24,11 +24,23 @@ from flax import nnx
 from blt_rust_ts.bytes import PAD_BYTE
 from blt_rust_ts.data_pipeline import create_shard_loader
 from blt_rust_ts.eval.bpb import LN2
+from blt_rust_ts.eval.verifier import CommandRunner, default_command_runner
 from blt_rust_ts.generate import BatchedByteGenerator
 from blt_rust_ts.model.blt import compute_repair_completion_mask
 from blt_rust_ts.model.config import EntropyModelConfig, TrainConfig
-from blt_rust_ts.repair.protocol import RepairFormat, RepairTask, extract_repair_completion
-from blt_rust_ts.repair.verifier import RepairVerification, verify_repair_batch
+from blt_rust_ts.repair.protocol import (
+    DEFAULT_TURN2_MAX_PROMPT_BYTES,
+    RepairFormat,
+    RepairTask,
+    Turn2PromptSpec,
+    build_turn2_repair_prompt,
+    extract_repair_completion,
+)
+from blt_rust_ts.repair.verifier import (
+    RepairVerification,
+    verify_hunk_turn2_batch,
+    verify_repair_batch,
+)
 from blt_rust_ts.train import build_model
 
 
@@ -371,6 +383,362 @@ def evaluate_repair_tasks(
             "total_s": round(total_s, 2),
             "generation_s": round(gen_s, 2),
             "verification_s": round(ver_s, 2),
+        },
+        "tasks": task_records,
+    }
+
+
+def _failure_breakdown_from_vers(vers: Sequence[RepairVerification]) -> dict[str, int]:
+    counts: Counter[str] = Counter()
+    for v in vers:
+        if v.passed:
+            counts["PASS"] += 1
+        elif v.is_cheat:
+            counts["cheat"] += 1
+        elif not v.patch_applied:
+            err = str(v.patch_error).split("(", 1)[0]
+            counts[f"apply_fail:{err}"] += 1
+        elif not v.compile_ok:
+            counts["compile_fail"] += 1
+        else:
+            counts["test_fail"] += 1
+    return dict(sorted(counts.items()))
+
+
+def evaluate_repair_tasks_two_turn(
+    cfg: TrainConfig,
+    params_pure: dict[str, Any],
+    tasks: Sequence[RepairTask],
+    *,
+    stage_name: str,
+    val_shards: str | Path | None = None,
+    entropy_model_cfg: EntropyModelConfig | None = None,
+    entropy_params: dict[str, Any] | None = None,
+    k: int = 1,
+    gen_batch_size: int = 16,
+    seq_len: int = 1024,
+    max_patches: int = 256,
+    max_new_bytes: int = 160,
+    max_prompt_bytes: int | None = DEFAULT_TURN2_MAX_PROMPT_BYTES,
+    sample_temperature: float = 0.65,
+    top_p: float = 0.95,
+    seed: int = 42,
+    verify_workers: int = 8,
+    run_tests: bool = True,
+    generator: BatchedByteGenerator | None = None,
+    runner: CommandRunner = default_command_runner,
+    cache_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Run strictly anti-leak 2-turn `<|diag|>` evaluation (100% equivalent to `blt-cli repair --turns 2`).
+
+    Anti-leak guarantee:
+    - Turn 1 routes to Turn 2 SOLELY based on `apply_hunk_patch` + `detect_cheats` + real compiler
+      (`run_tests=False`). Hidden behavioral test source/errors are NEVER inspected before routing
+      and NEVER passed into Turn 2 `<|diag|>`.
+    - If Turn 1 compiles cleanly without cheating, Turn 2 is NOT invoked (even if hidden tests fail).
+    - Turn 2 verifies `code_v2` against `original_code` for anti-cheat & minimal-diff.
+    """
+    t0 = time.perf_counter()
+
+    bpb_metrics: dict[str, Any] | None = None
+    if val_shards is not None:
+        bpb_metrics = evaluate_repair_bpb(
+            cfg,
+            params_pure,
+            val_shards,
+            batch_size=min(cfg.batch_size, max(1, len(tasks))),
+            cache_dir=cache_dir,
+        )
+
+    gen = generator or BatchedByteGenerator(
+        cfg.model,
+        batch_size=gen_batch_size,
+        seq_len=seq_len,
+        max_patches=max_patches,
+        entropy_model_cfg=entropy_model_cfg if entropy_params is not None else None,
+    )
+
+    # ---- Turn 1 generation (sample 0 greedy; optional samples 1..k-1 for 1-turn pass@k) ----
+    flat_prompts: list[bytes] = []
+    flat_temps: list[float] = []
+    flat_seeds: list[int] = []
+    flat_tasks: list[RepairTask] = []
+    for t_idx, task in enumerate(tasks):
+        p_bytes = task.prompt_bytes(repair_format="hunk")
+        for sample_i in range(k):
+            flat_prompts.append(p_bytes)
+            flat_temps.append(0.0 if sample_i == 0 else float(sample_temperature))
+            flat_seeds.append(seed + t_idx * 97 + sample_i)
+            flat_tasks.append(task)
+
+    t_gen0 = time.perf_counter()
+    t1_gen_results = gen.generate_batch(
+        params_pure,
+        flat_prompts,
+        max_new_bytes=max_new_bytes,
+        temperature=flat_temps,
+        top_p=top_p,
+        seeds=flat_seeds,
+        entropy_params=entropy_params,
+        tau=cfg.packer.entropy_threshold,
+        delta_tau=cfg.packer.delta_threshold,
+        log_prefix=f"[gen-t1:{stage_name}]",
+    )
+    t1_gen_s = time.perf_counter() - t_gen0
+
+    t1_flat_cands = [extract_repair_completion(r.generated_bytes) for r in t1_gen_results]
+    t1_greedy_cands = [t1_flat_cands[i * k] for i in range(len(tasks))]
+    t1_greedy_eos = [t1_gen_results[i * k].stopped_on_eos for i in range(len(tasks))]
+
+    # ---- Turn 1 COMPILER-ONLY verification (ZERO hidden-test access before Turn-2 routing!) ----
+    t_ver0 = time.perf_counter()
+    t1_compile_only = verify_repair_batch(
+        tasks,
+        t1_greedy_cands,
+        repair_format="hunk",
+        run_tests=False,
+        max_workers=verify_workers,
+        runner=runner,
+    )
+
+    # Decide which tasks trigger Turn 2 strictly from compiler + anti-cheat outcome.
+    retry_indices: list[int] = []
+    retry_specs: list[Turn2PromptSpec] = []
+    for i, (task, v1c) in enumerate(zip(tasks, t1_compile_only)):
+        if v1c.compile_ok and v1c.patch_applied and not v1c.is_cheat:
+            continue
+        spec = build_turn2_repair_prompt(
+            task.file_path,
+            task.buggy_code,
+            task.compiler_diag,
+            turn1_patch_applied=v1c.patch_applied,
+            turn1_patched_code=v1c.patched_code,
+            turn1_patch_error=v1c.patch_error,
+            turn1_is_cheat=v1c.is_cheat,
+            turn1_cheat_reasons=v1c.cheat_reasons,
+            turn1_compile_diag=v1c.normalized_diag,
+            max_prompt_bytes=max_prompt_bytes,
+        )
+        retry_indices.append(i)
+        retry_specs.append(spec)
+
+    # ---- Turn 2 greedy generation ONLY for Turn-1 compiler/apply/cheat failures ----
+    t2_gen_s = 0.0
+    t2_cands_by_idx: dict[int, str] = {}
+    t2_eos_by_idx: dict[int, bool] = {}
+    t2_specs_by_idx: dict[int, Turn2PromptSpec] = {}
+    t2_vers_by_idx: dict[int, RepairVerification] = {}
+
+    if retry_indices:
+        t_gen2 = time.perf_counter()
+        t2_prompts = [s.prompt_bytes for s in retry_specs]
+        t2_temps = [0.0] * len(retry_specs)
+        t2_seeds = [seed + 10000 + idx for idx in retry_indices]
+        t2_gen_results = gen.generate_batch(
+            params_pure,
+            t2_prompts,
+            max_new_bytes=max_new_bytes,
+            temperature=t2_temps,
+            top_p=top_p,
+            seeds=t2_seeds,
+            entropy_params=entropy_params,
+            tau=cfg.packer.entropy_threshold,
+            delta_tau=cfg.packer.delta_threshold,
+            log_prefix=f"[gen-t2:{stage_name}]",
+        )
+        t2_gen_s = time.perf_counter() - t_gen2
+
+        t2_cands = [extract_repair_completion(r.generated_bytes) for r in t2_gen_results]
+        t2_tasks = [tasks[idx] for idx in retry_indices]
+        t2_base_codes = [s.base_code for s in retry_specs]
+        t2_vers = verify_hunk_turn2_batch(
+            t2_tasks,
+            t2_base_codes,
+            t2_cands,
+            run_tests=run_tests,
+            max_workers=verify_workers,
+            runner=runner,
+        )
+        for idx, spec, cand, gr, ver in zip(retry_indices, retry_specs, t2_cands, t2_gen_results, t2_vers):
+            t2_specs_by_idx[idx] = spec
+            t2_cands_by_idx[idx] = cand
+            t2_eos_by_idx[idx] = gr.stopped_on_eos
+            t2_vers_by_idx[idx] = ver
+
+    # ---- Score Turn 1 final outcomes (running hidden tests ONLY on compiler-clean Turn 1 winners) ----
+    t1_final_greedy: list[RepairVerification] = list(t1_compile_only)
+    t1_passed_compile_idxs = [
+        i for i, v1c in enumerate(t1_compile_only) if v1c.compile_ok and v1c.patch_applied and not v1c.is_cheat
+    ]
+    if run_tests and t1_passed_compile_idxs:
+        t1_scored = verify_repair_batch(
+            [tasks[i] for i in t1_passed_compile_idxs],
+            [t1_greedy_cands[i] for i in t1_passed_compile_idxs],
+            repair_format="hunk",
+            run_tests=True,
+            max_workers=verify_workers,
+            runner=runner,
+        )
+        for idx, v_scored in zip(t1_passed_compile_idxs, t1_scored):
+            t1_final_greedy[idx] = v_scored
+
+    # Optional stochastic Turn-1 samples (1..k-1) for 1-turn pass@k comparison.
+    t1_ver_per_task: list[list[RepairVerification]] = [[v] for v in t1_final_greedy]
+    if k > 1:
+        extra_tasks: list[RepairTask] = []
+        extra_cands: list[str] = []
+        extra_owners: list[int] = []
+        for i, task in enumerate(tasks):
+            for s_i in range(1, k):
+                extra_tasks.append(task)
+                extra_cands.append(t1_flat_cands[i * k + s_i])
+                extra_owners.append(i)
+        extra_vers = verify_repair_batch(
+            extra_tasks,
+            extra_cands,
+            repair_format="hunk",
+            run_tests=run_tests,
+            max_workers=verify_workers,
+            runner=runner,
+        )
+        for owner, ev in zip(extra_owners, extra_vers):
+            t1_ver_per_task[owner].append(ev)
+
+    ver_s = time.perf_counter() - t_ver0 - t2_gen_s
+
+    # ---- Assemble 2-turn (1+1) final verification per task ----
+    final_2t_vers: list[RepairVerification] = []
+    case_a_trig = 0
+    case_a_rec = 0
+    case_b_apply_trig = 0
+    case_b_apply_rec = 0
+    case_b_cheat_trig = 0
+    case_b_cheat_rec = 0
+    t1_test_fail_not_retried = 0
+    t2_cheat_count = 0
+
+    for i in range(len(tasks)):
+        if i in t2_vers_by_idx:
+            spec = t2_specs_by_idx[i]
+            v2 = t2_vers_by_idx[i]
+            final_2t_vers.append(v2)
+            if v2.is_cheat:
+                t2_cheat_count += 1
+            if spec.case == "compile_fail":
+                case_a_trig += 1
+                if v2.passed:
+                    case_a_rec += 1
+            elif spec.case == "cheat_rejected":
+                case_b_cheat_trig += 1
+                if v2.passed:
+                    case_b_cheat_rec += 1
+            else:
+                case_b_apply_trig += 1
+                if v2.passed:
+                    case_b_apply_rec += 1
+        else:
+            v1 = t1_final_greedy[i]
+            final_2t_vers.append(v1)
+            if v1.compile_ok and not v1.passed and not v1.is_cheat:
+                t1_test_fail_not_retried += 1
+
+    ver_2t_per_task = [[v] for v in final_2t_vers]
+    overall_2t = _aggregate_task_metrics(tasks, ver_2t_per_task)
+    overall_t1 = _aggregate_task_metrics(tasks, t1_ver_per_task)
+
+    by_lang_2t: dict[str, Any] = {}
+    by_lang_t1: dict[str, Any] = {}
+    for lang in ("rust", "typescript"):
+        idxs = [i for i, t in enumerate(tasks) if t.language == lang]
+        by_lang_2t[lang] = _aggregate_task_metrics(
+            [tasks[i] for i in idxs], [ver_2t_per_task[i] for i in idxs]
+        )
+        by_lang_t1[lang] = _aggregate_task_metrics(
+            [tasks[i] for i in idxs], [t1_ver_per_task[i] for i in idxs]
+        )
+
+    cat_groups: dict[str, list[int]] = defaultdict(list)
+    for i, t in enumerate(tasks):
+        cat_groups[f"{t.language}:{t.bug_category}"].append(i)
+    by_category_2t = {
+        cat: _aggregate_task_metrics([tasks[i] for i in idxs], [ver_2t_per_task[i] for i in idxs])
+        for cat, idxs in sorted(cat_groups.items())
+    }
+
+    task_records: list[dict[str, Any]] = []
+    for i, task in enumerate(tasks):
+        v1 = t1_final_greedy[i]
+        v_fin = final_2t_vers[i]
+        triggered = i in t2_vers_by_idx
+        spec_opt = t2_specs_by_idx.get(i)
+        task_records.append(
+            {
+                "task_id": task.task_id,
+                "language": task.language,
+                "cluster_id": task.cluster_id,
+                "file_path": task.file_path,
+                "bug_category": task.bug_category,
+                "turn1_passed": v1.passed,
+                "turn1_patch_applied": v1.patch_applied,
+                "turn1_patch_error": v1.patch_error,
+                "turn1_compile_ok": v1.compile_ok,
+                "turn1_is_cheat": v1.is_cheat,
+                "turn1_reward": v1.reward,
+                "turn1_candidate": t1_greedy_cands[i],
+                "turn1_stopped_eos": t1_greedy_eos[i],
+                "turn2_triggered": triggered,
+                "turn2_case": spec_opt.case if spec_opt is not None else None,
+                "turn2_candidate": t2_cands_by_idx.get(i, ""),
+                "turn2_stopped_eos": t2_eos_by_idx.get(i, False),
+                "greedy_passed": v_fin.passed,
+                "greedy_patch_applied": v_fin.patch_applied,
+                "greedy_patch_error": v_fin.patch_error,
+                "greedy_compile_ok": v_fin.compile_ok,
+                "greedy_tests_ok": v_fin.tests_ok,
+                "greedy_is_cheat": v_fin.is_cheat,
+                "greedy_cheat_reasons": list(v_fin.cheat_reasons),
+                "greedy_reward": v_fin.reward,
+                "greedy_min_diff": round(v_fin.minimal_diff_score, 4),
+                "greedy_patched_code": v_fin.patched_code,
+                "greedy_verify_diag": v_fin.normalized_diag,
+                "pass_at_k_turn1": any(v.passed for v in t1_ver_per_task[i]),
+            }
+        )
+
+    total_recovered = case_a_rec + case_b_apply_rec + case_b_cheat_rec
+    turn2_stats = {
+        "triggered_count": len(retry_indices),
+        "case_a_compile_fail_triggered": case_a_trig,
+        "case_a_recovered": case_a_rec,
+        "case_b_apply_fail_triggered": case_b_apply_trig,
+        "case_b_recovered": case_b_apply_rec,
+        "case_b_cheat_triggered": case_b_cheat_trig,
+        "case_b_cheat_recovered": case_b_cheat_rec,
+        "total_recovered": total_recovered,
+        "turn1_test_fail_not_retried": t1_test_fail_not_retried,
+        "turn1_cheat_count": sum(1 for v in t1_final_greedy if v.is_cheat),
+        "turn2_cheat_count": t2_cheat_count,
+    }
+
+    total_s = time.perf_counter() - t0
+    return {
+        "stage": stage_name,
+        "repair_format": "hunk",
+        "turns": 2,
+        "val_bpb": bpb_metrics,
+        "turn1_overall": overall_t1,
+        "turn1_by_language": by_lang_t1,
+        "overall": overall_2t,
+        "by_language": by_lang_2t,
+        "by_category": by_category_2t,
+        "turn2_stats": turn2_stats,
+        "turn1_failure_breakdown": _failure_breakdown_from_vers(t1_final_greedy),
+        "failure_breakdown": _failure_breakdown_from_vers(final_2t_vers),
+        "timing_s": {
+            "total_s": round(total_s, 2),
+            "turn1_generation_s": round(t1_gen_s, 2),
+            "turn2_generation_s": round(t2_gen_s, 2),
+            "verification_s": round(max(0.0, ver_s), 2),
         },
         "tasks": task_records,
     }
