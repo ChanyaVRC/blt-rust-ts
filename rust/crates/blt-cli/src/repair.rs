@@ -43,6 +43,7 @@ pub enum ModelPreset {
     RftR2,
     Surgery,
     Ortho,
+    Phase7,
 }
 
 impl ModelPreset {
@@ -51,6 +52,7 @@ impl ModelPreset {
             Self::RftR2 => "rft-r2",
             Self::Surgery => "surgery",
             Self::Ortho => "ortho",
+            Self::Phase7 => "phase7",
         }
     }
 
@@ -59,6 +61,7 @@ impl ModelPreset {
             Self::RftR2 => "blt_500m_phase4_rft_weights",
             Self::Surgery => "blt_500m_phase4b_ta_r2_p3c_rloo_weights",
             Self::Ortho => "blt_500m_phase4b_ortho_r2_r1_p3c_rloo_weights",
+            Self::Phase7 => "blt_500m_phase7_diag_rft3_weights",
         }
     }
 }

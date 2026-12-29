@@ -119,7 +119,7 @@ enum Commands {
         /// Path(s) to `.rs`/`.ts` file(s) or directory(ies) to diagnose and repair.
         #[arg(required_unless_present = "eval_jsonl")]
         files: Vec<PathBuf>,
-        /// Built-in 500M model preset (`rft-r2`, `surgery`, or `ortho`).
+        /// Built-in 500M model preset (`rft-r2` [default], `surgery`, `ortho`, or `phase7`).
         #[arg(long, value_enum, default_value_t = PresetArg::RftR2)]
         preset: PresetArg,
         /// Weight quantization mode (`q8` [default], `bf16`, or `q4`; auto-caches `.bltq` alongside `.bltw`).
@@ -210,6 +210,8 @@ enum PresetArg {
     Surgery,
     #[value(name = "ortho")]
     Ortho,
+    #[value(name = "phase7")]
+    Phase7,
 }
 
 impl From<PresetArg> for ModelPreset {
@@ -218,6 +220,7 @@ impl From<PresetArg> for ModelPreset {
             PresetArg::RftR2 => Self::RftR2,
             PresetArg::Surgery => Self::Surgery,
             PresetArg::Ortho => Self::Ortho,
+            PresetArg::Phase7 => Self::Phase7,
         }
     }
 }
@@ -798,7 +801,9 @@ mod tests {
         assert!(matches!(
             repair_default.command,
             Commands::Repair {
+                preset: PresetArg::RftR2,
                 quant: QuantArg::Q8,
+                turns: 1,
                 threads: None,
                 ..
             }
@@ -831,5 +836,21 @@ mod tests {
         assert!(
             Cli::try_parse_from(["blt-cli", "repair", "a.rs", "--dry-run", "--apply"]).is_err()
         );
+    }
+
+    #[test]
+    fn cli_parses_phase7_preset_and_turns() {
+        let parsed = Cli::try_parse_from([
+            "blt-cli", "repair", "a.rs", "--preset", "phase7", "--turns", "2",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Commands::Repair {
+                preset: PresetArg::Phase7,
+                turns: 2,
+                ..
+            }
+        ));
     }
 }

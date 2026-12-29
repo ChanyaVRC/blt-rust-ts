@@ -76,15 +76,19 @@ _SEQ_LEN_BUCKETS: tuple[int, ...] = (
 MODEL_PRESETS: dict[str, dict[str, str]] = {
     "rft-r2": {
         "rel_path": "phase4_500m_rft/blt_500m_phase4_rft_weights.npz",
-        "description": "Phase 4 RFT Round 2 (Existing64 pass@1 48.4%, pass@4 54.7%, Rust 53.1%, 0-cheat)",
+        "description": "Phase 4 RFT Round 2 [default] (Existing64 1T 48.4% / 2T 51.6%, Hard64 1T 40.6% / 2T 51.6%, 0-cheat)",
     },
     "surgery": {
         "rel_path": "phase4b_500m_surgery/blt_500m_phase4b_ta_r2_p3c_rloo_weights.npz",
-        "description": "Phase 4B Surgery ta_r2_p3c_rloo (Hard64 pass@1 42.2%, highest reward on both benches, 0-cheat)",
+        "description": "Phase 4B Surgery ta_r2_p3c_rloo (Existing64 2T 50.0%, Hard64 1T 42.2% / 2T 48.4%, 0-cheat)",
     },
     "ortho": {
         "rel_path": "phase4b_500m_surgery/blt_500m_phase4b_ortho_r2_r1_p3c_rloo_weights.npz",
         "description": "Phase 4B Ortho Surgery (highest apply@1 79.7%, best Val BPB, 0-cheat)",
+    },
+    "phase7": {
+        "rel_path": "phase7_500m_diag_rft3/blt_500m_phase7_diag_rft3_weights.npz",
+        "description": "Phase 7 RFT3 + 2-Turn <|diag|> SFT (best Comp BPB 0.2434/0.2151, Existing64 1T 50.0% / 2T 51.6%, Hard64 2T 45.3%, 0-cheat)",
     },
 }
 
