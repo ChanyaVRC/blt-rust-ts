@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::anticheat::{compute_minimal_diff_score, detect_cheats, extract_required_declarations};
 use crate::hunk::{
-    apply_hunk_patch, extract_repair_completion, format_repair_prompt, format_unified_diff,
+    DEFAULT_TURN2_MAX_PROMPT_BYTES, apply_hunk_patch, build_turn2_repair_prompt,
+    extract_repair_completion, format_repair_prompt, format_unified_diff,
 };
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -80,6 +81,7 @@ pub struct RepairOptions {
     pub entropy_weights: Option<String>,
     pub fast_weights_dir: Option<PathBuf>,
     pub k: usize,
+    pub turns: usize,
     pub temperature: f32,
     pub top_p: f32,
     pub seed: u64,
@@ -95,6 +97,7 @@ pub struct RepairOptions {
 #[derive(Debug, Clone, Serialize)]
 pub struct CandidateResult {
     pub index: usize,
+    pub turn: usize,
     pub temperature: f32,
     pub seed: u64,
     pub patch_text: String,
@@ -137,6 +140,7 @@ pub struct RepairOutcome {
     pub already_ok: bool,
     pub repaired: bool,
     pub applied: bool,
+    pub turns_used: usize,
     pub backup_path: Option<String>,
     pub preset: Option<String>,
     pub quant: String,
@@ -644,10 +648,12 @@ pub fn check_source_code<R: CommandRunner>(
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-pub fn verify_candidate<R: CommandRunner>(
+pub fn verify_candidate_on_base<R: CommandRunner>(
     language: &str,
     logical_path: &str,
     original_code: &str,
+    base_code: &str,
+    turn: usize,
     index: usize,
     temperature: f32,
     seed: u64,
@@ -659,10 +665,11 @@ pub fn verify_candidate<R: CommandRunner>(
     runner: &R,
     timeout: Duration,
 ) -> Result<CandidateResult, String> {
-    let apply_res = apply_hunk_patch(original_code, &patch_text);
+    let apply_res = apply_hunk_patch(base_code, &patch_text);
     if !apply_res.ok {
         return Ok(CandidateResult {
             index,
+            turn,
             temperature,
             seed,
             patch_text,
@@ -684,12 +691,15 @@ pub fn verify_candidate<R: CommandRunner>(
     }
 
     let patched_code = apply_res.patched_code;
+    // Always run anti-cheat and minimal-diff against `original_code` so multi-turn edits
+    // cannot progressively delete code to bypass anti-cheat checks.
     let cheat = detect_cheats(language, original_code, &patched_code, required_decls);
     let (sim, min_diff) = compute_minimal_diff_score(original_code, &patched_code);
 
     if cheat.is_cheat {
         return Ok(CandidateResult {
             index,
+            turn,
             temperature,
             seed,
             patch_text,
@@ -733,6 +743,7 @@ pub fn verify_candidate<R: CommandRunner>(
     if compile_ok && !cheat.structural_issues.is_empty() {
         return Ok(CandidateResult {
             index,
+            turn,
             temperature,
             seed,
             patch_text,
@@ -755,6 +766,7 @@ pub fn verify_candidate<R: CommandRunner>(
 
     Ok(CandidateResult {
         index,
+        turn,
         temperature,
         seed,
         patch_text,
@@ -777,6 +789,63 @@ pub fn verify_candidate<R: CommandRunner>(
         normalized_diag: norm_diag,
         patched_code,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn verify_candidate<R: CommandRunner>(
+    language: &str,
+    logical_path: &str,
+    original_code: &str,
+    index: usize,
+    temperature: f32,
+    seed: u64,
+    patch_text: String,
+    stopped_on_eos: bool,
+    num_generated_bytes: usize,
+    required_decls: &[String],
+    check_cmd: Option<&str>,
+    runner: &R,
+    timeout: Duration,
+) -> Result<CandidateResult, String> {
+    verify_candidate_on_base(
+        language,
+        logical_path,
+        original_code,
+        original_code,
+        1,
+        index,
+        temperature,
+        seed,
+        patch_text,
+        stopped_on_eos,
+        num_generated_bytes,
+        required_decls,
+        check_cmd,
+        runner,
+        timeout,
+    )
+}
+
+/// Choose the most informative failed candidate from a turn to seed the next `<|diag|>` turn.
+///
+/// Prefers an applied, non-cheat `compile_fail` candidate with the fewest compiler errors
+/// (and earliest index on ties), falling back to candidate 0 (`apply_fail` / `cheat_rejected`).
+fn select_feedback_seed(turn_results: &[CandidateResult]) -> Option<&CandidateResult> {
+    if turn_results.is_empty() {
+        return None;
+    }
+    if let Some(best_compile_fail) = turn_results
+        .iter()
+        .filter(|r| r.patch_applied && !r.is_cheat && !r.compile_ok)
+        .min_by(|a, b| {
+            a.error_count
+                .cmp(&b.error_count)
+                .then_with(|| a.index.cmp(&b.index))
+        })
+    {
+        return Some(best_compile_fail);
+    }
+    turn_results.first()
 }
 
 fn round4(v: f64) -> f64 {
@@ -856,6 +925,9 @@ pub fn run_repair_targets(
     if opts.k == 0 {
         return Err("--k must be >= 1".to_string());
     }
+    if opts.turns == 0 {
+        return Err("--turns must be >= 1".to_string());
+    }
     let targets = collect_repair_targets(paths)?;
     let runner = SystemCommandRunner;
     let timeout = Duration::from_secs(opts.compile_timeout_secs);
@@ -894,6 +966,7 @@ pub fn run_repair_targets(
                 already_ok: true,
                 repaired: true,
                 applied: false,
+                turns_used: 0,
                 backup_path: None,
                 preset: None,
                 quant: opts.quant.as_str().to_string(),
@@ -972,85 +1045,129 @@ pub fn run_repair_targets(
             .and_then(|n| n.to_str())
             .unwrap_or("snippet");
 
-        let specs: Vec<CandidateSpec> = (0..opts.k)
-            .map(|c_idx| CandidateSpec {
-                max_new_bytes: opts.max_new_bytes,
-                temperature: if c_idx == 0 { 0.0 } else { opts.temperature },
-                top_p: opts.top_p,
-                seed: opts.seed.wrapping_add(c_idx as u64),
-                forbid_pad: true,
-            })
-            .collect();
-
-        // Prefill prompt ONCE, then clone compact KV session for each candidate.
-        let t_pf0 = Instant::now();
-        let base_session = engine.blt.prefill(
-            &item.prompt_bytes,
-            engine.entropy.as_ref(),
-            opts.max_new_bytes,
-        );
-        let prefill_s = t_pf0.elapsed().as_secs_f64();
-        total_prefill_s += prefill_s;
-
-        let mut cand_results = Vec::with_capacity(opts.k);
+        let max_turns = opts.turns.max(1);
+        let mut all_cand_results = Vec::with_capacity(opts.k * max_turns);
+        let mut item_prefill_s = 0.0f64;
         let mut item_gen_s = 0.0f64;
         let mut item_verify_s = 0.0f64;
         let mut item_full_steps = 0usize;
         let mut item_cached_steps = 0usize;
+        let mut turns_used = 0usize;
 
-        let mut maybe_base = Some(base_session);
-        for (c_idx, &spec) in specs.iter().enumerate() {
-            let mut session = if c_idx + 1 == specs.len() {
-                maybe_base.take().expect("base session")
+        let mut cur_prompt = item.prompt_bytes.clone();
+        let mut cur_base_code = item.original_code.clone();
+
+        for turn in 1..=max_turns {
+            turns_used = turn;
+            let turn_seed_base = opts
+                .seed
+                .wrapping_add(((turn - 1) as u64).wrapping_mul(10_000));
+            let specs: Vec<CandidateSpec> = (0..opts.k)
+                .map(|c_idx| CandidateSpec {
+                    max_new_bytes: opts.max_new_bytes,
+                    temperature: if c_idx == 0 { 0.0 } else { opts.temperature },
+                    top_p: opts.top_p,
+                    seed: turn_seed_base.wrapping_add(c_idx as u64),
+                    forbid_pad: true,
+                })
+                .collect();
+
+            // Prefill prompt ONCE per turn, then clone compact KV session for each candidate.
+            let t_pf0 = Instant::now();
+            let base_session =
+                engine
+                    .blt
+                    .prefill(&cur_prompt, engine.entropy.as_ref(), opts.max_new_bytes);
+            let prefill_s = t_pf0.elapsed().as_secs_f64();
+            item_prefill_s += prefill_s;
+            total_prefill_s += prefill_s;
+
+            let mut turn_results = Vec::with_capacity(opts.k);
+            let mut maybe_base = Some(base_session);
+            for (c_idx, &spec) in specs.iter().enumerate() {
+                let mut session = if c_idx + 1 == specs.len() {
+                    maybe_base.take().expect("base session")
+                } else {
+                    maybe_base.as_ref().expect("base session").clone()
+                };
+                let gen_res = engine.blt.generate_from_session(
+                    &mut session,
+                    engine.entropy.as_ref(),
+                    spec,
+                    if c_idx == 0 { prefill_s } else { 0.0 },
+                );
+                item_gen_s += gen_res.generate_s;
+                item_full_steps += gen_res.full_steps;
+                item_cached_steps += gen_res.cached_steps;
+                let patch_text = extract_repair_completion(&gen_res.generated_bytes);
+
+                let global_idx = all_cand_results.len() + turn_results.len();
+                let t_v0 = Instant::now();
+                let verified = verify_candidate_on_base(
+                    item.language,
+                    logical_path,
+                    &item.original_code,
+                    &cur_base_code,
+                    turn,
+                    global_idx,
+                    spec.temperature,
+                    spec.seed,
+                    patch_text,
+                    gen_res.stopped_on_eos,
+                    gen_res.num_generated_bytes,
+                    &item.required_decls,
+                    opts.check_cmd.as_deref(),
+                    &runner,
+                    timeout,
+                )?;
+                let v_s = t_v0.elapsed().as_secs_f64();
+                item_verify_s += v_s;
+
+                let should_stop = opts.early_stop
+                    && verified.passed
+                    && !verified.is_cheat
+                    && verified.minimal_diff_score >= 0.85;
+                turn_results.push(verified);
+                if should_stop {
+                    break;
+                }
+            }
+
+            let turn_passed = select_best_candidate(&turn_results).is_some();
+            if turn_passed || turn == max_turns {
+                all_cand_results.extend(turn_results);
+                break;
+            }
+
+            // Prepare Turn t+1 `<|diag|>` diagnostic feedback prompt strictly from real compiler/apply result.
+            if let Some(seed_fail) = select_feedback_seed(&turn_results) {
+                let next_spec = build_turn2_repair_prompt(
+                    logical_path,
+                    &item.original_code,
+                    &item.initial_diag,
+                    seed_fail.patch_applied,
+                    &seed_fail.patched_code,
+                    &seed_fail.patch_error,
+                    seed_fail.is_cheat,
+                    &seed_fail.cheat_reasons,
+                    &seed_fail.normalized_diag,
+                    None,
+                )?;
+                cur_base_code = next_spec.base_code;
+                cur_prompt = next_spec.prompt_bytes;
+                all_cand_results.extend(turn_results);
             } else {
-                maybe_base.as_ref().expect("base session").clone()
-            };
-            let gen_res = engine.blt.generate_from_session(
-                &mut session,
-                engine.entropy.as_ref(),
-                spec,
-                if c_idx == 0 { prefill_s } else { 0.0 },
-            );
-            item_gen_s += gen_res.generate_s;
-            item_full_steps += gen_res.full_steps;
-            item_cached_steps += gen_res.cached_steps;
-            let patch_text = extract_repair_completion(&gen_res.generated_bytes);
-
-            let t_v0 = Instant::now();
-            let verified = verify_candidate(
-                item.language,
-                logical_path,
-                &item.original_code,
-                c_idx,
-                spec.temperature,
-                spec.seed,
-                patch_text,
-                gen_res.stopped_on_eos,
-                gen_res.num_generated_bytes,
-                &item.required_decls,
-                opts.check_cmd.as_deref(),
-                &runner,
-                timeout,
-            )?;
-            let v_s = t_v0.elapsed().as_secs_f64();
-            item_verify_s += v_s;
-
-            let should_stop = opts.early_stop
-                && verified.passed
-                && !verified.is_cheat
-                && verified.minimal_diff_score >= 0.85;
-            cand_results.push(verified);
-            if should_stop {
+                all_cand_results.extend(turn_results);
                 break;
             }
         }
 
         total_gen_s += item_gen_s;
         total_verify_s += item_verify_s;
-        let item_bytes: usize = cand_results.iter().map(|c| c.num_generated_bytes).sum();
+        let item_bytes: usize = all_cand_results.iter().map(|c| c.num_generated_bytes).sum();
         total_gen_bytes += item_bytes;
 
-        let selected = select_best_candidate(&cand_results);
+        let selected = select_best_candidate(&all_cand_results);
         let unified_diff = selected.as_ref().map_or_else(String::new, |sel| {
             format_unified_diff(&item.original_code, &sel.patched_code, logical_path)
         });
@@ -1076,7 +1193,7 @@ pub fn run_repair_targets(
             0.0
         };
         let item_total_s =
-            item.initial_check_s + load_for_item + prefill_s + item_gen_s + item_verify_s;
+            item.initial_check_s + load_for_item + item_prefill_s + item_gen_s + item_verify_s;
         let bps = if item_gen_s > 0.0 && item_bytes > 0 {
             (item_bytes as f64) / item_gen_s
         } else {
@@ -1090,6 +1207,7 @@ pub fn run_repair_targets(
             already_ok: false,
             repaired: selected.is_some(),
             applied,
+            turns_used,
             backup_path,
             preset: preset_name.clone(),
             quant: opts.quant.as_str().to_string(),
@@ -1098,11 +1216,11 @@ pub fn run_repair_targets(
             initial_diag: item.initial_diag,
             unified_diff,
             selected,
-            candidates: cand_results,
+            candidates: all_cand_results,
             timing: TimingStats {
                 initial_check_s: round4(item.initial_check_s),
                 load_weights_s: round4(load_for_item),
-                prefill_s: round4(prefill_s),
+                prefill_s: round4(item_prefill_s),
                 generate_s: round4(item_gen_s),
                 verify_s: round4(item_verify_s),
                 total_s: round4(item_total_s),
@@ -1175,6 +1293,8 @@ pub struct EvalTaskPrediction {
     pub task_id: String,
     pub language: String,
     pub file_path: String,
+    pub turns_used: usize,
+    pub turn2_case: Option<String>,
     pub patch_text: String,
     pub stopped_on_eos: bool,
     pub num_generated_bytes: usize,
@@ -1192,6 +1312,7 @@ pub struct EvalJsonlReport {
     pub device: String,
     pub preset: String,
     pub quant: String,
+    pub turns: usize,
     pub weights_path: String,
     pub num_tasks: usize,
     pub max_new_bytes: usize,
@@ -1209,6 +1330,9 @@ pub struct EvalJsonlReport {
     pub cached_steps: usize,
     pub apply_count: usize,
     pub pass_count: usize,
+    pub turn1_pass_count: usize,
+    pub turn2_triggered: usize,
+    pub turn2_recovered: usize,
     pub rust_pass: usize,
     pub rust_total: usize,
     pub ts_pass: usize,
@@ -1222,6 +1346,9 @@ pub struct EvalJsonlReport {
 #[allow(clippy::too_many_lines)]
 pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJsonlReport, String> {
     let t_wall0 = Instant::now();
+    if opts.turns == 0 {
+        return Err("--turns must be >= 1".to_string());
+    }
     let content = fs::read_to_string(jsonl_path)
         .map_err(|e| format!("failed to read {}: {e}", jsonl_path.display()))?;
     let mut tasks = Vec::new();
@@ -1251,6 +1378,9 @@ pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJso
     let mut cached_steps = 0usize;
     let mut apply_count = 0usize;
     let mut pass_count = 0usize;
+    let mut turn1_pass_count = 0usize;
+    let mut turn2_triggered = 0usize;
+    let mut turn2_recovered = 0usize;
     let mut rust_pass = 0usize;
     let mut rust_total = 0usize;
     let mut ts_pass = 0usize;
@@ -1258,6 +1388,7 @@ pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJso
     let mut cheat_count = 0usize;
     let mut predictions = Vec::with_capacity(tasks.len());
 
+    let max_turns = opts.turns.max(1);
     let spec = CandidateSpec {
         max_new_bytes: opts.max_new_bytes,
         temperature: 0.0,
@@ -1267,42 +1398,102 @@ pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJso
     };
 
     for task in &tasks {
-        let prompt = format_repair_prompt(&task.file_path, &task.buggy_code, &task.compiler_diag);
-        let gen_res = engine.blt.generate(&prompt, engine.entropy.as_ref(), spec);
-        total_prefill_s += gen_res.prefill_s;
-        total_gen_s += gen_res.generate_s;
-        total_bytes += gen_res.num_generated_bytes;
-        if gen_res.stopped_on_eos {
-            eos_count += 1;
-        }
-        full_steps += gen_res.full_steps;
-        cached_steps += gen_res.cached_steps;
-
-        let patch_text = extract_repair_completion(&gen_res.generated_bytes);
         let decls = if task.required_declarations.is_empty() {
             extract_required_declarations(&task.language, &task.buggy_code)
         } else {
             task.required_declarations.clone()
         };
 
-        let t_v0 = Instant::now();
-        let ver = verify_candidate(
-            &task.language,
-            &task.file_path,
-            &task.buggy_code,
-            0,
-            0.0,
-            opts.seed,
-            patch_text.clone(),
-            gen_res.stopped_on_eos,
-            gen_res.num_generated_bytes,
-            &decls,
-            opts.check_cmd.as_deref(),
-            &runner,
-            timeout,
-        )?;
-        total_verify_s += t_v0.elapsed().as_secs_f64();
+        let mut cur_prompt =
+            format_repair_prompt(&task.file_path, &task.buggy_code, &task.compiler_diag);
+        let mut cur_base_code = task.buggy_code.clone();
+        let mut task_prefill_s = 0.0f64;
+        let mut task_gen_s = 0.0f64;
+        let mut task_bytes = 0usize;
+        let mut last_patch = String::new();
+        let mut last_eos = false;
+        let mut last_ver: Option<CandidateResult> = None;
+        let mut turns_used = 0usize;
+        let mut turn2_case: Option<String> = None;
+        let mut passed_t1 = false;
 
+        for turn in 1..=max_turns {
+            turns_used = turn;
+            let gen_res = engine
+                .blt
+                .generate(&cur_prompt, engine.entropy.as_ref(), spec);
+            task_prefill_s += gen_res.prefill_s;
+            task_gen_s += gen_res.generate_s;
+            task_bytes += gen_res.num_generated_bytes;
+            total_prefill_s += gen_res.prefill_s;
+            total_gen_s += gen_res.generate_s;
+            total_bytes += gen_res.num_generated_bytes;
+            full_steps += gen_res.full_steps;
+            cached_steps += gen_res.cached_steps;
+
+            let patch_text = extract_repair_completion(&gen_res.generated_bytes);
+            let t_v0 = Instant::now();
+            let ver = verify_candidate_on_base(
+                &task.language,
+                &task.file_path,
+                &task.buggy_code,
+                &cur_base_code,
+                turn,
+                turn - 1,
+                0.0,
+                opts.seed,
+                patch_text.clone(),
+                gen_res.stopped_on_eos,
+                gen_res.num_generated_bytes,
+                &decls,
+                opts.check_cmd.as_deref(),
+                &runner,
+                timeout,
+            )?;
+            total_verify_s += t_v0.elapsed().as_secs_f64();
+
+            last_patch = patch_text;
+            last_eos = gen_res.stopped_on_eos;
+            if turn == 1 && ver.passed {
+                passed_t1 = true;
+                turn1_pass_count += 1;
+            }
+            if ver.passed || turn == max_turns {
+                if turn > 1 && ver.passed {
+                    turn2_recovered += 1;
+                }
+                last_ver = Some(ver);
+                break;
+            }
+
+            // Prepare next turn strictly from real compiler / hunk-apply diagnostics.
+            if turn == 1 {
+                turn2_triggered += 1;
+            }
+            let next_spec = build_turn2_repair_prompt(
+                &task.file_path,
+                &task.buggy_code,
+                &task.compiler_diag,
+                ver.patch_applied,
+                &ver.patched_code,
+                &ver.patch_error,
+                ver.is_cheat,
+                &ver.cheat_reasons,
+                &ver.normalized_diag,
+                Some(DEFAULT_TURN2_MAX_PROMPT_BYTES),
+            )?;
+            if turn == 1 {
+                turn2_case = Some(next_spec.case.as_str().to_string());
+            }
+            cur_base_code = next_spec.base_code;
+            cur_prompt = next_spec.prompt_bytes;
+            last_ver = Some(ver);
+        }
+
+        let ver = last_ver.expect("at least one turn executed");
+        if last_eos {
+            eos_count += 1;
+        }
         if ver.patch_applied {
             apply_count += 1;
         }
@@ -1323,16 +1514,19 @@ pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJso
                 ts_pass += 1;
             }
         }
+        let _ = passed_t1;
 
         predictions.push(EvalTaskPrediction {
             task_id: task.task_id.clone(),
             language: task.language.clone(),
             file_path: task.file_path.clone(),
-            patch_text,
-            stopped_on_eos: gen_res.stopped_on_eos,
-            num_generated_bytes: gen_res.num_generated_bytes,
-            prefill_s: round4(gen_res.prefill_s),
-            generate_s: round4(gen_res.generate_s),
+            turns_used,
+            turn2_case,
+            patch_text: last_patch,
+            stopped_on_eos: last_eos,
+            num_generated_bytes: task_bytes,
+            prefill_s: round4(task_prefill_s),
+            generate_s: round4(task_gen_s),
             patch_applied: ver.patch_applied,
             compile_ok: ver.compile_ok,
             is_cheat: ver.is_cheat,
@@ -1358,6 +1552,7 @@ pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJso
         device: "rust-cpu".to_string(),
         preset: engine.resolved.preset,
         quant: opts.quant.as_str().to_string(),
+        turns: max_turns,
         weights_path: engine.resolved.model_bltw.display().to_string(),
         num_tasks: tasks.len(),
         max_new_bytes: opts.max_new_bytes,
@@ -1375,6 +1570,9 @@ pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJso
         cached_steps,
         apply_count,
         pass_count,
+        turn1_pass_count,
+        turn2_triggered,
+        turn2_recovered,
         rust_pass,
         rust_total,
         ts_pass,
@@ -1569,6 +1767,7 @@ mod tests {
             entropy_weights: None,
             fast_weights_dir: None,
             k: 1,
+            turns: 2,
             temperature: 0.65,
             top_p: 0.95,
             seed: 42,
@@ -1584,5 +1783,74 @@ mod tests {
         assert_eq!(batch.already_ok, 1);
         assert_eq!(batch.model_loads, 0);
         assert_eq!(batch.files[0].status, "already_ok");
+    }
+
+    #[test]
+    fn multi_turn_verifier_blocks_progressive_deletion_against_original() {
+        struct AlwaysOkRunner;
+        impl CommandRunner for AlwaysOkRunner {
+            fn run(
+                &self,
+                tool: &str,
+                program: &str,
+                _args: &[&str],
+                _cwd: &Path,
+                _timeout: Duration,
+            ) -> CommandOutput {
+                CommandOutput {
+                    tool: tool.to_string(),
+                    command: vec![program.to_string()],
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    timed_out: false,
+                }
+            }
+        }
+
+        let orig = concat!(
+            "pub fn calc(x: i32) -> i32 {\n",
+            "    let a = x + 1;\n",
+            "    let b = a + 2;\n",
+            "    let c = b + 3;\n",
+            "    let d = c + 4;\n",
+            "    let acc = 0;\n",
+            "    acc += d;\n",
+            "    acc\n",
+            "}\n"
+        );
+        let code_v1 = concat!(
+            "pub fn calc(x: i32) -> i32 {\n",
+            "    let c = x + 6;\n",
+            "    let d = c + 4;\n",
+            "    let acc = 0;\n",
+            "    acc += d;\n",
+            "    acc\n",
+            "}\n"
+        );
+        let decls = vec!["fn calc".to_string()];
+        let ver = verify_candidate_on_base(
+            "rust",
+            "src/calc.rs",
+            orig,
+            code_v1,
+            2,
+            1,
+            0.0,
+            42,
+            "@L02-L06 r\n+    x\n".to_string(),
+            true,
+            20,
+            &decls,
+            None,
+            &AlwaysOkRunner,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(
+            ver.is_cheat,
+            "progressive deletion across turns must be flagged"
+        );
+        assert!(!ver.passed);
     }
 }

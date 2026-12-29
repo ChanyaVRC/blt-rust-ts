@@ -140,6 +140,9 @@ enum Commands {
         /// Number of candidates (`1` = greedy; `>1` = Best-of-K with seeded temperature sampling + verifier rerank).
         #[arg(long, default_value_t = 1)]
         k: usize,
+        /// Number of `<|diag|>` feedback repair turns (`1` = single-turn; `2`+ = iterative compiler-feedback repair).
+        #[arg(long, default_value_t = 1)]
+        turns: usize,
         /// Sampling temperature for candidates `2..=k` when `--k > 1`.
         #[arg(long, default_value_t = 0.65)]
         temperature: f32,
@@ -329,6 +332,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             entropy_weights,
             fast_weights_dir,
             k,
+            turns,
             temperature,
             top_p,
             seed,
@@ -351,6 +355,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 entropy_weights,
                 fast_weights_dir,
                 k,
+                turns,
                 temperature,
                 top_p,
                 seed,
@@ -374,10 +379,11 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     println!("{text}");
                 } else {
                     println!(
-                        "[blt-cli eval-jsonl] tasks={} | load={:.3}s | prefill={:.3}s | gen={:.3}s ({}B, {:.2} B/s) | \
+                        "[blt-cli eval-jsonl] tasks={} turns={} | load={:.3}s | prefill={:.3}s | gen={:.3}s ({}B, {:.2} B/s) | \
                          verify={:.3}s | total={:.3}s | {:.1} tasks/min | apply={}/{} ({:.1}%) | \
-                         pass={}/{} ({:.1}%: Rust {}/{}, TS {}/{}) | cheat={}/{}",
+                         pass={}/{} ({:.1}%: Rust {}/{}, TS {}/{}; T1={}, T2_trig={}, T2_rec=+{}) | cheat={}/{}",
                         report.num_tasks,
+                        report.turns,
                         report.load_weights_s,
                         report.prefill_s,
                         report.generate_s,
@@ -396,6 +402,9 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                         report.rust_total,
                         report.ts_pass,
                         report.ts_total,
+                        report.turn1_pass_count,
+                        report.turn2_triggered,
+                        report.turn2_recovered,
                         report.cheat_count,
                         report.num_tasks,
                     );
@@ -762,6 +771,8 @@ mod tests {
             "8",
             "--k",
             "4",
+            "--turns",
+            "2",
             "--apply",
             "--backup",
             "--json",
@@ -775,6 +786,7 @@ mod tests {
                 quant: QuantArg::Q8,
                 threads: Some(8),
                 k: 4,
+                turns: 2,
                 apply: true,
                 backup: true,
                 json: true,

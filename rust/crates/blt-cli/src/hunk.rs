@@ -72,6 +72,219 @@ pub fn format_repair_prompt(file_path: &str, buggy_code: &str, compiler_diag: &s
     out
 }
 
+/// Default bounded prompt byte budget for Turn-2 `<|diag|>` prompts in 1024B-window eval.
+pub const DEFAULT_TURN2_MAX_PROMPT_BYTES: usize = 880;
+const MIN_TURN2_DIAG_BUDGET: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Turn2Case {
+    CompileFail,
+    ApplyFail,
+    CheatRejected,
+}
+
+impl Turn2Case {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CompileFail => "compile_fail",
+            Self::ApplyFail => "apply_fail",
+            Self::CheatRejected => "cheat_rejected",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Turn2PromptSpec {
+    pub case: Turn2Case,
+    pub base_code: String,
+    pub turn2_diag: String,
+    pub prompt_bytes: Vec<u8>,
+    pub fell_back_to_original: bool,
+}
+
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn ensure_trailing_newline(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    if text.ends_with('\n') {
+        text.to_string()
+    } else {
+        format!("{text}\n")
+    }
+}
+
+/// Fit `header + diag_body` within `max_diag_bytes` without ever dropping `header` or breaking UTF-8.
+///
+/// Matches Python `protocol.fit_diag_to_budget` byte-for-byte.
+pub fn fit_diag_to_budget(header: &str, diag_body: &str, max_diag_bytes: Option<usize>) -> String {
+    let hdr_trimmed = header.trim_matches(|c| c == '\r' || c == '\n');
+    let hdr = if header.trim().is_empty() {
+        String::new()
+    } else {
+        ensure_trailing_newline(hdr_trimmed)
+    };
+    let body_trimmed = diag_body.trim_matches(|c| c == '\r' || c == '\n');
+    let body = if diag_body.trim().is_empty() {
+        String::new()
+    } else {
+        ensure_trailing_newline(body_trimmed)
+    };
+    let full = format!("{hdr}{body}");
+    let Some(budget) = max_diag_bytes else {
+        return full;
+    };
+    if full.len() <= budget {
+        return full;
+    }
+    if hdr.len() > budget {
+        if budget >= 2 {
+            let trimmed = hdr.trim_end_matches('\n');
+            return format!("{}\n", truncate_utf8_bytes(trimmed, budget - 1));
+        }
+        return truncate_utf8_bytes(&hdr, budget).to_string();
+    }
+    let rem = budget - hdr.len();
+    if rem == 0 || body.is_empty() {
+        return hdr;
+    }
+
+    let lines: Vec<&str> = body.lines().collect();
+    let mut kept: Vec<&str> = Vec::new();
+    let mut used = 0usize;
+    for &ln in &lines {
+        let ln_bytes = ln.len() + 1;
+        if used + ln_bytes <= rem {
+            kept.push(ln);
+            used += ln_bytes;
+        } else {
+            break;
+        }
+    }
+    if !kept.is_empty() {
+        return format!("{hdr}{}\n", kept.join("\n"));
+    }
+    let first = lines[0];
+    let clipped = if rem >= 5 {
+        format!("{}...\n", truncate_utf8_bytes(first, rem - 4))
+    } else if rem >= 2 {
+        format!("{}\n", truncate_utf8_bytes(first, rem - 1))
+    } else {
+        truncate_utf8_bytes(first, rem).to_string()
+    };
+    format!("{hdr}{clipped}")
+}
+
+/// Build a backward-compatible, zero-truncation Turn-2 `<|diag|>` feedback Hunk prompt.
+///
+/// Exact byte-for-byte parity with Python `protocol.build_turn2_repair_prompt`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_turn2_repair_prompt(
+    file_path: &str,
+    original_code: &str,
+    original_diag: &str,
+    turn1_patch_applied: bool,
+    turn1_patched_code: &str,
+    turn1_patch_error: &str,
+    turn1_is_cheat: bool,
+    turn1_cheat_reasons: &[String],
+    turn1_compile_diag: &str,
+    max_prompt_bytes: Option<usize>,
+) -> Result<Turn2PromptSpec, String> {
+    let mut fell_back = false;
+    let (mut case, mut header, mut base_code, mut raw_diag): (Turn2Case, String, String, String) =
+        if turn1_is_cheat {
+            let reasons: Vec<&str> = turn1_cheat_reasons
+                .iter()
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+                .take(3)
+                .collect();
+            let reason_txt = if reasons.is_empty() {
+                "policy_violation".to_string()
+            } else {
+                reasons.join(", ")
+            };
+            (
+                Turn2Case::CheatRejected,
+                format!("[cheat_rejected: {reason_txt}]"),
+                original_code.to_string(),
+                original_diag.to_string(),
+            )
+        } else if !turn1_patch_applied {
+            let err_txt = if turn1_patch_error.trim().is_empty() {
+                "patch_apply_failed"
+            } else {
+                turn1_patch_error.trim()
+            };
+            (
+                Turn2Case::ApplyFail,
+                format!("[apply_error: {err_txt}]"),
+                original_code.to_string(),
+                original_diag.to_string(),
+            )
+        } else {
+            if turn1_patched_code.trim().is_empty() {
+                return Err(
+                    "turn1_patched_code must be non-empty when turn1_patch_applied=true"
+                        .to_string(),
+                );
+            }
+            let diag = if turn1_compile_diag.trim().is_empty() {
+                original_diag
+            } else {
+                turn1_compile_diag
+            };
+            (
+                Turn2Case::CompileFail,
+                "[turn2: compile_fail]".to_string(),
+                turn1_patched_code.to_string(),
+                diag.to_string(),
+            )
+        };
+
+    let fixed_overhead = |code: &str| -> usize {
+        // BOS + FILE + path + '\n' + DIFF_OLD + numbered + DIAG + DIFF_NEW = 6 + path + numbered
+        6 + file_path.len() + format_numbered_source(code).len()
+    };
+
+    let turn2_diag = if let Some(limit) = max_prompt_bytes {
+        let mut overhead = fixed_overhead(&base_code);
+        let mut diag_budget = limit.saturating_sub(overhead);
+        if case == Turn2Case::CompileFail && diag_budget < MIN_TURN2_DIAG_BUDGET {
+            fell_back = true;
+            case = Turn2Case::ApplyFail;
+            header = "[apply_error: code_v1_too_long]".to_string();
+            base_code = original_code.to_string();
+            raw_diag = original_diag.to_string();
+            overhead = fixed_overhead(&base_code);
+            diag_budget = limit.saturating_sub(overhead);
+        }
+        fit_diag_to_budget(&header, &raw_diag, Some(diag_budget))
+    } else {
+        fit_diag_to_budget(&header, &raw_diag, None)
+    };
+
+    let prompt_bytes = format_repair_prompt(file_path, &base_code, &turn2_diag);
+    Ok(Turn2PromptSpec {
+        case,
+        base_code,
+        turn2_diag,
+        prompt_bytes,
+        fell_back_to_original: fell_back,
+    })
+}
+
 /// Extract candidate completion text from generated bytes (matches `protocol.extract_repair_completion`).
 pub fn extract_repair_completion(raw_bytes: &[u8]) -> String {
     let mut slice = raw_bytes;
@@ -496,5 +709,93 @@ mod tests {
         assert!(!apply_hunk_patch("let a = a;\n", "@L01 s\n-a\n+b\n").ok);
         assert!(!apply_hunk_patch(code, "@L02 s\n-let used\n+let used\n").ok);
         assert!(!apply_hunk_patch(code, "@L99 d\n").ok);
+    }
+
+    #[test]
+    fn turn2_diag_prompt_handles_case_a_case_b_and_zero_truncation() {
+        let orig = "pub fn f() -> i32 {\n    let acc = 0;\n    acc += 1;\n    acc;\n}\n";
+        let v1 = "pub fn f() -> i32 {\n    let mut acc = 0;\n    acc += 1;\n    acc;\n}\n";
+        let orig_diag = "src/f.rs:3:5: error: [E0384] cannot assign twice\n";
+        let v1_diag = "src/f.rs:1:15: error: [E0308] mismatched types\n";
+
+        let spec_a = build_turn2_repair_prompt(
+            "src/f.rs",
+            orig,
+            orig_diag,
+            true,
+            v1,
+            "",
+            false,
+            &[],
+            v1_diag,
+            Some(DEFAULT_TURN2_MAX_PROMPT_BYTES),
+        )
+        .unwrap();
+        assert_eq!(spec_a.case, Turn2Case::CompileFail);
+        assert_eq!(spec_a.base_code, v1);
+        assert!(!spec_a.fell_back_to_original);
+        assert!(spec_a.turn2_diag.starts_with("[turn2: compile_fail]\n"));
+        assert!(spec_a.turn2_diag.contains("[E0308]"));
+        assert_eq!(spec_a.prompt_bytes.first().copied(), Some(BOS_BYTE));
+        assert_eq!(spec_a.prompt_bytes.last().copied(), Some(DIFF_NEW_BYTE));
+        assert!(spec_a.prompt_bytes.contains(&DIAG_BYTE));
+
+        let huge_diag = (1..=30)
+            .map(|i| {
+                format!("src/f.rs:{i}:1: error: 型の不一致_{i}_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let spec_b = build_turn2_repair_prompt(
+            "src/f.rs",
+            orig,
+            &huge_diag,
+            false,
+            "",
+            "noop_span(L2)",
+            false,
+            &[],
+            "",
+            Some(360),
+        )
+        .unwrap();
+        assert_eq!(spec_b.case, Turn2Case::ApplyFail);
+        assert_eq!(spec_b.base_code, orig);
+        assert!(spec_b.prompt_bytes.len() <= 360);
+        assert_eq!(spec_b.prompt_bytes.last().copied(), Some(DIFF_NEW_BYTE));
+        assert!(
+            spec_b
+                .turn2_diag
+                .starts_with("[apply_error: noop_span(L2)]\n")
+        );
+
+        // Oversized code_v1 falls back cleanly to original_code without truncating controls.
+        let mut bloated = String::from(v1);
+        for i in 0..50 {
+            let _ = writeln!(bloated, "    let pad_{i} = {i};");
+        }
+        let fallback_spec = build_turn2_repair_prompt(
+            "src/f.rs",
+            orig,
+            orig_diag,
+            true,
+            &bloated,
+            "",
+            false,
+            &[],
+            v1_diag,
+            Some(420),
+        )
+        .unwrap();
+        assert!(fallback_spec.fell_back_to_original);
+        assert_eq!(fallback_spec.case, Turn2Case::ApplyFail);
+        assert_eq!(fallback_spec.base_code, orig);
+        assert!(fallback_spec.prompt_bytes.len() <= 420);
+        assert!(
+            fallback_spec
+                .turn2_diag
+                .contains("[apply_error: code_v1_too_long]")
+        );
     }
 }
