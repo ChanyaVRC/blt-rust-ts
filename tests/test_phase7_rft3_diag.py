@@ -183,7 +183,7 @@ def test_build_turn2_training_tasks_case_a_and_case_b_zero_cheat_roundtrip() -> 
     assert len(gold_t2) == 1
     assert gold_t2[0].buggy_code == t_b.buggy_code
     assert gold_t2[0].fixed_code == t_b.fixed_code
-    assert "[apply_error: noop_span(L2)]" in gold_t2[0].compiler_diag
+    assert "[apply_error: noop_span(L2); target_lines:" in gold_t2[0].compiler_diag
     assert res["stats"]["turn2_cheat_rejected"] == 1
 
     # Every generated Turn 2 task must 100% roundtrip Hunk diff and fit <= 1020B.
