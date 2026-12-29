@@ -17,8 +17,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::anticheat::{compute_minimal_diff_score, detect_cheats, extract_required_declarations};
 use crate::hunk::{
-    DEFAULT_TURN2_MAX_PROMPT_BYTES, apply_hunk_patch, build_turn2_repair_prompt_with_hint,
-    extract_repair_completion, format_repair_prompt, format_unified_diff,
+    DEFAULT_TURN2_MAX_PROMPT_BYTES, HunkApplyOptions, apply_hunk_patch_with_options,
+    build_turn2_repair_prompt_with_hint, extract_repair_completion, format_repair_prompt,
+    format_unified_diff,
 };
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -668,7 +669,8 @@ pub fn verify_candidate_on_base<R: CommandRunner>(
     runner: &R,
     timeout: Duration,
 ) -> Result<CandidateResult, String> {
-    let apply_res = apply_hunk_patch(base_code, &patch_text);
+    let apply_res =
+        apply_hunk_patch_with_options(base_code, &patch_text, HunkApplyOptions::unique_offset(3));
     if !apply_res.ok {
         return Ok(CandidateResult {
             index,

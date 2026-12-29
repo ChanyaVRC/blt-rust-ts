@@ -552,7 +552,12 @@ def verify_file_candidate(
 ) -> CandidateResult:
     """Apply a Hunk patch strictly to `base_code` (or `original_code`), run anti-cheat vs `original_code`, and re-compile."""
     apply_target = original_code if base_code is None else base_code
-    apply_res = apply_hunk_patch(apply_target, candidate.patch_text)
+    apply_res = apply_hunk_patch(
+        apply_target,
+        candidate.patch_text,
+        allow_unique_offset=True,
+        max_line_offset=3,
+    )
     if not apply_res.ok:
         return CandidateResult(
             index=candidate.index,
