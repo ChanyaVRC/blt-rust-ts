@@ -86,6 +86,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Number of candidates (1 = greedy; >1 = Best-of-K: 1 greedy + k-1 sampled).",
     )
     parser.add_argument(
+        "--turns",
+        type=int,
+        default=1,
+        help="Number of <|diag|> feedback repair turns (1 = single-turn; 2+ = iterative compiler-feedback repair).",
+    )
+    parser.add_argument(
         "--temperature",
         type=float,
         default=0.65,
@@ -373,6 +379,7 @@ def main(
                 model_factory=_build_model if generator_fn is None else None,
                 generator_fn=generator_fn,
                 k=args.k,
+                turns=args.turns,
                 sample_temperature=args.temperature,
                 seed=args.seed,
                 apply=bool(args.apply),
@@ -392,6 +399,7 @@ def main(
             model_factory=_build_model if generator_fn is None else None,
             generator_fn=generator_fn,
             k=args.k,
+            turns=args.turns,
             sample_temperature=args.temperature,
             seed=args.seed,
             apply=bool(args.apply),

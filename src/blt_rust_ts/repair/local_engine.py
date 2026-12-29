@@ -34,7 +34,11 @@ from blt_rust_ts.eval.verifier import (
     parse_ts_diagnostics,
 )
 from blt_rust_ts.repair.hunk import apply_hunk_patch
-from blt_rust_ts.repair.protocol import extract_repair_completion, format_repair_prompt
+from blt_rust_ts.repair.protocol import (
+    build_turn2_repair_prompt,
+    extract_repair_completion,
+    format_repair_prompt,
+)
 from blt_rust_ts.repair.verifier import (
     _default_temp_base,
     _format_normalized_diagnostics,
@@ -139,6 +143,7 @@ class CandidateResult:
     warning_count: int
     normalized_diag: str
     patched_code: str
+    turn: int = 1
 
 
 @dataclasses.dataclass(frozen=True)
@@ -197,6 +202,7 @@ class RepairOutcome:
     preset: str | None = None
     weights_path: str | None = None
     device: str | None = None
+    turns_used: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -206,6 +212,7 @@ class RepairOutcome:
             "already_ok": self.already_ok,
             "repaired": self.repaired,
             "applied": self.applied,
+            "turns_used": int(self.turns_used),
             "backup_path": str(self.backup_path) if self.backup_path is not None else None,
             "preset": self.preset,
             "weights_path": self.weights_path,
@@ -532,13 +539,16 @@ def verify_file_candidate(
     candidate: GeneratedCandidate,
     *,
     required_declarations: Sequence[str],
+    base_code: str | None = None,
+    turn: int = 1,
     check_cmd: str | None = None,
     runner: CommandRunner = default_command_runner,
     compile_timeout: float = 20.0,
     temp_base: str | None = None,
 ) -> CandidateResult:
-    """Apply a Hunk patch strictly, run anti-cheat analysis, and re-compile."""
-    apply_res = apply_hunk_patch(original_code, candidate.patch_text)
+    """Apply a Hunk patch strictly to `base_code` (or `original_code`), run anti-cheat vs `original_code`, and re-compile."""
+    apply_target = original_code if base_code is None else base_code
+    apply_res = apply_hunk_patch(apply_target, candidate.patch_text)
     if not apply_res.ok:
         return CandidateResult(
             index=candidate.index,
@@ -559,6 +569,7 @@ def verify_file_candidate(
             warning_count=0,
             normalized_diag=f"PATCH_APPLY_FAILED: {apply_res.error}\n",
             patched_code="",
+            turn=turn,
         )
 
     patched_code = apply_res.patched_code
@@ -590,6 +601,7 @@ def verify_file_candidate(
             warning_count=0,
             normalized_diag="CHEAT_REJECTED: " + ", ".join(cheat.reasons) + "\n",
             patched_code=patched_code,
+            turn=turn,
         )
 
     compile_ok, diags, norm_diag, _ = check_source_code(
@@ -627,6 +639,7 @@ def verify_file_candidate(
             warning_count=warning_count,
             normalized_diag="CHEAT_REJECTED: " + ", ".join(cheat.structural_issues) + "\n",
             patched_code=patched_code,
+            turn=turn,
         )
 
     return CandidateResult(
@@ -648,7 +661,17 @@ def verify_file_candidate(
         warning_count=warning_count,
         normalized_diag=norm_diag,
         patched_code=patched_code,
+        turn=turn,
     )
+
+
+def _select_feedback_seed(turn_results: Sequence[CandidateResult]) -> CandidateResult | None:
+    if not turn_results:
+        return None
+    compile_fails = [r for r in turn_results if r.patch_applied and not r.is_cheat and not r.compile_ok]
+    if compile_fails:
+        return min(compile_fails, key=lambda r: (r.error_count, r.index))
+    return turn_results[0]
 
 
 def select_best_candidate(results: Sequence[CandidateResult]) -> CandidateResult | None:
@@ -1202,6 +1225,7 @@ def repair_file(
     model_factory: Callable[[], JaxRepairModel | WslGpuRepairModel] | None = None,
     generator_fn: CandidateGeneratorFn | None = None,
     k: int = 1,
+    turns: int = 1,
     sample_temperature: float = 0.65,
     seed: int = 42,
     apply: bool = False,
@@ -1212,13 +1236,15 @@ def repair_file(
     compile_timeout: float = 20.0,
     temp_base: str | None = None,
 ) -> RepairOutcome:
-    """Run end-to-end single-file diagnosis, Hunk generation, Best-of-K verification, and safe apply."""
+    """Run end-to-end single-file diagnosis, Hunk generation, Best-of-K / multi-turn `<|diag|>` verification, and safe apply."""
     t_total0 = time.perf_counter()
     target = Path(file_path)
     if not target.is_file():
         raise FileNotFoundError(f"Target source file not found: {target}")
     if k < 1:
         raise ValueError(f"k must be >= 1, got {k}")
+    if turns < 1:
+        raise ValueError(f"turns must be >= 1, got {turns}")
     if model is None and model_factory is None and generator_fn is None:
         raise ValueError("One of `model`, `model_factory`, or `generator_fn` must be provided")
 
@@ -1265,6 +1291,7 @@ def repair_file(
             preset=preset_name,
             weights_path=weights_str,
             device=device_str,
+            turns_used=0,
         )
 
     if model is None and model_factory is not None:
@@ -1274,12 +1301,14 @@ def repair_file(
         device_str = model.device_label
         load_s = model.load_weights_s
 
-    prompt_bytes = format_repair_prompt(
+    cur_prompt = format_repair_prompt(
         logical_path,
         original_code,
         initial_diag,
         repair_format="hunk",
     )
+    cur_base_code = original_code
+    max_turns = max(1, int(turns))
 
     candidate_results: list[CandidateResult] = []
     jit_s = 0.0
@@ -1288,79 +1317,115 @@ def repair_file(
     peak_vram_mib: float | None = None
     full_steps = 0
     cached_steps = 0
+    turns_used = 0
 
-    if generator_fn is not None:
-        t_g0 = time.perf_counter()
-        raw_cands = list(generator_fn(prompt_bytes, k, sample_temperature, seed))
-        generate_s = time.perf_counter() - t_g0
+    for turn in range(1, max_turns + 1):
+        turns_used = turn
+        turn_seed = int(seed) + (turn - 1) * 10000
+        turn_results: list[CandidateResult] = []
 
-        t_v0 = time.perf_counter()
-        for cand in raw_cands:
-            candidate_results.append(
-                verify_file_candidate(
-                    language,
-                    logical_path,
-                    original_code,
-                    cand,
-                    required_declarations=required_decls,
-                    check_cmd=check_cmd,
-                    runner=runner,
-                    compile_timeout=compile_timeout,
-                    temp_base=temp_base,
-                )
-            )
-        verify_s = time.perf_counter() - t_v0
-    else:
-        assert model is not None
-        if isinstance(model, WslGpuRepairModel):
-            model.load_weights_s = 0.0
-            model.peak_vram_mib = None
-        model.last_jit_compile_s = 0.0
-        model.last_generate_s = 0.0
-        if hasattr(model, "last_full_steps"):
-            model.last_full_steps = 0
-        if hasattr(model, "last_cached_steps"):
-            model.last_cached_steps = 0
-        temps = [0.0] + [float(sample_temperature)] * (k - 1)
-        seeds = [int(seed) + i for i in range(k)]
-        bs, _, _ = model._resolve_shapes(len(prompt_bytes), k)
-        for start in range(0, k, bs):
-            batch_temps = temps[start : start + bs]
-            batch_seeds = seeds[start : start + bs]
-            raw_chunk = model.generate_candidates(
-                prompt_bytes,
-                temperatures=batch_temps,
-                seeds=batch_seeds,
-                start_index=start,
-            )
+        if generator_fn is not None:
+            t_g0 = time.perf_counter()
+            raw_cands = list(generator_fn(cur_prompt, k, sample_temperature, turn_seed))
+            generate_s += time.perf_counter() - t_g0
+
             t_v0 = time.perf_counter()
-            chunk_verified = [
-                verify_file_candidate(
-                    language,
-                    logical_path,
-                    original_code,
-                    cand,
-                    required_declarations=required_decls,
-                    check_cmd=check_cmd,
-                    runner=runner,
-                    compile_timeout=compile_timeout,
-                    temp_base=temp_base,
+            for cand in raw_cands:
+                reindexed = dataclasses.replace(cand, index=len(candidate_results) + len(turn_results))
+                turn_results.append(
+                    verify_file_candidate(
+                        language,
+                        logical_path,
+                        original_code,
+                        reindexed,
+                        required_declarations=required_decls,
+                        base_code=cur_base_code,
+                        turn=turn,
+                        check_cmd=check_cmd,
+                        runner=runner,
+                        compile_timeout=compile_timeout,
+                        temp_base=temp_base,
+                    )
                 )
-                for cand in raw_chunk
-            ]
             verify_s += time.perf_counter() - t_v0
-            candidate_results.extend(chunk_verified)
-            if early_stop and any(
-                r.passed and not r.is_cheat and r.minimal_diff_score >= 0.85 for r in chunk_verified
-            ):
-                break
-        load_s = model.load_weights_s
-        device_str = model.device_label
-        jit_s = model.last_jit_compile_s
-        generate_s = model.last_generate_s
-        peak_vram_mib = getattr(model, "peak_vram_mib", None)
-        full_steps = int(getattr(model, "last_full_steps", 0))
-        cached_steps = int(getattr(model, "last_cached_steps", 0))
+        else:
+            assert model is not None
+            if isinstance(model, WslGpuRepairModel):
+                model.load_weights_s = 0.0
+                model.peak_vram_mib = None
+            model.last_jit_compile_s = 0.0
+            model.last_generate_s = 0.0
+            if hasattr(model, "last_full_steps"):
+                model.last_full_steps = 0
+            if hasattr(model, "last_cached_steps"):
+                model.last_cached_steps = 0
+            temps = [0.0] + [float(sample_temperature)] * (k - 1)
+            seeds = [turn_seed + i for i in range(k)]
+            bs, _, _ = model._resolve_shapes(len(cur_prompt), k)
+            for start in range(0, k, bs):
+                batch_temps = temps[start : start + bs]
+                batch_seeds = seeds[start : start + bs]
+                raw_chunk = model.generate_candidates(
+                    cur_prompt,
+                    temperatures=batch_temps,
+                    seeds=batch_seeds,
+                    start_index=len(candidate_results) + start,
+                )
+                t_v0 = time.perf_counter()
+                chunk_verified = [
+                    verify_file_candidate(
+                        language,
+                        logical_path,
+                        original_code,
+                        cand,
+                        required_declarations=required_decls,
+                        base_code=cur_base_code,
+                        turn=turn,
+                        check_cmd=check_cmd,
+                        runner=runner,
+                        compile_timeout=compile_timeout,
+                        temp_base=temp_base,
+                    )
+                    for cand in raw_chunk
+                ]
+                verify_s += time.perf_counter() - t_v0
+                turn_results.extend(chunk_verified)
+                if early_stop and any(
+                    r.passed and not r.is_cheat and r.minimal_diff_score >= 0.85 for r in chunk_verified
+                ):
+                    break
+            if turn == 1 or isinstance(model, WslGpuRepairModel):
+                load_s += model.load_weights_s if isinstance(model, WslGpuRepairModel) else 0.0
+            device_str = model.device_label
+            jit_s += model.last_jit_compile_s
+            generate_s += model.last_generate_s
+            vram = getattr(model, "peak_vram_mib", None)
+            if vram is not None:
+                peak_vram_mib = max(peak_vram_mib or 0.0, float(vram))
+            full_steps += int(getattr(model, "last_full_steps", 0))
+            cached_steps += int(getattr(model, "last_cached_steps", 0))
+
+        candidate_results.extend(turn_results)
+        if select_best_candidate(turn_results) is not None or turn == max_turns:
+            break
+
+        seed_fail = _select_feedback_seed(turn_results)
+        if seed_fail is None:
+            break
+        next_spec = build_turn2_repair_prompt(
+            logical_path,
+            original_code,
+            initial_diag,
+            turn1_patch_applied=seed_fail.patch_applied,
+            turn1_patched_code=seed_fail.patched_code,
+            turn1_patch_error=seed_fail.patch_error,
+            turn1_is_cheat=seed_fail.is_cheat,
+            turn1_cheat_reasons=seed_fail.cheat_reasons,
+            turn1_compile_diag=seed_fail.normalized_diag,
+            max_prompt_bytes=None,
+        )
+        cur_base_code = next_spec.base_code
+        cur_prompt = next_spec.prompt_bytes
 
     selected = select_best_candidate(candidate_results)
     total_gen_bytes = sum(r.num_generated_bytes for r in candidate_results)
@@ -1411,6 +1476,7 @@ def repair_file(
         preset=preset_name,
         weights_path=weights_str,
         device=device_str,
+        turns_used=turns_used,
     )
 
 
@@ -1500,6 +1566,7 @@ def _finalize_file_outcome(
     preset_name: str | None,
     weights_str: str | None,
     device_str: str | None,
+    turns_used: int = 1,
 ) -> RepairOutcome:
     selected = select_best_candidate(candidate_results)
     total_gen_bytes = sum(r.num_generated_bytes for r in candidate_results)
@@ -1547,6 +1614,7 @@ def _finalize_file_outcome(
         preset=preset_name,
         weights_path=weights_str,
         device=device_str,
+        turns_used=turns_used,
     )
 
 
@@ -1557,6 +1625,7 @@ def repair_files(
     model_factory: Callable[[], JaxRepairModel | WslGpuRepairModel] | None = None,
     generator_fn: CandidateGeneratorFn | None = None,
     k: int = 1,
+    turns: int = 1,
     sample_temperature: float = 0.65,
     seed: int = 42,
     apply: bool = False,
@@ -1571,6 +1640,8 @@ def repair_files(
     t_total0 = time.perf_counter()
     if k < 1:
         raise ValueError(f"k must be >= 1, got {k}")
+    if turns < 1:
+        raise ValueError(f"turns must be >= 1, got {turns}")
     if model is None and model_factory is None and generator_fn is None:
         raise ValueError("One of `model`, `model_factory`, or `generator_fn` must be provided")
 
@@ -1613,6 +1684,7 @@ def repair_files(
                 preset=model.paths.preset if model is not None else None,
                 weights_path=str(model.paths.weights_path) if model is not None else None,
                 device=model.device_label if model is not None else None,
+                turns_used=0,
             )
         else:
             failing.append(
@@ -1657,7 +1729,6 @@ def repair_files(
     weights_str = str(model.paths.weights_path) if model is not None else None
     device_str = model.device_label if model is not None else None
     temps = [0.0] + [float(sample_temperature)] * (k - 1)
-    seeds = [int(seed) + i for i in range(k)]
 
     total_load_s = 0.0
     total_jit_s = 0.0
@@ -1665,149 +1736,302 @@ def repair_files(
     total_verify_s = 0.0
     peak_vram_mib: float | None = None
 
+    max_turns = max(1, int(turns))
+
     if generator_fn is not None:
         for item in failing:
-            t_g0 = time.perf_counter()
-            raw_cands = list(generator_fn(item["prompt_bytes"], k, sample_temperature, seed))
-            gen_s = time.perf_counter() - t_g0
-            total_gen_s += gen_s
-            t_v0 = time.perf_counter()
-            verified = [
-                verify_file_candidate(
-                    item["language"],
+            cur_prompt = item["prompt_bytes"]
+            cur_base_code = item["original_code"]
+            all_verified: list[CandidateResult] = []
+            item_gen_s = 0.0
+            item_ver_s = 0.0
+            turns_used = 0
+            for turn in range(1, max_turns + 1):
+                turns_used = turn
+                turn_seed = int(seed) + (turn - 1) * 10000
+                t_g0 = time.perf_counter()
+                raw_cands = list(generator_fn(cur_prompt, k, sample_temperature, turn_seed))
+                gen_s = time.perf_counter() - t_g0
+                item_gen_s += gen_s
+                total_gen_s += gen_s
+                t_v0 = time.perf_counter()
+                turn_verified = [
+                    verify_file_candidate(
+                        item["language"],
+                        item["target"].name,
+                        item["original_code"],
+                        dataclasses.replace(cand, index=len(all_verified) + i),
+                        required_declarations=item["required_decls"],
+                        base_code=cur_base_code,
+                        turn=turn,
+                        check_cmd=check_cmd,
+                        runner=runner,
+                        compile_timeout=compile_timeout,
+                        temp_base=temp_base,
+                    )
+                    for i, cand in enumerate(raw_cands)
+                ]
+                ver_s = time.perf_counter() - t_v0
+                item_ver_s += ver_s
+                total_verify_s += ver_s
+                all_verified.extend(turn_verified)
+                if select_best_candidate(turn_verified) is not None or turn == max_turns:
+                    break
+                seed_fail = _select_feedback_seed(turn_verified)
+                if seed_fail is None:
+                    break
+                next_spec = build_turn2_repair_prompt(
                     item["target"].name,
                     item["original_code"],
-                    cand,
-                    required_declarations=item["required_decls"],
-                    check_cmd=check_cmd,
-                    runner=runner,
-                    compile_timeout=compile_timeout,
-                    temp_base=temp_base,
+                    item["initial_diag"],
+                    turn1_patch_applied=seed_fail.patch_applied,
+                    turn1_patched_code=seed_fail.patched_code,
+                    turn1_patch_error=seed_fail.patch_error,
+                    turn1_is_cheat=seed_fail.is_cheat,
+                    turn1_cheat_reasons=seed_fail.cheat_reasons,
+                    turn1_compile_diag=seed_fail.normalized_diag,
+                    max_prompt_bytes=None,
                 )
-                for cand in raw_cands
-            ]
-            ver_s = time.perf_counter() - t_v0
-            total_verify_s += ver_s
+                cur_base_code = next_spec.base_code
+                cur_prompt = next_spec.prompt_bytes
             outcomes[item["idx"]] = _finalize_file_outcome(
                 target=item["target"],
                 language=item["language"],
                 original_code=item["original_code"],
                 initial_diag=item["initial_diag"],
                 initial_check_s=item["initial_check_s"],
-                candidate_results=verified,
+                candidate_results=all_verified,
                 apply=apply,
                 backup=backup,
                 load_s=0.0,
                 jit_s=0.0,
-                generate_s=gen_s,
-                verify_s=ver_s,
+                generate_s=item_gen_s,
+                verify_s=item_ver_s,
                 peak_vram_mib=None,
                 full_steps=0,
                 cached_steps=0,
                 preset_name=preset_name,
                 weights_str=weights_str,
                 device_str=device_str,
+                turns_used=turns_used,
             )
     elif isinstance(model, WslGpuRepairModel):
-        # Single WSL2 GPU worker invocation for ALL failing files (1 weight load, 0 residual VRAM).
-        model.load_weights_s = 0.0
-        model.last_jit_compile_s = 0.0
-        model.last_generate_s = 0.0
-        model.last_full_steps = 0
-        model.last_cached_steps = 0
-        model.peak_vram_mib = None
-        batch_reqs = [(item["prompt_bytes"], temps, seeds, 0) for item in failing]
-        all_raw_cands = model.generate_candidates_batch(batch_reqs)
-        item_stats = model.last_batch_item_stats
-
-        device_str = model.device_label
-        total_load_s = model.load_weights_s
-        total_jit_s = model.last_jit_compile_s
-        total_gen_s = model.last_generate_s
-        peak_vram_mib = model.peak_vram_mib
-
-        for item, raw_cands, st in zip(failing, all_raw_cands, item_stats):
-            t_v0 = time.perf_counter()
-            verified = [
-                verify_file_candidate(
-                    item["language"],
-                    item["target"].name,
-                    item["original_code"],
-                    cand,
-                    required_declarations=item["required_decls"],
-                    check_cmd=check_cmd,
-                    runner=runner,
-                    compile_timeout=compile_timeout,
-                    temp_base=temp_base,
-                )
-                for cand in raw_cands
-            ]
-            ver_s = time.perf_counter() - t_v0
-            total_verify_s += ver_s
-            outcomes[item["idx"]] = _finalize_file_outcome(
-                target=item["target"],
-                language=item["language"],
-                original_code=item["original_code"],
-                initial_diag=item["initial_diag"],
-                initial_check_s=item["initial_check_s"],
-                candidate_results=verified,
-                apply=apply,
-                backup=backup,
-                load_s=0.0,
-                jit_s=float(st.get("jit_compile_s", 0.0)),
-                generate_s=float(st.get("generate_s", 0.0)),
-                verify_s=ver_s,
-                peak_vram_mib=peak_vram_mib,
-                full_steps=int(st.get("full_steps", 0)),
-                cached_steps=int(st.get("cached_steps", 0)),
-                preset_name=preset_name,
-                weights_str=weights_str,
-                device_str=device_str,
-            )
-    else:
-        assert model is not None
-        total_load_s = model.load_weights_s
-        for item in failing:
+        # Wave-per-turn WSL2 GPU worker invocations (1 batch per turn across still-failing files).
+        active = [
+            {
+                **item,
+                "cur_prompt": item["prompt_bytes"],
+                "cur_base_code": item["original_code"],
+                "verified_all": [],
+                "jit_s": 0.0,
+                "gen_s": 0.0,
+                "ver_s": 0.0,
+                "full_steps": 0,
+                "cached_steps": 0,
+                "turns_used": 0,
+            }
+            for item in failing
+        ]
+        for turn in range(1, max_turns + 1):
+            if not active:
+                break
+            turn_seeds = [int(seed) + (turn - 1) * 10000 + i for i in range(k)]
+            model.load_weights_s = 0.0
             model.last_jit_compile_s = 0.0
             model.last_generate_s = 0.0
             model.last_full_steps = 0
             model.last_cached_steps = 0
-            verified_all: list[CandidateResult] = []
-            ver_s = 0.0
-            bs, _, _ = model._resolve_shapes(len(item["prompt_bytes"]), k)
-            for start in range(0, k, bs):
-                raw_chunk = model.generate_candidates(
-                    item["prompt_bytes"],
-                    temperatures=temps[start : start + bs],
-                    seeds=seeds[start : start + bs],
-                    start_index=start,
-                )
+            model.peak_vram_mib = None
+            batch_reqs = [
+                (it["cur_prompt"], temps, turn_seeds, len(it["verified_all"])) for it in active
+            ]
+            all_raw_cands = model.generate_candidates_batch(batch_reqs)
+            item_stats = model.last_batch_item_stats
+
+            device_str = model.device_label
+            total_load_s += model.load_weights_s
+            total_jit_s += model.last_jit_compile_s
+            total_gen_s += model.last_generate_s
+            if model.peak_vram_mib is not None:
+                peak_vram_mib = max(peak_vram_mib or 0.0, float(model.peak_vram_mib))
+
+            next_active: list[dict[str, Any]] = []
+            for it, raw_cands, st in zip(active, all_raw_cands, item_stats):
+                it["turns_used"] = turn
+                it["jit_s"] += float(st.get("jit_compile_s", 0.0))
+                it["gen_s"] += float(st.get("generate_s", 0.0))
+                it["full_steps"] += int(st.get("full_steps", 0))
+                it["cached_steps"] += int(st.get("cached_steps", 0))
                 t_v0 = time.perf_counter()
-                chunk_verified = [
+                turn_verified = [
                     verify_file_candidate(
-                        item["language"],
-                        item["target"].name,
-                        item["original_code"],
+                        it["language"],
+                        it["target"].name,
+                        it["original_code"],
                         cand,
-                        required_declarations=item["required_decls"],
+                        required_declarations=it["required_decls"],
+                        base_code=it["cur_base_code"],
+                        turn=turn,
                         check_cmd=check_cmd,
                         runner=runner,
                         compile_timeout=compile_timeout,
                         temp_base=temp_base,
                     )
-                    for cand in raw_chunk
+                    for cand in raw_cands
                 ]
-                ver_s += time.perf_counter() - t_v0
-                verified_all.extend(chunk_verified)
-                if early_stop and any(
-                    r.passed and not r.is_cheat and r.minimal_diff_score >= 0.85
-                    for r in chunk_verified
-                ):
+                ver_s = time.perf_counter() - t_v0
+                it["ver_s"] += ver_s
+                total_verify_s += ver_s
+                it["verified_all"].extend(turn_verified)
+                if select_best_candidate(turn_verified) is not None or turn == max_turns:
+                    outcomes[it["idx"]] = _finalize_file_outcome(
+                        target=it["target"],
+                        language=it["language"],
+                        original_code=it["original_code"],
+                        initial_diag=it["initial_diag"],
+                        initial_check_s=it["initial_check_s"],
+                        candidate_results=it["verified_all"],
+                        apply=apply,
+                        backup=backup,
+                        load_s=0.0,
+                        jit_s=it["jit_s"],
+                        generate_s=it["gen_s"],
+                        verify_s=it["ver_s"],
+                        peak_vram_mib=peak_vram_mib,
+                        full_steps=it["full_steps"],
+                        cached_steps=it["cached_steps"],
+                        preset_name=preset_name,
+                        weights_str=weights_str,
+                        device_str=device_str,
+                        turns_used=it["turns_used"],
+                    )
+                else:
+                    seed_fail = _select_feedback_seed(turn_verified)
+                    if seed_fail is not None:
+                        next_spec = build_turn2_repair_prompt(
+                            it["target"].name,
+                            it["original_code"],
+                            it["initial_diag"],
+                            turn1_patch_applied=seed_fail.patch_applied,
+                            turn1_patched_code=seed_fail.patched_code,
+                            turn1_patch_error=seed_fail.patch_error,
+                            turn1_is_cheat=seed_fail.is_cheat,
+                            turn1_cheat_reasons=seed_fail.cheat_reasons,
+                            turn1_compile_diag=seed_fail.normalized_diag,
+                            max_prompt_bytes=None,
+                        )
+                        it["cur_base_code"] = next_spec.base_code
+                        it["cur_prompt"] = next_spec.prompt_bytes
+                        next_active.append(it)
+                    else:
+                        outcomes[it["idx"]] = _finalize_file_outcome(
+                            target=it["target"],
+                            language=it["language"],
+                            original_code=it["original_code"],
+                            initial_diag=it["initial_diag"],
+                            initial_check_s=it["initial_check_s"],
+                            candidate_results=it["verified_all"],
+                            apply=apply,
+                            backup=backup,
+                            load_s=0.0,
+                            jit_s=it["jit_s"],
+                            generate_s=it["gen_s"],
+                            verify_s=it["ver_s"],
+                            peak_vram_mib=peak_vram_mib,
+                            full_steps=it["full_steps"],
+                            cached_steps=it["cached_steps"],
+                            preset_name=preset_name,
+                            weights_str=weights_str,
+                            device_str=device_str,
+                            turns_used=it["turns_used"],
+                        )
+            active = next_active
+    else:
+        assert model is not None
+        total_load_s = model.load_weights_s
+        for item in failing:
+            cur_prompt = item["prompt_bytes"]
+            cur_base_code = item["original_code"]
+            verified_all: list[CandidateResult] = []
+            item_jit_s = 0.0
+            item_gen_s = 0.0
+            ver_s = 0.0
+            item_full_steps = 0
+            item_cached_steps = 0
+            turns_used = 0
+            vram: float | None = None
+
+            for turn in range(1, max_turns + 1):
+                turns_used = turn
+                turn_seeds = [int(seed) + (turn - 1) * 10000 + i for i in range(k)]
+                model.last_jit_compile_s = 0.0
+                model.last_generate_s = 0.0
+                model.last_full_steps = 0
+                model.last_cached_steps = 0
+                turn_verified: list[CandidateResult] = []
+                bs, _, _ = model._resolve_shapes(len(cur_prompt), k)
+                for start in range(0, k, bs):
+                    raw_chunk = model.generate_candidates(
+                        cur_prompt,
+                        temperatures=temps[start : start + bs],
+                        seeds=turn_seeds[start : start + bs],
+                        start_index=len(verified_all) + start,
+                    )
+                    t_v0 = time.perf_counter()
+                    chunk_verified = [
+                        verify_file_candidate(
+                            item["language"],
+                            item["target"].name,
+                            item["original_code"],
+                            cand,
+                            required_declarations=item["required_decls"],
+                            base_code=cur_base_code,
+                            turn=turn,
+                            check_cmd=check_cmd,
+                            runner=runner,
+                            compile_timeout=compile_timeout,
+                            temp_base=temp_base,
+                        )
+                        for cand in raw_chunk
+                    ]
+                    ver_s += time.perf_counter() - t_v0
+                    turn_verified.extend(chunk_verified)
+                    if early_stop and any(
+                        r.passed and not r.is_cheat and r.minimal_diff_score >= 0.85
+                        for r in chunk_verified
+                    ):
+                        break
+                item_jit_s += model.last_jit_compile_s
+                item_gen_s += model.last_generate_s
+                item_full_steps += int(getattr(model, "last_full_steps", 0))
+                item_cached_steps += int(getattr(model, "last_cached_steps", 0))
+                vram_now = getattr(model, "peak_vram_mib", None)
+                if vram_now is not None:
+                    vram = max(vram or 0.0, float(vram_now))
+                verified_all.extend(turn_verified)
+                if select_best_candidate(turn_verified) is not None or turn == max_turns:
                     break
-            total_jit_s += model.last_jit_compile_s
-            total_gen_s += model.last_generate_s
+                seed_fail = _select_feedback_seed(turn_verified)
+                if seed_fail is None:
+                    break
+                next_spec = build_turn2_repair_prompt(
+                    item["target"].name,
+                    item["original_code"],
+                    item["initial_diag"],
+                    turn1_patch_applied=seed_fail.patch_applied,
+                    turn1_patched_code=seed_fail.patched_code,
+                    turn1_patch_error=seed_fail.patch_error,
+                    turn1_is_cheat=seed_fail.is_cheat,
+                    turn1_cheat_reasons=seed_fail.cheat_reasons,
+                    turn1_compile_diag=seed_fail.normalized_diag,
+                    max_prompt_bytes=None,
+                )
+                cur_base_code = next_spec.base_code
+                cur_prompt = next_spec.prompt_bytes
+
+            total_jit_s += item_jit_s
+            total_gen_s += item_gen_s
             total_verify_s += ver_s
-            vram = getattr(model, "peak_vram_mib", None)
             if vram is not None:
                 peak_vram_mib = max(peak_vram_mib or 0.0, float(vram))
             outcomes[item["idx"]] = _finalize_file_outcome(
@@ -1820,15 +2044,16 @@ def repair_files(
                 apply=apply,
                 backup=backup,
                 load_s=0.0,
-                jit_s=model.last_jit_compile_s,
-                generate_s=model.last_generate_s,
+                jit_s=item_jit_s,
+                generate_s=item_gen_s,
                 verify_s=ver_s,
                 peak_vram_mib=vram,
-                full_steps=int(getattr(model, "last_full_steps", 0)),
-                cached_steps=int(getattr(model, "last_cached_steps", 0)),
+                full_steps=item_full_steps,
+                cached_steps=item_cached_steps,
                 preset_name=preset_name,
                 weights_str=weights_str,
                 device_str=device_str,
+                turns_used=turns_used,
             )
 
     return BatchRepairOutcome(
