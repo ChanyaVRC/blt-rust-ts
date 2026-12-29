@@ -192,18 +192,15 @@ impl NativeRepairEngine {
     pub fn load(opts: &RepairOptions) -> Result<Self, String> {
         let resolved = resolve_weights(opts)?;
         let t0 = Instant::now();
-        let blt = BltModel::load_quantized(
-            &resolved.model_bltw,
-            BltConfig::default_500m(),
-            opts.quant,
-        )
-        .map_err(|e| {
-            format!(
-                "failed to load model {} ({}): {e}",
-                resolved.model_bltw.display(),
-                opts.quant
-            )
-        })?;
+        let blt =
+            BltModel::load_quantized(&resolved.model_bltw, BltConfig::default_500m(), opts.quant)
+                .map_err(|e| {
+                format!(
+                    "failed to load model {} ({}): {e}",
+                    resolved.model_bltw.display(),
+                    opts.quant
+                )
+            })?;
         let entropy = if let Some(ref ent_path) = resolved.entropy_bltw {
             Some(
                 ByteEntropyModel::load_quantized(

@@ -122,8 +122,8 @@ enum Commands {
         /// Built-in 500M model preset (`rft-r2`, `surgery`, or `ortho`).
         #[arg(long, value_enum, default_value_t = PresetArg::RftR2)]
         preset: PresetArg,
-        /// Weight quantization mode (`bf16`, `q8`, or `q4`; auto-caches `.bltq` alongside `.bltw`).
-        #[arg(long, value_enum, default_value_t = QuantArg::Bf16)]
+        /// Weight quantization mode (`q8` [default], `bf16`, or `q4`; auto-caches `.bltq` alongside `.bltw`).
+        #[arg(long, value_enum, default_value_t = QuantArg::Q8)]
         quant: QuantArg,
         /// CPU inference worker threads (defaults to physical single-CCD sweet spot, capped at 8).
         #[arg(long)]
@@ -447,8 +447,7 @@ fn configure_rayon_threads(explicit: Option<usize>) {
     } else if std::env::var("RAYON_NUM_THREADS").is_ok() {
         return;
     } else {
-        std::thread::available_parallelism()
-            .map_or(4, |n| (n.get() / 2).clamp(1, 8))
+        std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).clamp(1, 8))
     };
     let _ = rayon::ThreadPoolBuilder::new()
         .num_threads(target)
@@ -751,8 +750,21 @@ mod tests {
         ));
 
         let repair = Cli::try_parse_from([
-            "blt-cli", "repair", "a.rs", "b.ts", "--preset", "surgery", "--quant", "q8",
-            "--threads", "8", "--k", "4", "--apply", "--backup", "--json",
+            "blt-cli",
+            "repair",
+            "a.rs",
+            "b.ts",
+            "--preset",
+            "surgery",
+            "--quant",
+            "q8",
+            "--threads",
+            "8",
+            "--k",
+            "4",
+            "--apply",
+            "--backup",
+            "--json",
         ])
         .unwrap();
         assert!(matches!(
@@ -768,6 +780,26 @@ mod tests {
                 json: true,
                 ..
             } if files.len() == 2
+        ));
+
+        let repair_default = Cli::try_parse_from(["blt-cli", "repair", "a.rs"]).unwrap();
+        assert!(matches!(
+            repair_default.command,
+            Commands::Repair {
+                quant: QuantArg::Q8,
+                threads: None,
+                ..
+            }
+        ));
+
+        let repair_bf16 =
+            Cli::try_parse_from(["blt-cli", "repair", "a.rs", "--quant", "bf16"]).unwrap();
+        assert!(matches!(
+            repair_bf16.command,
+            Commands::Repair {
+                quant: QuantArg::Bf16,
+                ..
+            }
         ));
 
         let repair_q4 =

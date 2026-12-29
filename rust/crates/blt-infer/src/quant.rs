@@ -977,7 +977,10 @@ mod tests {
             .zip(&deq)
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
-        assert!(max_w_err < 0.005, "Q8_0 max weight error too high: {max_w_err}");
+        assert!(
+            max_w_err < 0.005,
+            "Q8_0 max weight error too high: {max_w_err}"
+        );
 
         let mat_f32 = WeightMatrix::new(in_dim, out_dim, WeightStorage::F32(w_f32));
         let mat_q8 = WeightMatrix::new(in_dim, out_dim, WeightStorage::Q8_0 { quants, scales });
@@ -1035,7 +1038,10 @@ mod tests {
             .zip(&deq)
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
-        assert!(max_w_err < 0.05, "Q4_0 max weight error too high: {max_w_err}");
+        assert!(
+            max_w_err < 0.05,
+            "Q4_0 max weight error too high: {max_w_err}"
+        );
 
         let mat_f32 = WeightMatrix::new(in_dim, out_dim, WeightStorage::F32(w_f32));
         let mat_q4 = WeightMatrix::new(in_dim, out_dim, WeightStorage::Q4_0 { packed, scales });
@@ -1156,7 +1162,9 @@ mod tests {
         f.write_all(&lm_bytes).unwrap();
         f.write_all(&vec![
             0u8;
-            (off_norm as usize) - (off_lm as usize) - lm_bytes.len()
+            (off_norm as usize)
+                - (off_lm as usize)
+                - lm_bytes.len()
         ])
         .unwrap();
         f.write_all(&norm_bytes).unwrap();

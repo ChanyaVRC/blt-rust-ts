@@ -1374,7 +1374,8 @@ fn gemm_panel_accum<S: Simd>(
     while t < tb {
         let mut acc_buf = [0.0f32; GEMM_NR];
         if !first_k {
-            acc_buf[..nr].copy_from_slice(&out_block[t * out_dim + o_start..t * out_dim + o_start + nr]);
+            acc_buf[..nr]
+                .copy_from_slice(&out_block[t * out_dim + o_start..t * out_dim + o_start + nr]);
         }
         let xt = &x_block[t * in_dim + k0..t * in_dim + k0 + k_len];
         let (c0, _) = S::as_mut_simd_f32s(&mut acc_buf);
@@ -1385,7 +1386,8 @@ fn gemm_panel_accum<S: Simd>(
                 c0[v] = simd.mul_add_f32s(s0, w_v[v], c0[v]);
             }
         }
-        out_block[t * out_dim + o_start..t * out_dim + o_start + nr].copy_from_slice(&acc_buf[..nr]);
+        out_block[t * out_dim + o_start..t * out_dim + o_start + nr]
+            .copy_from_slice(&acc_buf[..nr]);
         t += 1;
     }
 }
@@ -1555,8 +1557,7 @@ fn unpack_panel_q4_0(
             let p_base = lg * 16;
             for j in 0..16 {
                 let byte = row_p[p_base + j];
-                panel[(k_base + j) * GEMM_NR + n] =
-                    f32::from((byte & 0x0F).cast_signed() - 8) * sc;
+                panel[(k_base + j) * GEMM_NR + n] = f32::from((byte & 0x0F).cast_signed() - 8) * sc;
                 panel[(k_base + 16 + j) * GEMM_NR + n] =
                     f32::from((byte >> 4).cast_signed() - 8) * sc;
             }
@@ -1671,12 +1672,7 @@ impl WithSimd for GemmBlockQ4<'_> {
 }
 
 #[inline]
-fn gemm_block(
-    x_block: &[f32],
-    tb: usize,
-    w: &WeightMatrix,
-    out_block: &mut [f32],
-) {
+fn gemm_block(x_block: &[f32], tb: usize, w: &WeightMatrix, out_block: &mut [f32]) {
     match &w.storage {
         WeightStorage::Bf16(data) => ARCH.dispatch(GemmBlockBf16 {
             x_block,
@@ -1979,8 +1975,7 @@ impl WithSimd for MultiHeadAttnStep<'_> {
             for (idx, src) in (win_start..win_end).enumerate() {
                 let prob = scores[idx];
                 let pv = simd.splat_f32s(prob);
-                let v_h =
-                    &v_cache[src * v_stride + h * v_dim..src * v_stride + (h + 1) * v_dim];
+                let v_h = &v_cache[src * v_stride + h * v_dim..src * v_stride + (h + 1) * v_dim];
                 let (v_v, v_rem) = S::as_simd_f32s(v_h);
                 for (o, &vv) in out_v.iter_mut().zip(v_v) {
                     *o = simd.mul_add_f32s(pv, vv, *o);

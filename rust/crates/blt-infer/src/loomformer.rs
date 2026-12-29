@@ -1303,7 +1303,10 @@ impl LoomFormerTrunk {
                 &mut sc.qm_buf,
             );
 
-            gemv_multi(&sc.h1, &mut [(&mha.w_q, &mut sc.qr), (&mha.w_k, &mut sc.kr)]);
+            gemv_multi(
+                &sc.h1,
+                &mut [(&mha.w_q, &mut sc.qr), (&mha.w_k, &mut sc.kr)],
+            );
             maybe_round_bf16(&mut sc.qr, bf16);
             maybe_round_bf16(&mut sc.kr, bf16);
             self.rope.apply_heads_inplace(&mut sc.qr, nh, pos);

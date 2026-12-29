@@ -357,11 +357,9 @@ fn quantized_bltq_q8_and_q4_kv_cache_matches_prefill() {
         let ent_model =
             ByteEntropyModel::from_archive(&mut ent_reader, tiny_entropy_cfg()).unwrap();
         let mut blt_reader = BltqFile::open(&blt_quant_path).unwrap();
-        let blt_model = BltModel::from_archive(
-            &mut blt_reader,
-            tiny_blt_cfg(golden.tau, golden.delta_tau),
-        )
-        .unwrap();
+        let blt_model =
+            BltModel::from_archive(&mut blt_reader, tiny_blt_cfg(golden.tau, golden.delta_tau))
+                .unwrap();
 
         let mut inc_session = blt_model.prefill(&golden.prompt_bytes, Some(&ent_model), 24);
         let gen_res = blt_model.generate(
