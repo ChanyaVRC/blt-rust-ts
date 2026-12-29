@@ -30,7 +30,7 @@ def test_cli_parser_defaults_and_flags() -> None:
     parser = build_parser()
     args = parser.parse_args(["demo.rs"])
     assert args.files == ["demo.rs"]
-    assert args.preset == "rft-r2"
+    assert args.preset == "phase7b"
     assert args.k == 1
     assert args.apply is False
     assert args.backup is False

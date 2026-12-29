@@ -29,10 +29,13 @@ def test_cli_parser_supports_turns_flag() -> None:
     parser = build_parser()
     ns_default = parser.parse_args(["demo.rs"])
     assert ns_default.turns == 1
-    assert ns_default.preset == "rft-r2"
+    assert ns_default.preset == "phase7b"
     ns_two = parser.parse_args(["demo.rs", "--turns", "2", "--preset", "phase7"])
     assert ns_two.turns == 2
     assert ns_two.preset == "phase7"
+    ns_7b = parser.parse_args(["demo.rs", "--turns", "2", "--preset", "phase7b"])
+    assert ns_7b.turns == 2
+    assert ns_7b.preset == "phase7b"
 
 
 def test_repair_file_two_turn_case_a_recovers_residual_compile_error(tmp_path: Path) -> None:

@@ -119,8 +119,8 @@ enum Commands {
         /// Path(s) to `.rs`/`.ts` file(s) or directory(ies) to diagnose and repair.
         #[arg(required_unless_present = "eval_jsonl")]
         files: Vec<PathBuf>,
-        /// Built-in 500M model preset (`rft-r2` [default], `surgery`, `ortho`, or `phase7`).
-        #[arg(long, value_enum, default_value_t = PresetArg::RftR2)]
+        /// Built-in 500M model preset (`phase7b` [default], `rft-r2`, `surgery`, `ortho`, or `phase7`).
+        #[arg(long, value_enum, default_value_t = PresetArg::Phase7b)]
         preset: PresetArg,
         /// Weight quantization mode (`q8` [default], `bf16`, or `q4`; auto-caches `.bltq` alongside `.bltw`).
         #[arg(long, value_enum, default_value_t = QuantArg::Q8)]
@@ -204,6 +204,8 @@ impl From<LangArg> for Language {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum PresetArg {
+    #[value(name = "phase7b")]
+    Phase7b,
     #[value(name = "rft-r2")]
     RftR2,
     #[value(name = "surgery")]
@@ -217,6 +219,7 @@ enum PresetArg {
 impl From<PresetArg> for ModelPreset {
     fn from(value: PresetArg) -> Self {
         match value {
+            PresetArg::Phase7b => Self::Phase7b,
             PresetArg::RftR2 => Self::RftR2,
             PresetArg::Surgery => Self::Surgery,
             PresetArg::Ortho => Self::Ortho,
@@ -801,7 +804,7 @@ mod tests {
         assert!(matches!(
             repair_default.command,
             Commands::Repair {
-                preset: PresetArg::RftR2,
+                preset: PresetArg::Phase7b,
                 quant: QuantArg::Q8,
                 turns: 1,
                 threads: None,
@@ -848,6 +851,19 @@ mod tests {
             parsed.command,
             Commands::Repair {
                 preset: PresetArg::Phase7,
+                turns: 2,
+                ..
+            }
+        ));
+
+        let parsed_7b = Cli::try_parse_from([
+            "blt-cli", "repair", "a.rs", "--preset", "phase7b", "--turns", "2",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed_7b.command,
+            Commands::Repair {
+                preset: PresetArg::Phase7b,
                 turns: 2,
                 ..
             }

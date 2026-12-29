@@ -51,8 +51,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--preset",
         choices=tuple(MODEL_PRESETS.keys()),
-        default="rft-r2",
-        help=f"Model weight preset (default: rft-r2). Options: {preset_help}",
+        default="phase7b",
+        help=f"Model weight preset (default: phase7b). Options: {preset_help}",
     )
     parser.add_argument(
         "--weights",

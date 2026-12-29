@@ -74,9 +74,13 @@ _SEQ_LEN_BUCKETS: tuple[int, ...] = (
 )
 
 MODEL_PRESETS: dict[str, dict[str, str]] = {
+    "phase7b": {
+        "rel_path": "phase7b_500m_caseb_onpolicy_t2/blt_500m_phase7b_onpolicy_t2_weights.npz",
+        "description": "Phase 7B KL-SFT Case B + TS-Balanced On-Policy Turn-2 [default] (128-task 2T 53.1% strict / 53.9% unique-offset, Existing64 56.2%, Hard64 50.0%/51.6%, best Comp BPB 0.2370, 0-cheat)",
+    },
     "rft-r2": {
         "rel_path": "phase4_500m_rft/blt_500m_phase4_rft_weights.npz",
-        "description": "Phase 4 RFT Round 2 [default] (Existing64 1T 48.4% / 2T 51.6%, Hard64 1T 40.6% / 2T 51.6%, 0-cheat)",
+        "description": "Phase 4 RFT Round 2 (Existing64 1T 48.4% / 2T 51.6%, Hard64 1T 40.6% / 2T 51.6%, 0-cheat)",
     },
     "surgery": {
         "rel_path": "phase4b_500m_surgery/blt_500m_phase4b_ta_r2_p3c_rloo_weights.npz",
@@ -88,7 +92,7 @@ MODEL_PRESETS: dict[str, dict[str, str]] = {
     },
     "phase7": {
         "rel_path": "phase7_500m_diag_rft3/blt_500m_phase7_diag_rft3_weights.npz",
-        "description": "Phase 7 RFT3 + 2-Turn <|diag|> SFT (best Comp BPB 0.2434/0.2151, Existing64 1T 50.0% / 2T 51.6%, Hard64 2T 45.3%, 0-cheat)",
+        "description": "Phase 7 RFT3 + 2-Turn <|diag|> SFT (Comp BPB 0.2434/0.2151, Existing64 1T 50.0% / 2T 51.6%, Hard64 2T 45.3%, 0-cheat)",
     },
 }
 
@@ -364,7 +368,7 @@ def _query_peak_vram_mib() -> float | None:
 
 def resolve_model_paths(
     *,
-    preset: str = "rft-r2",
+    preset: str = "phase7b",
     weights: str | Path | None = None,
     entropy_weights: str | Path | None = None,
     config: str | Path | None = None,
