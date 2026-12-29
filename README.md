@@ -16,7 +16,8 @@ Hybrid **Rust Core + Python/JAX TPU v6e-1** implementation of a tokenizer-free B
   - `rust/crates/blt-bytes`: Exact RFC 3629 UTF-8 unused 13-byte control protocol (`0xC0, 0xC1, 0xF5..=0xFF`, fixed 256-byte vocab), `encode_text`, `decode_bytes`, `<|file|>`, FIM, Diff, `<|diag|>`, and `<|tool_call|>`/`<|tool_res|>` formatters.
   - `rust/crates/blt-packer`: Fast Rust/TypeScript source collector & filter (skips `target/`, `node_modules/`, `.git/`, binaries, oversized files), `<|file|>` concatenation, UTF-8-safe FIM/Diff sample builders, XLA static-shape pre-packer (`max_patch_len <= 16`, control-byte forced boundaries, external `f32` entropy or deterministic Phase 0 boundary fallback), and zero-copy `.bltshard` binary shard I/O.
   - `rust/crates/blt-verifier`: Deterministic RLVR verification harness for Rust (`cargo check`, `cargo clippy -- -D warnings`, `cargo test`) and TypeScript (`tsc --noEmit`, `oxlint`, `vitest run`) with timeout handling, diagnostic extraction, `<|diag|>` byte encoding, and deterministic reward scoring.
-  - `rust/crates/blt-cli` (binary `blt-rust-ts`): CLI with `pack`, `inspect`, and `verify` subcommands.
+  - `rust/crates/blt-infer`: Pure safe-Rust (`#![forbid(unsafe_code)]`) CPU inference engine with direct `.bltw` 64B-aligned weight loading (`<0.7s`, ~1.1 GiB RAM), 30M `ByteEntropyModel` + dynamic patching, and 500M `BLTModel` (`HashEmbed` + `LocalEncoder` + 24L `LoomFormer` + 4L `LocalDecoder` + Horizon-0 LM Head) with `O(1)` incremental KV caching, intra-patch `GlobalTrunk` skip, and `bf16` activation parity with JAX (`max_abs_diff < 1e-4` on `fp32` golden suite).
+  - `rust/crates/blt-cli` (binaries `blt-rust-ts` and `blt-cli`): CLI with `pack`, `inspect`, `verify`, and standalone pure-Rust `repair` (no Python/WSL/GPU required).
 - **Thin Python/JAX TPU Execution Layer (`src/blt_rust_ts/`)**:
   - `data_pipeline.py`: Zero-copy `.bltshard` reader (`BltShardReader` using `mmap`/`np.frombuffer` locally and `gcsfs` on `gs://`) + cursor-resumable `ResumableBltShardDataset`.
   - `patcher.py`: 30M `ByteEntropyModel` (Flax NNX) and on-device pure-JAX patch gather derivation (`derive_patch_gather_indices_jax`).
@@ -109,7 +110,43 @@ python -m blt_rust_ts.train \
   --resume latest
 ```
 
-## Local Auto-Repair CLI (`blt-repair`)
+## Pure-Rust Native Auto-Repair CLI (`blt-cli repair`, Zero Python / WSL / GPU)
+
+Run 500M BLT-RustTS LoomFormer + 30M ByteEntropyModel code repair from a standalone native Rust binary (`blt-cli` / `blt-rust-ts`) with `<0.7s` weight loading, `0.00s` JIT overhead, `~1.1 GiB` RAM, and `0 MiB` VRAM:
+
+```powershell
+# Build optimized native release binary (keeps target artifacts on F:/cache)
+$env:CARGO_TARGET_DIR = 'F:\cache\blt-rust-ts\cargo-target'
+$env:RUSTFLAGS = '-C target-cpu=native'
+cargo build --release --manifest-path rust/Cargo.toml -p blt-cli
+
+# Dry-run repair (default, non-destructive; skips ALREADY_OK files in ~0.1s before loading weights)
+F:\cache\blt-rust-ts\cargo-target\release\blt-cli.exe repair path/to/file.rs
+F:\cache\blt-rust-ts\cargo-target\release\blt-cli.exe repair path/to/file.ts --preset surgery --json
+
+# Multi-file / directory batch repair (single weight load; skips target/, node_modules/, .git/, .venv/)
+F:\cache\blt-rust-ts\cargo-target\release\blt-cli.exe repair src/a.rs src/b.ts --apply --backup
+F:\cache\blt-rust-ts\cargo-target\release\blt-cli.exe repair path/to/project_dir --k 4 --apply --backup
+
+# Explicit .bltw paths, custom check command, or held-out JSONL evaluation
+F:\cache\blt-rust-ts\cargo-target\release\blt-cli.exe repair path/to/file.rs `
+  --weights F:\cache\blt-rust-ts\fast-weights\blt_500m_phase4_rft_weights_77fca93ea809_bf16.bltw `
+  --entropy-weights F:\cache\blt-rust-ts\fast-weights\entropy_30m_weights_3c1b789911fd_bf16.bltw `
+  --check-cmd 'rustc --edition=2021 --crate-type=lib {file}'
+F:\cache\blt-rust-ts\cargo-target\release\blt-cli.exe repair --eval-jsonl path/to/eval_heldout.jsonl --out-json eval64.json --json
+```
+
+### Measured Local Benchmark Comparison (500M `rft-r2` `bf16` `.bltw`, Ryzen 9 9950X3D + RTX 3090 Ti, `$0.00` Cloud Cost)
+
+| Workload (`k=1`, Warm Cache) | Python Windows CPU *(Phase 5C)* | WSL2 RTX 3090 Ti GPU *(Phase 5C)* | **Pure-Rust Native CPU *(Phase 6, `blt-cli.exe`)*** |
+|---|---|---|---|
+| Single `rate_quota.rs` (byte-exact vs JAX) | `30.27s` *(load `0.82s`, `1.15 B/s`)* | `20.31s` *(load `6.93s`, `26.0 B/s`, `1198.6 MiB` VRAM)* | **`4.98s`** *(load `0.55s`, `11.65 B/s`, `1135.3 MiB` RAM, **`0 MiB` VRAM**)* |
+| Single `normalize_tag.ts` (byte-exact vs JAX) | `25.69s` *(load `0.80s`, `2.61 B/s`)* | `21.11s` *(load `6.75s`, `38.3 B/s`, `1195.9 MiB` VRAM)* | **`5.05s`** *(load `0.67s`, `22.08 B/s`, `1111.5 MiB` RAM, **`0 MiB` VRAM**)* |
+| 5-file batch (`loads=1`, `345B`) | — | `28.92s` (`5.78s/file`, `1209.0 MiB` VRAM) | **`28.12s`** (**`5.62s/file`**, `20.48 B/s`, `1202.1 MiB` RAM, **`0 MiB` VRAM**) |
+| Mixed dir `--apply --backup` (4 targets + `target/` skip) | — | `27.14s` *(rerun 3 ok: `0.776s`)* | **`13.50s`** *(rerun 3 ok: **`0.534s`**, single Rust ok: **`0.104s`**)* |
+| **Existing 64 held-out (`rft-r2`, `k=1`, `max_new=128`)** | — | `~67.2s` *(gen `45.84s` `bs=4`, Apply `70.3%` [45/64], Pass@1 **`50.0%`** [32/64: Rust 17/32, TS 15/32], Cheat `0/64`, `2435 MiB` VRAM)* | **`212.09s`** *(load `0.56s`, `15.63 B/s`, `19.12 tasks/min`, Apply **`71.9%`** [46/64], Pass@1 **`51.6%`** [33/64: Rust 17/32, TS 16/32], Cheat **`0/64`**, `1173.8 MiB` RAM, **`0 MiB` VRAM**)* |
+
+## Local Auto-Repair CLI (`blt-repair`, Python/JAX)
 
 Run local single-file, multi-file, or directory Rust (`.rs`) and TypeScript (`.ts`) automatic code repair using the trained 500M BLT-RustTS LoomFormer + 30M ByteEntropyModel weights (zero cloud cost, dry-run by default):
 
