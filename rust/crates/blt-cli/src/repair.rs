@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use blt_infer::{BltConfig, BltModel, ByteEntropyModel, CandidateSpec, EntropyModelConfig};
+use blt_infer::{
+    BltConfig, BltModel, ByteEntropyModel, CandidateSpec, EntropyModelConfig, QuantMode,
+};
 use blt_verifier::{
     CommandOutput, CommandRunner, Diagnostic, Severity, SystemCommandRunner,
     parse_rust_diagnostics, parse_ts_diagnostics,
@@ -73,6 +75,7 @@ pub struct ResolvedWeights {
 #[derive(Debug, Clone)]
 pub struct RepairOptions {
     pub preset: ModelPreset,
+    pub quant: QuantMode,
     pub weights: Option<PathBuf>,
     pub entropy_weights: Option<String>,
     pub fast_weights_dir: Option<PathBuf>,
@@ -136,6 +139,7 @@ pub struct RepairOutcome {
     pub applied: bool,
     pub backup_path: Option<String>,
     pub preset: Option<String>,
+    pub quant: String,
     pub weights_path: Option<String>,
     pub device: String,
     pub initial_diag: String,
@@ -168,6 +172,7 @@ pub struct BatchRepairOutcome {
     pub elapsed_sec: f64,
     pub model_loads: usize,
     pub preset: Option<String>,
+    pub quant: String,
     pub weights_path: Option<String>,
     pub device: String,
     pub timing: BatchTiming,
@@ -187,18 +192,32 @@ impl NativeRepairEngine {
     pub fn load(opts: &RepairOptions) -> Result<Self, String> {
         let resolved = resolve_weights(opts)?;
         let t0 = Instant::now();
-        let blt =
-            BltModel::load_bltw(&resolved.model_bltw, BltConfig::default_500m()).map_err(|e| {
-                format!(
-                    "failed to load model {}: {e}",
-                    resolved.model_bltw.display()
-                )
-            })?;
+        let blt = BltModel::load_quantized(
+            &resolved.model_bltw,
+            BltConfig::default_500m(),
+            opts.quant,
+        )
+        .map_err(|e| {
+            format!(
+                "failed to load model {} ({}): {e}",
+                resolved.model_bltw.display(),
+                opts.quant
+            )
+        })?;
         let entropy = if let Some(ref ent_path) = resolved.entropy_bltw {
             Some(
-                ByteEntropyModel::load_bltw(ent_path, EntropyModelConfig::default_30m()).map_err(
-                    |e| format!("failed to load entropy model {}: {e}", ent_path.display()),
-                )?,
+                ByteEntropyModel::load_quantized(
+                    ent_path,
+                    EntropyModelConfig::default_30m(),
+                    opts.quant,
+                )
+                .map_err(|e| {
+                    format!(
+                        "failed to load entropy model {} ({}): {e}",
+                        ent_path.display(),
+                        opts.quant
+                    )
+                })?,
             )
         } else {
             None
@@ -880,6 +899,7 @@ pub fn run_repair_targets(
                 applied: false,
                 backup_path: None,
                 preset: None,
+                quant: opts.quant.as_str().to_string(),
                 weights_path: None,
                 device: "rust-cpu".to_string(),
                 initial_diag,
@@ -920,6 +940,7 @@ pub fn run_repair_targets(
             elapsed_sec: round4(elapsed_sec),
             model_loads: 0,
             preset: None,
+            quant: opts.quant.as_str().to_string(),
             weights_path: None,
             device: "rust-cpu".to_string(),
             timing: BatchTiming {
@@ -1074,6 +1095,7 @@ pub fn run_repair_targets(
             applied,
             backup_path,
             preset: preset_name.clone(),
+            quant: opts.quant.as_str().to_string(),
             weights_path: weights_str.clone(),
             device: "rust-cpu".to_string(),
             initial_diag: item.initial_diag,
@@ -1121,6 +1143,7 @@ pub fn run_repair_targets(
         elapsed_sec: round4(elapsed_sec),
         model_loads: 1,
         preset: preset_name,
+        quant: opts.quant.as_str().to_string(),
         weights_path: weights_str,
         device: "rust-cpu".to_string(),
         timing: BatchTiming {
@@ -1171,6 +1194,7 @@ pub struct EvalTaskPrediction {
 pub struct EvalJsonlReport {
     pub device: String,
     pub preset: String,
+    pub quant: String,
     pub weights_path: String,
     pub num_tasks: usize,
     pub max_new_bytes: usize,
@@ -1336,6 +1360,7 @@ pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJso
     Ok(EvalJsonlReport {
         device: "rust-cpu".to_string(),
         preset: engine.resolved.preset,
+        quant: opts.quant.as_str().to_string(),
         weights_path: engine.resolved.model_bltw.display().to_string(),
         num_tasks: tasks.len(),
         max_new_bytes: opts.max_new_bytes,
@@ -1461,8 +1486,8 @@ pub fn render_batch_human(b: &BatchRepairOutcome) -> String {
         lines.push(format!("  Model    : preset={p} weights={w}"));
     }
     lines.push(format!(
-        "  Device   : {} (model_loads={}, VRAM 0 MiB)",
-        b.device, b.model_loads
+        "  Device   : {} (quant={}, model_loads={}, VRAM 0 MiB)",
+        b.device, b.quant, b.model_loads
     ));
     lines.push(String::new());
     for o in &b.files {
@@ -1542,6 +1567,7 @@ mod tests {
         fs::write(&f, "pub fn ok(x: u64) -> u64 { x + 1 }\n").unwrap();
         let opts = RepairOptions {
             preset: ModelPreset::RftR2,
+            quant: QuantMode::Bf16,
             weights: Some(PathBuf::from("nonexistent_should_not_be_loaded.bltw")),
             entropy_weights: None,
             fast_weights_dir: None,

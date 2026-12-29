@@ -12,6 +12,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use blt_bytes::decode_bytes;
+use blt_infer::QuantMode;
 use blt_packer::{
     BltShard, FilterConfig, MultiShardConfig, PackerConfig, build_samples_from_files,
     collect_source_files, inspect_directory, pack_dataset_to_dir,
@@ -121,6 +122,12 @@ enum Commands {
         /// Built-in 500M model preset (`rft-r2`, `surgery`, or `ortho`).
         #[arg(long, value_enum, default_value_t = PresetArg::RftR2)]
         preset: PresetArg,
+        /// Weight quantization mode (`bf16`, `q8`, or `q4`; auto-caches `.bltq` alongside `.bltw`).
+        #[arg(long, value_enum, default_value_t = QuantArg::Bf16)]
+        quant: QuantArg,
+        /// CPU inference worker threads (defaults to physical single-CCD sweet spot, capped at 8).
+        #[arg(long)]
+        threads: Option<usize>,
         /// Explicit path to a 500M `.bltw` weights archive (overrides `--preset`).
         #[arg(long)]
         weights: Option<PathBuf>,
@@ -212,6 +219,26 @@ impl From<PresetArg> for ModelPreset {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum QuantArg {
+    #[value(name = "bf16")]
+    Bf16,
+    #[value(name = "q8")]
+    Q8,
+    #[value(name = "q4")]
+    Q4,
+}
+
+impl From<QuantArg> for QuantMode {
+    fn from(value: QuantArg) -> Self {
+        match value {
+            QuantArg::Bf16 => Self::Bf16,
+            QuantArg::Q8 => Self::Q8,
+            QuantArg::Q4 => Self::Q4,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct VerifyCliOutput {
     report: blt_verifier::VerificationReport,
@@ -296,6 +323,8 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         Commands::Repair {
             files,
             preset,
+            quant,
+            threads,
             weights,
             entropy_weights,
             fast_weights_dir,
@@ -314,8 +343,10 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             eval_jsonl,
             out_json,
         } => {
+            configure_rayon_threads(threads);
             let opts = RepairOptions {
                 preset: preset.into(),
+                quant: quant.into(),
                 weights,
                 entropy_weights,
                 fast_weights_dir,
@@ -408,6 +439,20 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             }
         }
     }
+}
+
+fn configure_rayon_threads(explicit: Option<usize>) {
+    let target = if let Some(n) = explicit {
+        n.max(1)
+    } else if std::env::var("RAYON_NUM_THREADS").is_ok() {
+        return;
+    } else {
+        std::thread::available_parallelism()
+            .map_or(4, |n| (n.get() / 2).clamp(1, 8))
+    };
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(target)
+        .build_global();
 }
 
 fn run_pack_single(
@@ -706,8 +751,8 @@ mod tests {
         ));
 
         let repair = Cli::try_parse_from([
-            "blt-cli", "repair", "a.rs", "b.ts", "--preset", "surgery", "--k", "4", "--apply",
-            "--backup", "--json",
+            "blt-cli", "repair", "a.rs", "b.ts", "--preset", "surgery", "--quant", "q8",
+            "--threads", "8", "--k", "4", "--apply", "--backup", "--json",
         ])
         .unwrap();
         assert!(matches!(
@@ -715,6 +760,8 @@ mod tests {
             Commands::Repair {
                 ref files,
                 preset: PresetArg::Surgery,
+                quant: QuantArg::Q8,
+                threads: Some(8),
                 k: 4,
                 apply: true,
                 backup: true,
@@ -722,6 +769,19 @@ mod tests {
                 ..
             } if files.len() == 2
         ));
+
+        let repair_q4 =
+            Cli::try_parse_from(["blt-cli", "repair", "a.rs", "--quant", "q4"]).unwrap();
+        assert!(matches!(
+            repair_q4.command,
+            Commands::Repair {
+                quant: QuantArg::Q4,
+                ..
+            }
+        ));
+
+        // Invalid --quant value rejected
+        assert!(Cli::try_parse_from(["blt-cli", "repair", "a.rs", "--quant", "q2"]).is_err());
 
         // --dry-run and --apply are mutually exclusive
         assert!(

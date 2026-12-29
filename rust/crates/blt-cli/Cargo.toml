@@ -23,6 +23,7 @@ blt-infer.workspace = true
 blt-packer.workspace = true
 blt-verifier.workspace = true
 clap.workspace = true
+rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
