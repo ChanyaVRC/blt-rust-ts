@@ -208,6 +208,173 @@ pub fn fit_diag_to_budget(header: &str, diag_body: &str, max_diag_bytes: Option<
     format!("{hdr}{clipped}")
 }
 
+fn parse_first_line_no_from_error(patch_error: &str) -> Option<usize> {
+    let bytes = patch_error.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'L' && idx > 0 && matches!(bytes[idx - 1], b'(' | b'-' | b' ') {
+            let mut end = idx + 1;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > idx + 1
+                && let Ok(val) = patch_error[idx + 1..end].parse::<usize>()
+            {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+fn parse_target_and_minus_from_patch(patch_text: &str) -> (Option<usize>, &str) {
+    let mut target_line: Option<usize> = None;
+    let mut minus_span: &str = "";
+    for raw in patch_text.lines() {
+        let trimmed = raw.trim();
+        if target_line.is_none()
+            && let Some(rest) = trimmed.strip_prefix("@L")
+        {
+            let digits_end = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if digits_end > 0
+                && let Ok(val) = rest[..digits_end].parse::<usize>()
+            {
+                target_line = Some(val);
+            }
+        }
+        if minus_span.is_empty()
+            && let Some(span) = raw.strip_prefix('-')
+            && !span.is_empty()
+        {
+            minus_span = span;
+        }
+        if target_line.is_some() && !minus_span.is_empty() {
+            break;
+        }
+    }
+    (target_line, minus_span)
+}
+
+/// Extract 1..3 exact real numbered source lines near a Case B `apply_fail` error.
+///
+/// Exact byte-for-byte parity with Python `protocol.extract_case_b_anchor_hint`.
+#[allow(clippy::too_many_lines)]
+pub fn extract_case_b_anchor_hint(
+    original_code: &str,
+    patch_error: &str,
+    patch_text: &str,
+    max_lines: usize,
+    max_line_bytes: usize,
+    max_hint_bytes: usize,
+) -> String {
+    if max_lines == 0 || max_hint_bytes < 12 || original_code.is_empty() {
+        return String::new();
+    }
+    let orig_lines: Vec<&str> = original_code.lines().collect();
+    let num_lines = orig_lines.len();
+    if num_lines == 0 {
+        return String::new();
+    }
+    let width = num_lines.to_string().len().max(2);
+
+    let (patch_line, minus_span) = parse_target_and_minus_from_patch(patch_text);
+    let err_line = parse_first_line_no_from_error(patch_error);
+    let target_line = err_line.or(patch_line);
+
+    let mut best_ln: Option<usize> = None;
+    if !minus_span.is_empty() {
+        let mut matches: Vec<usize> = orig_lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, txt)| txt.contains(minus_span).then_some(i + 1))
+            .collect();
+        if matches.is_empty() {
+            let trimmed_span = minus_span.trim();
+            if trimmed_span != minus_span && trimmed_span.chars().count() >= 3 {
+                matches = orig_lines
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, txt)| txt.contains(trimmed_span).then_some(i + 1))
+                    .collect();
+            }
+        }
+        if !matches.is_empty() {
+            best_ln = if let Some(tl) = target_line {
+                matches.into_iter().min_by_key(|&ln| (ln.abs_diff(tl), ln))
+            } else {
+                matches.first().copied()
+            };
+        }
+    }
+
+    let mut picked: Vec<usize> = Vec::with_capacity(max_lines);
+    if let Some(bln) = best_ln {
+        picked.push(bln);
+        if let Some(tl) = target_line
+            && (1..=num_lines).contains(&tl)
+            && tl != bln
+        {
+            picked.push(tl);
+        }
+        if picked.len() < max_lines && bln > 1 && !picked.contains(&(bln - 1)) {
+            picked.push(bln - 1);
+        }
+        if picked.len() < max_lines && bln < num_lines && !picked.contains(&(bln + 1)) {
+            picked.push(bln + 1);
+        }
+        picked.sort_unstable();
+    } else if let Some(tl) = target_line {
+        let center = tl.clamp(1, num_lines);
+        for cand in [center.saturating_sub(1), center, center + 1] {
+            if (1..=num_lines).contains(&cand)
+                && !picked.contains(&cand)
+                && picked.len() < max_lines
+            {
+                picked.push(cand);
+            }
+        }
+    } else {
+        return String::new();
+    }
+
+    let mut entries: Vec<String> = Vec::with_capacity(picked.len());
+    for &ln in picked.iter().take(max_lines) {
+        let cleaned = orig_lines[ln - 1].replace('\t', " ");
+        let trimmed = cleaned.trim();
+        let display = if trimmed.len() > max_line_bytes {
+            if max_line_bytes >= 4 {
+                format!("{}...", truncate_utf8_bytes(trimmed, max_line_bytes - 3))
+            } else {
+                truncate_utf8_bytes(trimmed, max_line_bytes).to_string()
+            }
+        } else {
+            trimmed.to_string()
+        };
+        entries.push(format!("L{ln:0width$}: {display}"));
+    }
+
+    let mut kept: Vec<&str> = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        let cand_len = if kept.is_empty() {
+            entry.len()
+        } else {
+            kept.iter().map(|s| s.len()).sum::<usize>() + 3 * kept.len() + entry.len()
+        };
+        if cand_len <= max_hint_bytes {
+            kept.push(entry.as_str());
+        } else {
+            break;
+        }
+    }
+
+    if !kept.is_empty() {
+        return kept.join(" | ");
+    }
+    if let Some(first) = entries.first() {
+        return format!("{}...", truncate_utf8_bytes(first, max_hint_bytes - 3));
+    }
+    String::new()
+}
+
 /// Build a backward-compatible, zero-truncation Turn-2 `<|diag|>` feedback Hunk prompt.
 ///
 /// Exact byte-for-byte parity with Python `protocol.build_turn2_repair_prompt`.
@@ -224,6 +391,45 @@ pub fn build_turn2_repair_prompt(
     turn1_compile_diag: &str,
     max_prompt_bytes: Option<usize>,
 ) -> Result<Turn2PromptSpec, String> {
+    build_turn2_repair_prompt_with_hint(
+        file_path,
+        original_code,
+        original_diag,
+        turn1_patch_applied,
+        turn1_patched_code,
+        turn1_patch_error,
+        "",
+        turn1_is_cheat,
+        turn1_cheat_reasons,
+        turn1_compile_diag,
+        true,
+        max_prompt_bytes,
+    )
+}
+
+/// Build a Turn-2 `<|diag|>` feedback prompt with explicit Turn-1 patch text and Case B anchor hint toggle.
+///
+/// Exact byte-for-byte parity with Python `protocol.build_turn2_repair_prompt`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn build_turn2_repair_prompt_with_hint(
+    file_path: &str,
+    original_code: &str,
+    original_diag: &str,
+    turn1_patch_applied: bool,
+    turn1_patched_code: &str,
+    turn1_patch_error: &str,
+    turn1_patch_text: &str,
+    turn1_is_cheat: bool,
+    turn1_cheat_reasons: &[String],
+    turn1_compile_diag: &str,
+    include_case_b_anchor_hint: bool,
+    max_prompt_bytes: Option<usize>,
+) -> Result<Turn2PromptSpec, String> {
+    let fixed_overhead = |code: &str| -> usize {
+        // BOS + FILE + path + '\n' + DIFF_OLD + numbered + DIAG + DIFF_NEW = 6 + path + numbered
+        6 + file_path.len() + format_numbered_source(code).len()
+    };
+
     let mut fell_back = false;
     let (mut case, mut header, mut base_code, mut raw_diag): (Turn2Case, String, String, String) =
         if turn1_is_cheat {
@@ -250,9 +456,39 @@ pub fn build_turn2_repair_prompt(
             } else {
                 turn1_patch_error.trim()
             };
+            let base_header = format!("[apply_error: {err_txt}]");
+            let mut hdr = base_header.clone();
+            if include_case_b_anchor_hint {
+                let hint_budget: usize = if let Some(limit) = max_prompt_bytes {
+                    let diag_budget = limit.saturating_sub(fixed_overhead(original_code));
+                    let first_diag_len = original_diag
+                        .trim_matches(|c| c == '\r' || c == '\n')
+                        .lines()
+                        .next()
+                        .map_or(0, |l| l.len() + 1);
+                    let min_diag_reserve = first_diag_len.min(96);
+                    let used = (base_header.len() + 1) + 16 + min_diag_reserve;
+                    diag_budget.saturating_sub(used).min(180)
+                } else {
+                    220
+                };
+                if hint_budget >= 16 {
+                    let hint = extract_case_b_anchor_hint(
+                        original_code,
+                        err_txt,
+                        turn1_patch_text,
+                        3,
+                        56,
+                        hint_budget,
+                    );
+                    if !hint.is_empty() {
+                        hdr = format!("[apply_error: {err_txt}; target_lines: {hint}]");
+                    }
+                }
+            }
             (
                 Turn2Case::ApplyFail,
-                format!("[apply_error: {err_txt}]"),
+                hdr,
                 original_code.to_string(),
                 original_diag.to_string(),
             )
@@ -275,11 +511,6 @@ pub fn build_turn2_repair_prompt(
                 diag.to_string(),
             )
         };
-
-    let fixed_overhead = |code: &str| -> usize {
-        // BOS + FILE + path + '\n' + DIFF_OLD + numbered + DIAG + DIFF_NEW = 6 + path + numbered
-        6 + file_path.len() + format_numbered_source(code).len()
-    };
 
     let turn2_diag = if let Some(limit) = max_prompt_bytes {
         let mut overhead = fixed_overhead(&base_code);
@@ -852,11 +1083,7 @@ mod tests {
         assert_eq!(spec_b.base_code, orig);
         assert!(spec_b.prompt_bytes.len() <= 360);
         assert_eq!(spec_b.prompt_bytes.last().copied(), Some(DIFF_NEW_BYTE));
-        assert!(
-            spec_b
-                .turn2_diag
-                .starts_with("[apply_error: noop_span(L2)]\n")
-        );
+        assert!(spec_b.turn2_diag.starts_with("[apply_error: noop_span(L2)"));
 
         // Oversized code_v1 falls back cleanly to original_code without truncating controls.
         let mut bloated = String::from(v1);
@@ -942,5 +1169,69 @@ mod tests {
         );
         assert!(!collide.ok);
         assert_eq!(collide.error, "span_not_found(L4)");
+    }
+
+    #[test]
+    fn case_b_anchor_hint_matches_python_golden_specification() {
+        let code = concat!(
+            "pub fn tally(items: &[i32]) -> i32 {\n",
+            "    let mut acc = 0;\n",
+            "    let scale = 2;\n",
+            "    for &v in items {\n",
+            "        acc += v * scale;\n",
+            "    }\n",
+            "    let total = acc;\n",
+            "    total += 1;\n",
+            "    total\n",
+            "}\n",
+        );
+        let diag =
+            "src/tally.rs:8:5: error: [E0384] cannot assign twice to immutable variable `total`\n";
+        let failed_patch = "@L08 s\n-let total = acc;\n+let mut total = acc;\n";
+
+        let hint = extract_case_b_anchor_hint(code, "span_not_found(L8)", failed_patch, 3, 56, 180);
+        assert_eq!(hint, "L06: } | L07: let total = acc; | L08: total += 1;");
+
+        let spec = build_turn2_repair_prompt_with_hint(
+            "src/tally.rs",
+            code,
+            diag,
+            false,
+            "",
+            "span_not_found(L8)",
+            failed_patch,
+            false,
+            &[],
+            "",
+            true,
+            Some(DEFAULT_TURN2_MAX_PROMPT_BYTES),
+        )
+        .unwrap();
+        assert_eq!(spec.case, Turn2Case::ApplyFail);
+        assert!(spec.turn2_diag.starts_with(
+            "[apply_error: span_not_found(L8); target_lines: L06: } | L07: let total = acc; | L08: total += 1;]\n"
+        ));
+        assert!(spec.turn2_diag.contains(diag));
+        assert!(spec.prompt_bytes.len() <= DEFAULT_TURN2_MAX_PROMPT_BYTES);
+
+        let legacy = build_turn2_repair_prompt_with_hint(
+            "src/tally.rs",
+            code,
+            diag,
+            false,
+            "",
+            "span_not_found(L8)",
+            failed_patch,
+            false,
+            &[],
+            "",
+            false,
+            Some(DEFAULT_TURN2_MAX_PROMPT_BYTES),
+        )
+        .unwrap();
+        assert_eq!(
+            legacy.turn2_diag,
+            format!("[apply_error: span_not_found(L8)]\n{diag}")
+        );
     }
 }

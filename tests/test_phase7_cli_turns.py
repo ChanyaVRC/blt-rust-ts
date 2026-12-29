@@ -126,7 +126,9 @@ def test_repair_file_two_turn_case_b_recovers_apply_error_and_stops_early_on_t1_
     )
     assert rc == 0
     assert len(prompts_seen) == 2
-    assert "[apply_error: noop_span(L2)]" in prompts_seen[1].decode("utf-8", errors="ignore")
+    p2_decoded = prompts_seen[1].decode("utf-8", errors="ignore")
+    assert "[apply_error: noop_span(L2); target_lines:" in p2_decoded
+    assert "L02: let acc = 0;" in p2_decoded
 
     # Now verify Turn 1 pass stops immediately without calling Turn 2.
     calls = 0

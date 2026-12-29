@@ -156,3 +156,84 @@ def test_unique_offset_resolution_accepts_unique_nearby_and_rejects_ambiguous_or
     assert not collide_res.ok
     assert collide_res.error == "span_not_found(L4)"
 
+
+def test_case_b_localized_anchor_hint_exact_format_zero_truncation_and_no_leak() -> None:
+    from blt_rust_ts.bytes import BOS_BYTE, DIAG_BYTE, DIFF_NEW_BYTE, DIFF_OLD_BYTE, FILE_BYTE
+    from blt_rust_ts.patcher import heuristic_byte_entropies
+    from blt_rust_ts.repack import repack_sequence_from_entropies
+    from blt_rust_ts.repair.protocol import (
+        DEFAULT_TURN2_MAX_PROMPT_BYTES,
+        build_turn2_repair_prompt,
+        extract_case_b_anchor_hint,
+    )
+
+    code = (
+        "pub fn tally(items: &[i32]) -> i32 {\n"
+        "    let mut acc = 0;\n"
+        "    let scale = 2;\n"
+        "    for &v in items {\n"
+        "        acc += v * scale;\n"
+        "    }\n"
+        "    let total = acc;\n"
+        "    total += 1;\n"
+        "    total\n"
+        "}\n"
+    )
+    diag = "src/tally.rs:8:5: error: [E0384] cannot assign twice to immutable variable `total`\n"
+    # Model aimed at @L08 instead of @L07 for `let total = acc;`
+    failed_patch = "@L08 s\n-let total = acc;\n+let mut total = acc;\n"
+
+    hint = extract_case_b_anchor_hint(code, "span_not_found(L8)", failed_patch)
+    assert hint == "L06: } | L07: let total = acc; | L08: total += 1;"
+
+    spec = build_turn2_repair_prompt(
+        "src/tally.rs",
+        code,
+        diag,
+        turn1_patch_applied=False,
+        turn1_patch_error="span_not_found(L8)",
+        turn1_patch_text=failed_patch,
+        include_case_b_anchor_hint=True,
+        max_prompt_bytes=DEFAULT_TURN2_MAX_PROMPT_BYTES,
+    )
+    assert spec.case == "apply_fail"
+    assert spec.turn2_diag.startswith(
+        "[apply_error: span_not_found(L8); target_lines: L06: } | L07: let total = acc; | L08: total += 1;]\n"
+    )
+    assert diag in spec.turn2_diag
+    assert len(spec.prompt_bytes) <= DEFAULT_TURN2_MAX_PROMPT_BYTES
+    assert spec.prompt_bytes[0] == BOS_BYTE
+    assert spec.prompt_bytes.index(FILE_BYTE) < spec.prompt_bytes.index(DIFF_OLD_BYTE)
+    assert spec.prompt_bytes.index(DIFF_OLD_BYTE) < spec.prompt_bytes.index(DIAG_BYTE)
+    assert spec.prompt_bytes[-1] == DIFF_NEW_BYTE
+
+    # Verify zero truncation under seq_len=1024 / max_patches=384 with a 128B patch appended!
+    import numpy as np
+
+    sample = spec.prompt_bytes + b"@L07 s\n-let total = acc;\n+let mut total = acc;\n\x03"
+    assert len(sample) <= 1024
+    arr = np.full((1024,), 0, dtype=np.uint8)
+    arr[: len(sample)] = np.frombuffer(sample, dtype=np.uint8)
+    ents = np.zeros((1024,), dtype=np.float32)
+    ents[: len(sample)] = heuristic_byte_entropies(arr[: len(sample)])
+    b_out, _, m_out, _, _, _, truncated = repack_sequence_from_entropies(
+        arr, ents, max_patches=384, max_patch_len=16, tau=2.6, delta_tau=1.5
+    )
+    assert not truncated, "Turn-2 Case B prompt + patch must NOT truncate at seq_len=1024, max_patches=384"
+    assert int(m_out.sum()) <= 384
+    assert bytes(b_out[: len(sample)].tolist()) == sample
+
+    # Legacy mode (include_case_b_anchor_hint=False) must reproduce Phase 7 header byte-for-byte.
+    legacy = build_turn2_repair_prompt(
+        "src/tally.rs",
+        code,
+        diag,
+        turn1_patch_applied=False,
+        turn1_patch_error="span_not_found(L8)",
+        turn1_patch_text=failed_patch,
+        include_case_b_anchor_hint=False,
+        max_prompt_bytes=DEFAULT_TURN2_MAX_PROMPT_BYTES,
+    )
+    assert legacy.turn2_diag == f"[apply_error: span_not_found(L8)]\n{diag}"
+
+

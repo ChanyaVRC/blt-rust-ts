@@ -117,7 +117,8 @@ def test_turn2_case_b_apply_fail_and_cheat_rejected_preserve_original_code() -> 
     assert spec_apply.case == "apply_fail"
     assert spec_apply.base_code == _BUGGY_RS
     _assert_control_framing(spec_apply.prompt_bytes)
-    assert spec_apply.turn2_diag.startswith("[apply_error: span_not_unique(L2, count=2)]\n")
+    assert spec_apply.turn2_diag.startswith("[apply_error: span_not_unique(L2, count=2)")
+    assert "target_lines:" in spec_apply.turn2_diag
     assert orig_diag in spec_apply.turn2_diag
 
     spec_cheat = build_turn2_repair_prompt(
@@ -158,7 +159,8 @@ def test_turn2_zero_truncation_fits_oversized_diag_and_utf8_cleanly() -> None:
     )
     assert len(spec.prompt_bytes) <= 512
     _assert_control_framing(spec.prompt_bytes)
-    assert spec.turn2_diag.startswith("[apply_error: noop_span(L2)]\n")
+    assert spec.turn2_diag.startswith("[apply_error: noop_span(L2)")
+    assert "target_lines:" in spec.turn2_diag
     # Must remain valid UTF-8 with no replacement chars.
     diag_bytes = spec.turn2_diag.encode("utf-8")
     assert diag_bytes.decode("utf-8", errors="strict") == spec.turn2_diag

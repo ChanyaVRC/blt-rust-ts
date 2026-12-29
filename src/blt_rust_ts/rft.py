@@ -627,6 +627,9 @@ class Turn2CollectConfig:
     exec_timeout: float = DEFAULT_EXEC_TIMEOUT
     reward_profile: RewardProfile = "strict_pass"
     include_greedy: bool = True
+    include_case_b_anchor_hint: bool = True
+    allow_unique_offset: bool = False
+    k_ts: int | None = None
     seed: int = 742
 
 
@@ -689,7 +692,9 @@ def build_turn2_training_tasks_from_failures(
     failing_tasks: Sequence[RepairTask],
     turn1_compile_vers: Sequence[RepairVerification],
     *,
+    turn1_patch_texts: Sequence[str] | None = None,
     turn2_verifications_per_task: Sequence[Sequence[RepairVerification]] | None = None,
+    include_case_b_anchor_hint: bool = True,
     min_diff_threshold: float = 0.85,
     max_prompt_bytes: int = DEFAULT_TURN2_MAX_PROMPT_BYTES,
     max_sample_bytes: int = 1020,
@@ -725,6 +730,7 @@ def build_turn2_training_tasks_from_failures(
     for idx, (task, v1c) in enumerate(zip(failing_tasks, turn1_compile_vers)):
         if v1c.compile_ok and v1c.patch_applied and not v1c.is_cheat:
             continue
+        t1_patch = turn1_patch_texts[idx] if turn1_patch_texts is not None else ""
         spec = build_turn2_repair_prompt(
             task.file_path,
             task.buggy_code,
@@ -732,9 +738,11 @@ def build_turn2_training_tasks_from_failures(
             turn1_patch_applied=v1c.patch_applied,
             turn1_patched_code=v1c.patched_code,
             turn1_patch_error=v1c.patch_error,
+            turn1_patch_text=t1_patch,
             turn1_is_cheat=v1c.is_cheat,
             turn1_cheat_reasons=v1c.cheat_reasons,
             turn1_compile_diag=v1c.normalized_diag,
+            include_case_b_anchor_hint=include_case_b_anchor_hint,
             max_prompt_bytes=max_prompt_bytes,
         )
         specs_out.append(spec)

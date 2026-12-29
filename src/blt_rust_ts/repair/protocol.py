@@ -252,6 +252,122 @@ def fit_diag_to_budget(header: str, diag_body: str, max_diag_bytes: int | None) 
     return hdr + clipped
 
 
+def _parse_first_line_no_from_error(patch_error: str) -> int | None:
+    """Extract first 1-based line number from `(L8)` or `-L8` inside `patch_error`."""
+    n = len(patch_error)
+    for idx, ch in enumerate(patch_error):
+        if ch == "L" and idx > 0 and patch_error[idx - 1] in ("(", "-", " "):
+            end = idx + 1
+            while end < n and patch_error[end].isascii() and patch_error[end].isdigit():
+                end += 1
+            if end > idx + 1:
+                return int(patch_error[idx + 1 : end])
+    return None
+
+
+def _parse_target_and_minus_from_patch(patch_text: str) -> tuple[int | None, str]:
+    """Extract first `@L<n>` line number and first `-<span...>` string from `patch_text`."""
+    target_line: int | None = None
+    minus_span = ""
+    for raw in patch_text.splitlines():
+        trimmed = raw.strip()
+        if target_line is None and trimmed.startswith("@L"):
+            end = 2
+            while end < len(trimmed) and trimmed[end].isascii() and trimmed[end].isdigit():
+                end += 1
+            if end > 2:
+                target_line = int(trimmed[2:end])
+        if not minus_span and raw.startswith("-") and len(raw) > 1:
+            minus_span = raw[1:]
+        if target_line is not None and minus_span:
+            break
+    return target_line, minus_span
+
+
+def extract_case_b_anchor_hint(
+    original_code: str,
+    patch_error: str,
+    patch_text: str = "",
+    *,
+    max_lines: int = 3,
+    max_line_bytes: int = 56,
+    max_hint_bytes: int = 180,
+) -> str:
+    """Extract 1..3 exact real numbered source lines near a Case B `apply_fail` error.
+
+    Deterministic and byte-for-byte identical to Rust `hunk::extract_case_b_anchor_hint`.
+    Never inspects or leaks any hidden test content—uses only `original_code`, `patch_error`,
+    and the failed Turn-1 `patch_text`.
+    """
+    if max_lines <= 0 or max_hint_bytes < 12 or not original_code:
+        return ""
+    orig_lines = original_code.splitlines()
+    num_lines = len(orig_lines)
+    if num_lines == 0:
+        return ""
+    width = max(2, len(str(num_lines)))
+
+    patch_line, minus_span = _parse_target_and_minus_from_patch(patch_text)
+    err_line = _parse_first_line_no_from_error(patch_error)
+    target_line = err_line if err_line is not None else patch_line
+
+    # Search for closest real line containing the `-` span text.
+    best_ln: int | None = None
+    if minus_span:
+        matches = [ln for ln, txt in enumerate(orig_lines, start=1) if minus_span in txt]
+        if not matches:
+            trimmed_span = minus_span.strip()
+            if trimmed_span != minus_span and len(trimmed_span) >= 3:
+                matches = [ln for ln, txt in enumerate(orig_lines, start=1) if trimmed_span in txt]
+        if matches:
+            if target_line is not None:
+                best_ln = min(matches, key=lambda ln: (abs(ln - target_line), ln))
+            else:
+                best_ln = matches[0]
+
+    picked: list[int] = []
+    if best_ln is not None:
+        picked.append(best_ln)
+        if target_line is not None and 1 <= target_line <= num_lines and target_line != best_ln:
+            picked.append(target_line)
+        if len(picked) < max_lines and best_ln > 1 and (best_ln - 1) not in picked:
+            picked.append(best_ln - 1)
+        if len(picked) < max_lines and best_ln < num_lines and (best_ln + 1) not in picked:
+            picked.append(best_ln + 1)
+        picked.sort()
+    elif target_line is not None:
+        center = min(max(target_line, 1), num_lines)
+        for cand in (center - 1, center, center + 1):
+            if 1 <= cand <= num_lines and len(picked) < max_lines:
+                picked.append(cand)
+    else:
+        return ""
+
+    entries: list[str] = []
+    for ln in picked[:max_lines]:
+        raw_txt = orig_lines[ln - 1].replace("\t", " ").strip()
+        if len(raw_txt.encode("utf-8")) > max_line_bytes:
+            if max_line_bytes >= 4:
+                raw_txt = _truncate_utf8_bytes(raw_txt, max_line_bytes - 3) + "..."
+            else:
+                raw_txt = _truncate_utf8_bytes(raw_txt, max_line_bytes)
+        entries.append(f"L{ln:0{width}d}: {raw_txt}")
+
+    kept: list[str] = []
+    for entry in entries:
+        candidate = " | ".join([*kept, entry])
+        if len(candidate.encode("utf-8")) <= max_hint_bytes:
+            kept.append(entry)
+        else:
+            break
+
+    if kept:
+        return " | ".join(kept)
+    if entries:
+        return _truncate_utf8_bytes(entries[0], max_hint_bytes - 3) + "..."
+    return ""
+
+
 def build_turn2_repair_prompt(
     file_path: str,
     original_code: str,
@@ -260,9 +376,11 @@ def build_turn2_repair_prompt(
     turn1_patch_applied: bool,
     turn1_patched_code: str = "",
     turn1_patch_error: str = "",
+    turn1_patch_text: str = "",
     turn1_is_cheat: bool = False,
     turn1_cheat_reasons: Sequence[str] = (),
     turn1_compile_diag: str = "",
+    include_case_b_anchor_hint: bool = True,
     max_prompt_bytes: int | None = DEFAULT_TURN2_MAX_PROMPT_BYTES,
     add_bos: bool = True,
 ) -> Turn2PromptSpec:
@@ -275,10 +393,17 @@ def build_turn2_repair_prompt(
         to Case B on `original_code` with `[apply_error: code_v1_too_long]` so control framing
         (`<|file|>`, `<|diff_old|>`, `<|diag|>`, `<|diff_new|>`) is never truncated.
     Case B (`apply_fail` / `cheat_rejected`): Turn 1 failed patch application or was rejected
-        by anti-cheat. Presents numbered `original_code` with concise `[apply_error: ...]` or
-        `[cheat_rejected: ...]` + the original compiler diagnostic.
+        by anti-cheat. Presents numbered `original_code` with concise `[apply_error: ...]`
+        (plus localized `target_lines` real-line anchors when `include_case_b_anchor_hint=True`)
+        or `[cheat_rejected: ...]` + the original compiler diagnostic.
     """
     fell_back = False
+
+    def _fixed_overhead(code: str) -> int:
+        # <bos>? + <file> + path + \n + <diff_old> + numbered(code) + <diag> + <diff_new>
+        base_ctrl = (1 if add_bos else 0) + 5
+        numbered = format_numbered_source(code)
+        return base_ctrl + len(file_path.encode("utf-8")) + len(numbered.encode("utf-8"))
 
     if turn1_is_cheat:
         case: Turn2Case = "cheat_rejected"
@@ -289,7 +414,29 @@ def build_turn2_repair_prompt(
     elif not turn1_patch_applied:
         case = "apply_fail"
         err_txt = turn1_patch_error.strip() or "patch_apply_failed"
-        header = f"[apply_error: {err_txt}]"
+        base_header = f"[apply_error: {err_txt}]"
+        header = base_header
+        if include_case_b_anchor_hint:
+            if max_prompt_bytes is None:
+                hint_budget = 220
+            else:
+                diag_budget = max(0, int(max_prompt_bytes) - _fixed_overhead(original_code))
+                orig_lines = original_diag.strip("\r\n").splitlines()
+                first_diag_len = len(orig_lines[0].encode("utf-8")) + 1 if orig_lines else 0
+                min_diag_reserve = min(first_diag_len, 96)
+                hint_budget = min(
+                    180,
+                    diag_budget - (len(base_header.encode("utf-8")) + 1) - 16 - min_diag_reserve,
+                )
+            if hint_budget >= 16:
+                hint = extract_case_b_anchor_hint(
+                    original_code,
+                    err_txt,
+                    turn1_patch_text,
+                    max_hint_bytes=hint_budget,
+                )
+                if hint:
+                    header = f"[apply_error: {err_txt}; target_lines: {hint}]"
         base_code = original_code
         raw_diag = original_diag
     else:
@@ -299,12 +446,6 @@ def build_turn2_repair_prompt(
         header = "[turn2: compile_fail]"
         base_code = turn1_patched_code
         raw_diag = turn1_compile_diag if turn1_compile_diag.strip() else original_diag
-
-    def _fixed_overhead(code: str) -> int:
-        # <bos>? + <file> + path + \n + <diff_old> + numbered(code) + <diag> + <diff_new>
-        base_ctrl = (1 if add_bos else 0) + 5
-        numbered = format_numbered_source(code)
-        return base_ctrl + len(file_path.encode("utf-8")) + len(numbered.encode("utf-8"))
 
     if max_prompt_bytes is not None:
         overhead = _fixed_overhead(base_code)

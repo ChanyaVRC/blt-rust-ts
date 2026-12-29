@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::anticheat::{compute_minimal_diff_score, detect_cheats, extract_required_declarations};
 use crate::hunk::{
-    DEFAULT_TURN2_MAX_PROMPT_BYTES, apply_hunk_patch, build_turn2_repair_prompt,
+    DEFAULT_TURN2_MAX_PROMPT_BYTES, apply_hunk_patch, build_turn2_repair_prompt_with_hint,
     extract_repair_completion, format_repair_prompt, format_unified_diff,
 };
 
@@ -1144,16 +1144,18 @@ pub fn run_repair_targets(
 
             // Prepare Turn t+1 `<|diag|>` diagnostic feedback prompt strictly from real compiler/apply result.
             if let Some(seed_fail) = select_feedback_seed(&turn_results) {
-                let next_spec = build_turn2_repair_prompt(
+                let next_spec = build_turn2_repair_prompt_with_hint(
                     logical_path,
                     &item.original_code,
                     &item.initial_diag,
                     seed_fail.patch_applied,
                     &seed_fail.patched_code,
                     &seed_fail.patch_error,
+                    &seed_fail.patch_text,
                     seed_fail.is_cheat,
                     &seed_fail.cheat_reasons,
                     &seed_fail.normalized_diag,
+                    true,
                     None,
                 )?;
                 cur_base_code = next_spec.base_code;
@@ -1473,16 +1475,18 @@ pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJso
             if turn == 1 {
                 turn2_triggered += 1;
             }
-            let next_spec = build_turn2_repair_prompt(
+            let next_spec = build_turn2_repair_prompt_with_hint(
                 &task.file_path,
                 &task.buggy_code,
                 &task.compiler_diag,
                 ver.patch_applied,
                 &ver.patched_code,
                 &ver.patch_error,
+                &ver.patch_text,
                 ver.is_cheat,
                 &ver.cheat_reasons,
                 &ver.normalized_diag,
+                true,
                 Some(DEFAULT_TURN2_MAX_PROMPT_BYTES),
             )?;
             if turn == 1 {

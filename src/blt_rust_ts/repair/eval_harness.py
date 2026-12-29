@@ -428,6 +428,7 @@ def evaluate_repair_tasks_two_turn(
     seed: int = 42,
     verify_workers: int = 8,
     exec_timeout: float = DEFAULT_EXEC_TIMEOUT,
+    include_case_b_anchor_hint: bool = True,
     allow_unique_offset: bool = False,
     max_line_offset: int = 3,
     run_tests: bool = True,
@@ -523,9 +524,11 @@ def evaluate_repair_tasks_two_turn(
             turn1_patch_applied=v1c.patch_applied,
             turn1_patched_code=v1c.patched_code,
             turn1_patch_error=v1c.patch_error,
+            turn1_patch_text=t1_greedy_cands[i],
             turn1_is_cheat=v1c.is_cheat,
             turn1_cheat_reasons=v1c.cheat_reasons,
             turn1_compile_diag=v1c.normalized_diag,
+            include_case_b_anchor_hint=include_case_b_anchor_hint,
             max_prompt_bytes=max_prompt_bytes,
         )
         retry_indices.append(i)
@@ -736,6 +739,7 @@ def evaluate_repair_tasks_two_turn(
         "turn1_test_fail_not_retried": t1_test_fail_not_retried,
         "turn1_cheat_count": sum(1 for v in t1_final_greedy if v.is_cheat),
         "turn2_cheat_count": t2_cheat_count,
+        "include_case_b_anchor_hint": bool(include_case_b_anchor_hint),
         "allow_unique_offset": bool(allow_unique_offset),
         "turn1_unique_offset_tasks": sum(1 for v in t1_final_greedy if v.unique_offset_resolutions > 0),
         "turn2_unique_offset_tasks": sum(1 for v in t2_vers_by_idx.values() if v.unique_offset_resolutions > 0),

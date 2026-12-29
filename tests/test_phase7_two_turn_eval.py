@@ -195,7 +195,8 @@ def test_two_turn_eval_recovers_case_a_compile_fail_and_case_b_apply_fail() -> N
     assert "SECRET_HIDDEN_ASSERT_42" not in p2_a
 
     assert "02|     let acc = 0;" in p2_b
-    assert "[apply_error: noop_span(L2)]" in p2_b
+    assert "[apply_error: noop_span(L2); target_lines:" in p2_b
+    assert "L02: let acc = 0;" in p2_b
     assert "SECRET_HIDDEN_ASSERT_42" not in p2_b
 
     assert rep["turn1_overall"]["pass_at_1"] == 0.0
