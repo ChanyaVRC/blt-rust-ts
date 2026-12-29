@@ -264,24 +264,51 @@ fn jax_fp32_equivalence_prefill_kv_cache_and_greedy_generation() {
     );
 }
 
+#[derive(Debug, Deserialize)]
+struct Bf16GoldenFixture {
+    prompt_bytes: Vec<u8>,
+    tau: f64,
+    delta_tau: f64,
+    ent_logits_last: Vec<f32>,
+    prompt_patch_ids: Vec<usize>,
+    blt_prefill_logits_last: Vec<f32>,
+}
+
 #[test]
 fn bf16_bltw_incremental_kv_matches_prefill() {
     let dir = golden_dir();
     let ent_path = dir.join("tiny_entropy_bf16.bltw");
     let blt_path = dir.join("tiny_blt_loom_bf16.bltw");
-    let golden_path = dir.join("golden_fp32.json");
+    let golden_path = dir.join("golden_bf16.json");
     assert!(
         ent_path.is_file() && blt_path.is_file() && golden_path.is_file(),
         "bf16 golden fixtures missing in {}",
         dir.display()
     );
-    let golden: GoldenFixture =
+    let golden: Bf16GoldenFixture =
         serde_json::from_str(&std::fs::read_to_string(&golden_path).unwrap()).unwrap();
     let ent_model = ByteEntropyModel::load_bltw(&ent_path, tiny_entropy_cfg()).unwrap();
     let blt_model =
         BltModel::load_bltw(&blt_path, tiny_blt_cfg(golden.tau, golden.delta_tau)).unwrap();
 
+    let mut ent_kv = blt_infer::EntropyKvCache::new(&ent_model.cfg, golden.prompt_bytes.len());
+    let _ = ent_model.prefill(&golden.prompt_bytes, &mut ent_kv);
+    let ent_diff = max_abs_diff(&ent_kv.last_logits, &golden.ent_logits_last);
+
     let mut inc_session = blt_model.prefill(&golden.prompt_bytes, Some(&ent_model), 24);
+    let blt_diff = max_abs_diff(&inc_session.last_logits, &golden.blt_prefill_logits_last);
+    assert!(
+        ent_diff < 5e-2,
+        "bf16 ByteEntropyModel vs JAX bf16 max_abs_diff={ent_diff}"
+    );
+    assert!(
+        blt_diff < 1e-2,
+        "bf16 BLTModel vs JAX bf16 max_abs_diff={blt_diff}"
+    );
+    assert_eq!(
+        inc_session.patcher.patch_ids, golden.prompt_patch_ids,
+        "bf16 patch_ids mismatch"
+    );
     let gen_res = blt_model.generate(
         &golden.prompt_bytes,
         Some(&ent_model),

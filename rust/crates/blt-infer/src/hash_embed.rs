@@ -3,7 +3,7 @@
 use blt_bytes::VOCAB_SIZE;
 
 use crate::bltw::{BltwError, BltwFile};
-use crate::ops::{EmbeddingTable, WeightMatrix, gemm, gemv};
+use crate::ops::{EmbeddingTable, WeightMatrix, gemm, gemv, maybe_round_bf16, round_bf16};
 
 /// Distinct odd 32-bit FNV/polynomial multipliers matching `model/hash_embed.py::_NGRAM_PRIMES`.
 const NGRAM_PRIMES: [u32; 8] = [
@@ -70,6 +70,7 @@ pub fn compute_ngram_hash_at(
 #[derive(Debug, Clone)]
 pub struct ByteHashEmbedding {
     pub cfg: HashEmbedConfig,
+    pub bf16_act: bool,
     pub byte_embed: EmbeddingTable,
     pub hash_tables: Vec<EmbeddingTable>,
     pub hash_proj: WeightMatrix,
@@ -88,10 +89,12 @@ impl ByteHashEmbedding {
             hash_tables.push(archive.read_embedding(&key, cfg.num_buckets, cfg.hash_dim)?);
         }
         let total_hash_dim = cfg.ngram_sizes.len() * cfg.hash_dim;
+        let bf16_act = archive.storage_mode() == "bf16";
         let hash_proj =
             archive.read_linear("hash_embed.hash_proj.kernel", total_hash_dim, cfg.d_local)?;
         Ok(Self {
             cfg,
+            bf16_act,
             byte_embed,
             hash_tables,
             hash_proj,
@@ -126,8 +129,10 @@ impl ByteHashEmbedding {
         }
         let mut proj = vec![0.0f32; seq_len * d_local];
         gemm(&concat, seq_len, &self.hash_proj, &mut proj);
+        maybe_round_bf16(&mut proj, self.bf16_act);
         for (dst, &p) in out.iter_mut().zip(&proj) {
-            *dst += p;
+            let sum = *dst + p;
+            *dst = if self.bf16_act { round_bf16(sum) } else { sum };
         }
         out
     }
@@ -154,8 +159,10 @@ impl ByteHashEmbedding {
                 .lookup_into(bucket, &mut concat_scratch[col_start..col_start + hash_dim]);
         }
         gemv(concat_scratch, &self.hash_proj, proj_scratch);
+        maybe_round_bf16(proj_scratch, self.bf16_act);
         for (dst, &p) in out.iter_mut().zip(proj_scratch.iter()) {
-            *dst += p;
+            let sum = *dst + p;
+            *dst = if self.bf16_act { round_bf16(sum) } else { sum };
         }
     }
 }

@@ -61,6 +61,7 @@ name = "blt-cli"
 version = "0.1.0"
 dependencies = [
  "blt-bytes",
+ "blt-infer",
  "blt-packer",
  "blt-verifier",
  "clap",

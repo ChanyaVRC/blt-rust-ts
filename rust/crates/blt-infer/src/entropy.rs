@@ -5,7 +5,9 @@ use std::path::Path;
 use blt_bytes::{PAD_BYTE, VOCAB_SIZE, is_control_byte};
 
 use crate::bltw::{BltwError, BltwFile};
-use crate::ops::{EmbeddingTable, RopeFreqs, WeightMatrix, gemv, nll_at_target, rms_norm};
+use crate::ops::{
+    EmbeddingTable, RopeFreqs, WeightMatrix, gemv, maybe_round_bf16, nll_at_target, rms_norm,
+};
 use crate::transformer::{CausalBlock, LayerKvCache, StepScratch};
 
 /// Configuration for `ByteEntropyModel` (defaults match `configs/entropy_30m.yaml`).
@@ -65,6 +67,7 @@ impl Default for PatcherConfig {
 #[derive(Debug, Clone)]
 pub struct ByteEntropyModel {
     pub cfg: EntropyModelConfig,
+    pub bf16_act: bool,
     pub embed: EmbeddingTable,
     pub layers: Vec<CausalBlock>,
     pub norm_scale: Vec<f32>,
@@ -117,6 +120,7 @@ impl ByteEntropyModel {
     ) -> Result<Self, BltwError> {
         assert_eq!(cfg.d_model % cfg.num_heads, 0);
         let head_dim = cfg.d_model / cfg.num_heads;
+        let bf16_act = archive.storage_mode() == "bf16";
         let embed = archive.read_embedding("embed.embedding", cfg.vocab_size, cfg.d_model)?;
         let layers = CausalBlock::load_stacked(
             archive,
@@ -134,6 +138,7 @@ impl ByteEntropyModel {
         let rope = RopeFreqs::new(head_dim, cfg.rope_base, false, 1.0);
         Ok(Self {
             cfg,
+            bf16_act,
             embed,
             layers,
             norm_scale,
@@ -179,7 +184,9 @@ impl ByteEntropyModel {
                 self.cfg.norm_eps,
                 &mut normed,
             );
+            maybe_round_bf16(&mut normed, self.bf16_act);
             gemv(&normed, &self.lm_head, &mut logits);
+            maybe_round_bf16(&mut logits, self.bf16_act);
             if t + 1 < seq_len {
                 if bytes[t] != PAD_BYTE && bytes[t + 1] != PAD_BYTE {
                     entropies[t + 1] = nll_at_target(&logits, usize::from(bytes[t + 1]));
@@ -215,7 +222,9 @@ impl ByteEntropyModel {
                 self.cfg.norm_eps,
                 &mut normed,
             );
+            maybe_round_bf16(&mut normed, self.bf16_act);
             gemv(&normed, &self.lm_head, &mut all_logits[t * v..(t + 1) * v]);
+            maybe_round_bf16(&mut all_logits[t * v..(t + 1) * v], self.bf16_act);
         }
         all_logits
     }
@@ -241,7 +250,9 @@ impl ByteEntropyModel {
             self.cfg.norm_eps,
             &mut cache.norm_buf,
         );
+        maybe_round_bf16(&mut cache.norm_buf, self.bf16_act);
         gemv(&cache.norm_buf, &self.lm_head, &mut cache.last_logits);
+        maybe_round_bf16(&mut cache.last_logits, self.bf16_act);
         cache.pos += 1;
         cache.last_entropy = entropy;
         entropy
@@ -421,6 +432,7 @@ mod tests {
                 window_size: cfg.window_size,
                 norm_eps: cfg.norm_eps,
                 scale,
+                bf16_act: false,
                 ln1: vec![1.0; d],
                 q_proj: make_mat(d, d, l * 7 + 1),
                 k_proj: make_mat(d, d, l * 7 + 2),
@@ -435,6 +447,7 @@ mod tests {
 
         ByteEntropyModel {
             rope: RopeFreqs::new(head_dim, cfg.rope_base, false, 1.0),
+            bf16_act: false,
             embed,
             layers,
             norm_scale: vec![1.0; d],

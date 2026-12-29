@@ -4,7 +4,8 @@ use rayon::prelude::*;
 
 use crate::bltw::{BltwError, BltwFile};
 use crate::ops::{
-    RopeFreqs, WeightMatrix, dot_f32_slice, gemm, gemv, rms_norm, softmax_inplace, swiglu_inplace,
+    RopeFreqs, WeightMatrix, add_residual, dot_f32_slice, gemm, gemv, maybe_round_bf16, rms_norm,
+    round_bf16, softmax_inplace, swiglu_inplace,
 };
 
 /// KV cache for a single causal self-attention layer (`[seq_len, num_heads, head_dim]`).
@@ -93,6 +94,7 @@ pub struct CausalBlock {
     pub window_size: usize,
     pub norm_eps: f32,
     pub scale: f32,
+    pub bf16_act: bool,
     pub ln1: Vec<f32>,
     pub q_proj: WeightMatrix,
     pub k_proj: WeightMatrix,
@@ -124,6 +126,7 @@ impl CausalBlock {
         assert_eq!(d_model % num_heads, 0);
         let head_dim = d_model / num_heads;
         let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let bf16_act = archive.storage_mode() == "bf16";
 
         let k = |suffix: &str| format!("{prefix}scan_layers.{suffix}");
         let mut ln1s = archive.read_stacked_f32(&k("ln1.scale"), num_layers, &[d_model])?;
@@ -161,6 +164,7 @@ impl CausalBlock {
                 window_size,
                 norm_eps,
                 scale,
+                bf16_act,
                 ln1: ln1s.remove(0),
                 q_proj: qs.remove(0),
                 k_proj: ks.remove(0),
@@ -187,14 +191,25 @@ impl CausalBlock {
         let d = self.d_model;
         let nh = self.num_heads;
         let hd = self.head_dim;
+        let bf16 = self.bf16_act;
 
         rms_norm(x, &self.ln1, self.norm_eps, &mut sc.h);
+        maybe_round_bf16(&mut sc.h, bf16);
         gemv(&sc.h, &self.q_proj, &mut sc.q);
         gemv(&sc.h, &self.k_proj, &mut sc.k);
         gemv(&sc.h, &self.v_proj, &mut sc.v);
+        maybe_round_bf16(&mut sc.q, bf16);
+        maybe_round_bf16(&mut sc.k, bf16);
+        maybe_round_bf16(&mut sc.v, bf16);
 
         rope.apply_heads_inplace(&mut sc.q, nh, pos);
         rope.apply_heads_inplace(&mut sc.k, nh, pos);
+        maybe_round_bf16(&mut sc.q, bf16);
+        maybe_round_bf16(&mut sc.k, bf16);
+        for v in &mut sc.q {
+            *v *= self.scale;
+        }
+        maybe_round_bf16(&mut sc.q, bf16);
         kv.push(&sc.k, &sc.v);
 
         let cur_pos = kv.len - 1;
@@ -211,9 +226,10 @@ impl CausalBlock {
             let q_h = &sc.q[h_off..h_off + hd];
             for (idx, s) in (win_start..=cur_pos).enumerate() {
                 let k_h = &kv.k[s * d + h_off..s * d + h_off + hd];
-                sc.scores[idx] = dot_f32_slice(q_h, k_h) * self.scale;
+                sc.scores[idx] = dot_f32_slice(q_h, k_h);
             }
             softmax_inplace(&mut sc.scores[..win_len]);
+            maybe_round_bf16(&mut sc.scores[..win_len], bf16);
 
             let out_h = &mut sc.attn[h_off..h_off + hd];
             out_h.fill(0.0);
@@ -225,19 +241,26 @@ impl CausalBlock {
                 }
             }
         }
+        maybe_round_bf16(&mut sc.attn, bf16);
 
         gemv(&sc.attn, &self.o_proj, &mut sc.proj);
         for (xi, &pi) in x.iter_mut().zip(&sc.proj) {
-            *xi += pi;
+            let sum = *xi + if bf16 { round_bf16(pi) } else { pi };
+            *xi = if bf16 { round_bf16(sum) } else { sum };
         }
 
         rms_norm(x, &self.ln2, self.norm_eps, &mut sc.h);
+        maybe_round_bf16(&mut sc.h, bf16);
         gemv(&sc.h, &self.gate_proj, &mut sc.gate);
         gemv(&sc.h, &self.up_proj, &mut sc.up);
+        maybe_round_bf16(&mut sc.gate, bf16);
+        maybe_round_bf16(&mut sc.up, bf16);
         swiglu_inplace(&mut sc.gate, &sc.up, 0.0, 0.0);
+        maybe_round_bf16(&mut sc.gate, bf16);
         gemv(&sc.gate, &self.down_proj, &mut sc.proj);
         for (xi, &pi) in x.iter_mut().zip(&sc.proj) {
-            *xi += pi;
+            let sum = *xi + if bf16 { round_bf16(pi) } else { pi };
+            *xi = if bf16 { round_bf16(sum) } else { sum };
         }
     }
 
@@ -256,16 +279,17 @@ impl CausalBlock {
         let d_model = self.d_model;
         let num_heads = self.num_heads;
         let head_dim = self.head_dim;
+        let bf16 = self.bf16_act;
 
         let mut h_buf = vec![0.0f32; seq_len * d_model];
-        for t in 0..seq_len {
-            rms_norm(
-                &hidden[t * d_model..(t + 1) * d_model],
-                &self.ln1,
-                self.norm_eps,
-                &mut h_buf[t * d_model..(t + 1) * d_model],
-            );
-        }
+        let norm_rows = |src: &[f32], weight: &[f32], dst: &mut [f32]| {
+            for t in 0..seq_len {
+                let r = t * d_model..(t + 1) * d_model;
+                rms_norm(&src[r.clone()], weight, self.norm_eps, &mut dst[r]);
+            }
+            maybe_round_bf16(dst, bf16);
+        };
+        norm_rows(hidden, &self.ln1, &mut h_buf);
 
         let mut q_buf = vec![0.0f32; seq_len * d_model];
         let mut k_buf = vec![0.0f32; seq_len * d_model];
@@ -273,19 +297,27 @@ impl CausalBlock {
         gemm(&h_buf, seq_len, &self.q_proj, &mut q_buf);
         gemm(&h_buf, seq_len, &self.k_proj, &mut k_buf);
         gemm(&h_buf, seq_len, &self.v_proj, &mut v_buf);
+        maybe_round_bf16(&mut q_buf, bf16);
+        maybe_round_bf16(&mut k_buf, bf16);
+        maybe_round_bf16(&mut v_buf, bf16);
 
         for t in 0..seq_len {
             let pos = start_pos + t;
             rope.apply_heads_inplace(&mut q_buf[t * d_model..(t + 1) * d_model], num_heads, pos);
             rope.apply_heads_inplace(&mut k_buf[t * d_model..(t + 1) * d_model], num_heads, pos);
         }
+        maybe_round_bf16(&mut q_buf, bf16);
+        maybe_round_bf16(&mut k_buf, bf16);
+        for v in &mut q_buf {
+            *v *= self.scale;
+        }
+        maybe_round_bf16(&mut q_buf, bf16);
 
         let kv_base = kv.len;
         kv.extend_batch(&k_buf, &v_buf, seq_len);
 
         let mut attn = vec![0.0f32; seq_len * d_model];
         let win = self.window_size;
-        let scale = self.scale;
         let k_all = &kv.k;
         let v_all = &kv.v;
 
@@ -304,9 +336,10 @@ impl CausalBlock {
                 let q_h = &q_row[h_off..h_off + head_dim];
                 for (idx, src) in (win_start..=cur_pos).enumerate() {
                     let k_h = &k_all[src * d_model + h_off..src * d_model + h_off + head_dim];
-                    scores[idx] = dot_f32_slice(q_h, k_h) * scale;
+                    scores[idx] = dot_f32_slice(q_h, k_h);
                 }
                 softmax_inplace(&mut scores);
+                maybe_round_bf16(&mut scores, bf16);
                 let out_h = &mut out_row[h_off..h_off + head_dim];
                 out_h.fill(0.0);
                 for (idx, src) in (win_start..=cur_pos).enumerate() {
@@ -317,6 +350,7 @@ impl CausalBlock {
                     }
                 }
             }
+            maybe_round_bf16(out_row, bf16);
         };
 
         if seq_len >= 16 {
@@ -331,27 +365,19 @@ impl CausalBlock {
 
         let mut proj = vec![0.0f32; seq_len * d_model];
         gemm(&attn, seq_len, &self.o_proj, &mut proj);
-        for (xi, &pi) in hidden.iter_mut().zip(&proj) {
-            *xi += pi;
-        }
+        add_residual(hidden, &proj, bf16);
 
-        for t in 0..seq_len {
-            rms_norm(
-                &hidden[t * d_model..(t + 1) * d_model],
-                &self.ln2,
-                self.norm_eps,
-                &mut h_buf[t * d_model..(t + 1) * d_model],
-            );
-        }
+        norm_rows(hidden, &self.ln2, &mut h_buf);
 
         let mut gate = vec![0.0f32; seq_len * self.mlp_dim];
         let mut up = vec![0.0f32; seq_len * self.mlp_dim];
         gemm(&h_buf, seq_len, &self.gate_proj, &mut gate);
         gemm(&h_buf, seq_len, &self.up_proj, &mut up);
+        maybe_round_bf16(&mut gate, bf16);
+        maybe_round_bf16(&mut up, bf16);
         swiglu_inplace(&mut gate, &up, 0.0, 0.0);
+        maybe_round_bf16(&mut gate, bf16);
         gemm(&gate, seq_len, &self.down_proj, &mut proj);
-        for (xi, &pi) in hidden.iter_mut().zip(&proj) {
-            *xi += pi;
-        }
+        add_residual(hidden, &proj, bf16);
     }
 }

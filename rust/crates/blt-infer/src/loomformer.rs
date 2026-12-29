@@ -4,8 +4,8 @@ use rayon::prelude::*;
 
 use crate::bltw::{BltwError, BltwFile};
 use crate::ops::{
-    RopeFreqs, WeightMatrix, dot_f32_slice, gelu_approx, gemm, gemm_bias, gemv, gemv_bias,
-    rms_norm, rms_norm_unit, rms_norm_unit_inplace, sigmoid, softmax_inplace, swiglu_inplace,
+    RopeFreqs, WeightMatrix, dot_f32_slice, gelu_approx, gemm, gemv, maybe_round_bf16, rms_norm,
+    rms_norm_unit, rms_norm_unit_inplace, round_bf16, sigmoid, softmax_inplace, swiglu_inplace,
 };
 use crate::transformer::LayerKvCache;
 
@@ -171,6 +171,7 @@ struct LoomLayer {
 #[derive(Debug, Clone)]
 pub struct LoomFormerTrunk {
     pub cfg: GlobalTrunkConfig,
+    pub bf16_act: bool,
     embed_write: LoomEmbedWrite,
     layers: Vec<LoomLayer>,
     final_norm: Vec<f32>,
@@ -548,9 +549,11 @@ impl LoomFormerTrunk {
         let attn_scale = cfg.attn_scale();
         let write_eps = cfg.write_eps();
         let static_gate_mult = 1.1f32 / cfg.loom.static_read_gate_init;
+        let bf16_act = archive.storage_mode() == "bf16";
 
         Ok(Self {
             cfg,
+            bf16_act,
             embed_write,
             layers,
             final_norm,
@@ -581,10 +584,24 @@ impl LoomFormerTrunk {
         let dk = self.cfg.loom.d_k;
         let key_scale = self.cfg.loom.read_key_scale;
         let key_eps = self.cfg.loom.read_key_eps;
+        let bf16 = self.bf16_act;
 
-        gemv_bias(xr, &read.w_r2, &read.b_r2, qm_raw);
-        gemv_bias(x, &read.w_rg, &read.b_rg, dyn_logits);
-        gemv_bias(x, &read.w_rg_bar, &read.b_rg_bar, stat_logits);
+        gemv(xr, &read.w_r2, qm_raw);
+        maybe_round_bf16(qm_raw, bf16);
+        for (dst, &b) in qm_raw.iter_mut().zip(&read.b_r2) {
+            let sum = *dst + if bf16 { round_bf16(b) } else { b };
+            *dst = if bf16 { round_bf16(sum) } else { sum };
+        }
+        gemv(x, &read.w_rg, dyn_logits);
+        maybe_round_bf16(dyn_logits, bf16);
+        for (dst, &b) in dyn_logits.iter_mut().zip(&read.b_rg) {
+            *dst += b;
+        }
+        gemv(x, &read.w_rg_bar, stat_logits);
+        maybe_round_bf16(stat_logits, bf16);
+        for (dst, &b) in stat_logits.iter_mut().zip(&read.b_rg_bar) {
+            *dst += b;
+        }
 
         for h in 0..nh {
             let g = sigmoid(dyn_logits[h]);
@@ -595,8 +612,10 @@ impl LoomFormerTrunk {
                 key_eps,
                 &mut qm_buf[base..base + dk],
             );
+            maybe_round_bf16(&mut qm_buf[base..base + dk], bf16);
             for k in 0..dk {
-                qm_buf[base + k] = key_scale * g * qm_buf[base + k] + read.q_bar[base + k] * g_bar;
+                let qv = key_scale * g * qm_buf[base + k] + read.q_bar[base + k] * g_bar;
+                qm_buf[base + k] = if bf16 { round_bf16(qv) } else { qv };
             }
             let out_h = &mut out[h * hd..(h + 1) * hd];
             out_h.fill(0.0);
@@ -609,6 +628,9 @@ impl LoomFormerTrunk {
             }
             for v in out_h.iter_mut() {
                 *v *= scale;
+                if bf16 {
+                    *v = round_bf16(*v);
+                }
             }
         }
     }
@@ -628,24 +650,40 @@ impl LoomFormerTrunk {
         let nh = self.cfg.num_heads;
         let hd = self.cfg.head_dim();
         let dk = self.cfg.loom.d_k;
+        let bf16 = self.bf16_act;
 
-        gemv_bias(xw, &write.w_w2, &write.b_w2, km_raw);
-        gemv_bias(x, &write.w_wg, &write.b_wg, wg_logits);
+        gemv(xw, &write.w_w2, km_raw);
+        maybe_round_bf16(km_raw, bf16);
+        for (dst, &b) in km_raw.iter_mut().zip(&write.b_w2) {
+            let sum = *dst + if bf16 { round_bf16(b) } else { b };
+            *dst = if bf16 { round_bf16(sum) } else { sum };
+        }
+        gemv(x, &write.w_wg, wg_logits);
+        maybe_round_bf16(wg_logits, bf16);
+        for (dst, &b) in wg_logits.iter_mut().zip(&write.b_wg) {
+            *dst += b;
+        }
 
         dm.fill(0.0);
         for h in 0..nh {
             let base = h * dk;
             rms_norm_unit_inplace(&mut km_raw[base..base + dk], self.write_eps);
+            maybe_round_bf16(&mut km_raw[base..base + dk], bf16);
             let wg = sigmoid(wg_logits[h]);
             let o_h = &o[h * hd..(h + 1) * hd];
             for k in 0..dk {
-                let km = km_raw[base + k] * wg;
+                let km = if bf16 {
+                    round_bf16(km_raw[base + k] * wg)
+                } else {
+                    km_raw[base + k] * wg
+                };
                 let dm_row = &mut dm[k * hd..(k + 1) * hd];
                 for j in 0..hd {
                     dm_row[j] += km * o_h[j];
                 }
             }
         }
+        maybe_round_bf16(dm, bf16);
     }
 
     /// Batched `MRead` over `num_patches` patches (`m_tilde: [T, dk, hd]`, `x: [T, D]`, `xr: [T, dr]`).
@@ -664,19 +702,33 @@ impl LoomFormerTrunk {
         let d_model = self.cfg.d_model;
         let key_scale = self.cfg.loom.read_key_scale;
         let key_eps = self.cfg.loom.read_key_eps;
+        let bf16 = self.bf16_act;
 
         let mut qm_raw = vec![0.0f32; num_patches * nh * dk];
         let mut dyn_logits = vec![0.0f32; num_patches * nh];
         let mut stat_logits = vec![0.0f32; num_patches * nh];
-        gemm_bias(xr, num_patches, &read.w_r2, &read.b_r2, &mut qm_raw);
-        gemm_bias(x, num_patches, &read.w_rg, &read.b_rg, &mut dyn_logits);
-        gemm_bias(
-            x,
-            num_patches,
-            &read.w_rg_bar,
-            &read.b_rg_bar,
-            &mut stat_logits,
-        );
+        gemm(xr, num_patches, &read.w_r2, &mut qm_raw);
+        maybe_round_bf16(&mut qm_raw, bf16);
+        for row in qm_raw.chunks_exact_mut(read.b_r2.len()) {
+            for (dst, &b) in row.iter_mut().zip(&read.b_r2) {
+                let sum = *dst + if bf16 { round_bf16(b) } else { b };
+                *dst = if bf16 { round_bf16(sum) } else { sum };
+            }
+        }
+        gemm(x, num_patches, &read.w_rg, &mut dyn_logits);
+        maybe_round_bf16(&mut dyn_logits, bf16);
+        for row in dyn_logits.chunks_exact_mut(read.b_rg.len()) {
+            for (dst, &b) in row.iter_mut().zip(&read.b_rg) {
+                *dst += b;
+            }
+        }
+        gemm(x, num_patches, &read.w_rg_bar, &mut stat_logits);
+        maybe_round_bf16(&mut stat_logits, bf16);
+        for row in stat_logits.chunks_exact_mut(read.b_rg_bar.len()) {
+            for (dst, &b) in row.iter_mut().zip(&read.b_rg_bar) {
+                *dst += b;
+            }
+        }
 
         let mut out = vec![0.0f32; num_patches * d_model];
         let m_stride = dk * hd;
@@ -691,9 +743,11 @@ impl LoomFormerTrunk {
                 let g_bar = static_mult * sigmoid(stat_logits[t * nh + h]);
                 let raw_off = (t * nh + h) * dk;
                 rms_norm_unit(&qm_raw[raw_off..raw_off + dk], key_eps, &mut qm_h);
+                maybe_round_bf16(&mut qm_h, bf16);
                 let qb_off = h * dk;
                 for k in 0..dk {
-                    qm_h[k] = key_scale * g * qm_h[k] + q_bar[qb_off + k] * g_bar;
+                    let qv = key_scale * g * qm_h[k] + q_bar[qb_off + k] * g_bar;
+                    qm_h[k] = if bf16 { round_bf16(qv) } else { qv };
                 }
                 let out_h = &mut out_t[h * hd..(h + 1) * hd];
                 out_h.fill(0.0);
@@ -706,6 +760,9 @@ impl LoomFormerTrunk {
                 }
                 for v in out_h.iter_mut() {
                     *v *= scale;
+                    if bf16 {
+                        *v = round_bf16(*v);
+                    }
                 }
             }
         };
@@ -736,11 +793,25 @@ impl LoomFormerTrunk {
         let dk = self.cfg.loom.d_k;
         let d_model = self.cfg.d_model;
         let m_stride = dk * hd;
+        let bf16 = self.bf16_act;
 
         let mut km_raw = vec![0.0f32; num_patches * nh * dk];
         let mut wg_logits = vec![0.0f32; num_patches * nh];
-        gemm_bias(xw, num_patches, &write.w_w2, &write.b_w2, &mut km_raw);
-        gemm_bias(x, num_patches, &write.w_wg, &write.b_wg, &mut wg_logits);
+        gemm(xw, num_patches, &write.w_w2, &mut km_raw);
+        maybe_round_bf16(&mut km_raw, bf16);
+        for row in km_raw.chunks_exact_mut(write.b_w2.len()) {
+            for (dst, &b) in row.iter_mut().zip(&write.b_w2) {
+                let sum = *dst + if bf16 { round_bf16(b) } else { b };
+                *dst = if bf16 { round_bf16(sum) } else { sum };
+            }
+        }
+        gemm(x, num_patches, &write.w_wg, &mut wg_logits);
+        maybe_round_bf16(&mut wg_logits, bf16);
+        for row in wg_logits.chunks_exact_mut(write.b_wg.len()) {
+            for (dst, &b) in row.iter_mut().zip(&write.b_wg) {
+                *dst += b;
+            }
+        }
 
         let mut dm = vec![0.0f32; num_patches * m_stride];
         let write_eps = self.write_eps;
@@ -751,16 +822,22 @@ impl LoomFormerTrunk {
             for h in 0..nh {
                 let raw_off = (t * nh + h) * dk;
                 rms_norm_unit(&km_raw[raw_off..raw_off + dk], write_eps, &mut km_h);
+                maybe_round_bf16(&mut km_h, bf16);
                 let wg = sigmoid(wg_logits[t * nh + h]);
                 let o_h = &o_t[h * hd..(h + 1) * hd];
                 for k in 0..dk {
-                    let kv = km_h[k] * wg;
+                    let kv = if bf16 {
+                        round_bf16(km_h[k] * wg)
+                    } else {
+                        km_h[k] * wg
+                    };
                     let row = &mut dm_t[k * hd..(k + 1) * hd];
                     for j in 0..hd {
                         row[j] += kv * o_h[j];
                     }
                 }
             }
+            maybe_round_bf16(dm_t, bf16);
         };
 
         if num_patches >= 16 {
@@ -796,12 +873,15 @@ impl LoomFormerTrunk {
         let qk_stride = nh * qk_dim;
         let m_stride = dk * hd;
         let start_pos = cache.pos;
+        let bf16 = self.bf16_act;
 
         let mut x = patch_latents.to_vec();
+        maybe_round_bf16(&mut x, bf16);
 
         // 1. LoomEmbedWrite: initialize matrix memory M[0..num_patches]
         let mut o_emb = vec![0.0f32; num_patches * d_model];
         gemm(&x, num_patches, &self.embed_write.w_e, &mut o_emb);
+        maybe_round_bf16(&mut o_emb, bf16);
         if let Some(div) = self.cfg.loom.embed_write_divisor {
             let inv = 1.0f32 / div;
             for v in &mut o_emb {
@@ -812,11 +892,14 @@ impl LoomFormerTrunk {
                 rms_norm_unit_inplace(chunk, self.write_eps);
             }
         }
+        maybe_round_bf16(&mut o_emb, bf16);
         let mut xw_emb = vec![0.0f32; num_patches * dr];
         gemm(&x, num_patches, &self.embed_write.w_w1, &mut xw_emb);
+        maybe_round_bf16(&mut xw_emb, bf16);
         for v in &mut xw_emb {
             *v = gelu_approx(*v);
         }
+        maybe_round_bf16(&mut xw_emb, bf16);
         let mut m_mem =
             self.m_write_batch(&self.embed_write.m_write, &o_emb, &x, &xw_emb, num_patches);
 
@@ -835,16 +918,17 @@ impl LoomFormerTrunk {
                     &mut h1[t * d_model..(t + 1) * d_model],
                 );
             }
+            maybe_round_bf16(&mut h1, bf16);
 
             // MShift + m_norm
             let mut sg_logits = vec![0.0f32; num_patches * dk];
-            gemm_bias(
-                &h1,
-                num_patches,
-                &mha.m_shift.w_sg,
-                &mha.m_shift.b_sg,
-                &mut sg_logits,
-            );
+            gemm(&h1, num_patches, &mha.m_shift.w_sg, &mut sg_logits);
+            maybe_round_bf16(&mut sg_logits, bf16);
+            for row in sg_logits.chunks_exact_mut(dk) {
+                for (dst, &b) in row.iter_mut().zip(&mha.m_shift.b_sg) {
+                    *dst += b;
+                }
+            }
             let mut m_tilde = vec![0.0f32; num_patches * m_stride];
             for t in 0..num_patches {
                 let m_cur = &m_mem[t * m_stride..(t + 1) * m_stride];
@@ -860,13 +944,15 @@ impl LoomFormerTrunk {
                         let one_m_z = 1.0 - z;
                         for j in 0..hd {
                             let idx = k * hd + j;
-                            dst[idx] = z * m_prev[idx] + one_m_z * m_cur[idx];
+                            let mixed = z * m_prev[idx] + one_m_z * m_cur[idx];
+                            dst[idx] = if bf16 { round_bf16(mixed) } else { mixed };
                         }
                     }
                 } else {
                     dst.copy_from_slice(m_cur);
                 }
                 rms_norm_unit_inplace(dst, self.cfg.norm_eps);
+                maybe_round_bf16(dst, bf16);
             }
             // Save M_in of the last patch in this batch for the next incremental step!
             let last_m_slice = &m_mem[(num_patches - 1) * m_stride..num_patches * m_stride];
@@ -874,9 +960,11 @@ impl LoomFormerTrunk {
 
             let mut xr = vec![0.0f32; num_patches * dr];
             gemm(&h1, num_patches, &mha.w_r1, &mut xr);
+            maybe_round_bf16(&mut xr, bf16);
             for v in &mut xr {
                 *v = gelu_approx(*v);
             }
+            maybe_round_bf16(&mut xr, bf16);
 
             let q_tilde = self.m_read_batch(&mha.read_q, &m_tilde, &h1, &xr, num_patches, mha.c_qk);
             let k_tilde = self.m_read_batch(&mha.read_k, &m_tilde, &h1, &xr, num_patches, mha.c_qk);
@@ -887,6 +975,8 @@ impl LoomFormerTrunk {
             let mut kr = vec![0.0f32; num_patches * nh * rdim];
             gemm(&h1, num_patches, &mha.w_q, &mut qr);
             gemm(&h1, num_patches, &mha.w_k, &mut kr);
+            maybe_round_bf16(&mut qr, bf16);
+            maybe_round_bf16(&mut kr, bf16);
             for t in 0..num_patches {
                 let pos = start_pos + t;
                 self.rope
@@ -894,6 +984,8 @@ impl LoomFormerTrunk {
                 self.rope
                     .apply_heads_inplace(&mut kr[t * nh * rdim..(t + 1) * nh * rdim], nh, pos);
             }
+            maybe_round_bf16(&mut qr, bf16);
+            maybe_round_bf16(&mut kr, bf16);
 
             // Concatenate [q_tilde, qr] and [k_tilde, kr] -> [num_patches, nh, hd + rdim]
             let mut q_full = vec![0.0f32; num_patches * qk_stride];
@@ -912,6 +1004,11 @@ impl LoomFormerTrunk {
                 }
             }
 
+            for v in &mut q_full {
+                *v *= self.attn_scale;
+            }
+            maybe_round_bf16(&mut q_full, bf16);
+
             let kv_base = kv.len;
             kv.extend_batch(&k_full, &v_batch, num_patches);
 
@@ -919,7 +1016,6 @@ impl LoomFormerTrunk {
             let mut o_batch = o_m;
             let k_all = &kv.k;
             let v_all = &kv.v;
-            let attn_scale = self.attn_scale;
 
             let add_horiz = |t: usize, o_row: &mut [f32]| {
                 let cur_pos = kv_base + t;
@@ -928,21 +1024,29 @@ impl LoomFormerTrunk {
                 }
                 let q_row = &q_full[t * qk_stride..(t + 1) * qk_stride];
                 let mut scores = vec![0.0f32; cur_pos];
+                let mut horiz_h = vec![0.0f32; hd];
                 for h in 0..nh {
                     let q_h = &q_row[h * qk_dim..(h + 1) * qk_dim];
                     for src in 0..cur_pos {
                         let k_h = &k_all
                             [src * qk_stride + h * qk_dim..src * qk_stride + (h + 1) * qk_dim];
-                        scores[src] = dot_f32_slice(q_h, k_h) * attn_scale;
+                        scores[src] = dot_f32_slice(q_h, k_h);
                     }
                     softmax_inplace(&mut scores);
-                    let out_h = &mut o_row[h * hd..(h + 1) * hd];
+                    maybe_round_bf16(&mut scores, bf16);
+                    horiz_h.fill(0.0);
                     for src in 0..cur_pos {
                         let prob = scores[src];
                         let v_h = &v_all[src * d_model + h * hd..src * d_model + (h + 1) * hd];
                         for j in 0..hd {
-                            out_h[j] += prob * v_h[j];
+                            horiz_h[j] += prob * v_h[j];
                         }
+                    }
+                    maybe_round_bf16(&mut horiz_h, bf16);
+                    let out_h = &mut o_row[h * hd..(h + 1) * hd];
+                    for j in 0..hd {
+                        let sum = out_h[j] + horiz_h[j];
+                        out_h[j] = if bf16 { round_bf16(sum) } else { sum };
                     }
                 }
             };
@@ -961,7 +1065,8 @@ impl LoomFormerTrunk {
             let mut dx = vec![0.0f32; num_patches * d_model];
             gemm(&o_batch, num_patches, &mha.w_o, &mut dx);
             for (xi, &dxi) in x.iter_mut().zip(&dx) {
-                *xi += dxi;
+                let sum = *xi + if bf16 { round_bf16(dxi) } else { dxi };
+                *xi = if bf16 { round_bf16(sum) } else { sum };
             }
 
             // ffn_x
@@ -973,20 +1078,25 @@ impl LoomFormerTrunk {
                     &mut h2[t * d_model..(t + 1) * d_model],
                 );
             }
+            maybe_round_bf16(&mut h2, bf16);
             let fx_dim = layer.ffn_x.gate.out_dim;
             let mut fx_gate = vec![0.0f32; num_patches * fx_dim];
             let mut fx_up = vec![0.0f32; num_patches * fx_dim];
             gemm(&h2, num_patches, &layer.ffn_x.gate, &mut fx_gate);
             gemm(&h2, num_patches, &layer.ffn_x.up, &mut fx_up);
+            maybe_round_bf16(&mut fx_gate, bf16);
+            maybe_round_bf16(&mut fx_up, bf16);
             swiglu_inplace(
                 &mut fx_gate,
                 &fx_up,
                 self.cfg.loom.situ_beta1,
                 self.cfg.loom.situ_beta2,
             );
+            maybe_round_bf16(&mut fx_gate, bf16);
             gemm(&fx_gate, num_patches, &layer.ffn_x.down, &mut dx);
             for (xi, &dxi) in x.iter_mut().zip(&dx) {
-                *xi += dxi;
+                let sum = *xi + if bf16 { round_bf16(dxi) } else { dxi };
+                *xi = if bf16 { round_bf16(sum) } else { sum };
             }
 
             // Update matrix memory M if write_m
@@ -1003,11 +1113,14 @@ impl LoomFormerTrunk {
                 for chunk in o_norm.chunks_exact_mut(hd) {
                     rms_norm_unit_inplace(chunk, self.write_eps);
                 }
+                maybe_round_bf16(&mut o_norm, bf16);
                 let mut xw = vec![0.0f32; num_patches * dr];
                 gemm(&h1, num_patches, w_w1, &mut xw);
+                maybe_round_bf16(&mut xw, bf16);
                 for v in &mut xw {
                     *v = gelu_approx(*v);
                 }
+                maybe_round_bf16(&mut xw, bf16);
                 let dm_attn = self.m_write_batch(mw, &o_norm, &h1, &xw, num_patches);
 
                 let fm_dim = ffn_m.gate.out_dim;
@@ -1015,19 +1128,26 @@ impl LoomFormerTrunk {
                 let mut fm_up = vec![0.0f32; num_patches * fm_dim];
                 gemm(&h2, num_patches, &ffn_m.gate, &mut fm_gate);
                 gemm(&h2, num_patches, &ffn_m.up, &mut fm_up);
+                maybe_round_bf16(&mut fm_gate, bf16);
+                maybe_round_bf16(&mut fm_up, bf16);
                 swiglu_inplace(&mut fm_gate, &fm_up, 0.0, 0.0);
+                maybe_round_bf16(&mut fm_gate, bf16);
                 let mut o_ffn = vec![0.0f32; num_patches * d_model];
                 gemm(&fm_gate, num_patches, &ffn_m.down, &mut o_ffn);
+                maybe_round_bf16(&mut o_ffn, bf16);
 
                 let mut xw_f = vec![0.0f32; num_patches * dr];
                 gemm(&h2, num_patches, ffn_w_w1, &mut xw_f);
+                maybe_round_bf16(&mut xw_f, bf16);
                 for v in &mut xw_f {
                     *v = gelu_approx(*v);
                 }
+                maybe_round_bf16(&mut xw_f, bf16);
                 let dm_ffn = self.m_write_batch(ffn_mw, &o_ffn, &h2, &xw_f, num_patches);
 
                 for ((mi, &da), &df) in m_mem.iter_mut().zip(&dm_attn).zip(&dm_ffn) {
-                    *mi += da + df;
+                    let sum = *mi + da + df;
+                    *mi = if bf16 { round_bf16(sum) } else { sum };
                 }
             }
         }
@@ -1044,6 +1164,7 @@ impl LoomFormerTrunk {
                 &mut out[t * d_model..(t + 1) * d_model],
             );
         }
+        maybe_round_bf16(&mut out, bf16);
         out
     }
 
@@ -1058,12 +1179,15 @@ impl LoomFormerTrunk {
         let qk_dim = hd + rdim;
         let qk_stride = nh * qk_dim;
         let pos = cache.pos;
+        let bf16 = self.bf16_act;
         let sc = &mut cache.scratch;
 
         sc.x_cur.copy_from_slice(patch_latent);
+        maybe_round_bf16(&mut sc.x_cur, bf16);
 
         // 1. LoomEmbedWrite
         gemv(&sc.x_cur, &self.embed_write.w_e, &mut sc.o_buf);
+        maybe_round_bf16(&mut sc.o_buf, bf16);
         if let Some(div) = self.cfg.loom.embed_write_divisor {
             let inv = 1.0f32 / div;
             for v in &mut sc.o_buf {
@@ -1074,10 +1198,13 @@ impl LoomFormerTrunk {
                 rms_norm_unit_inplace(chunk, self.write_eps);
             }
         }
+        maybe_round_bf16(&mut sc.o_buf, bf16);
         gemv(&sc.x_cur, &self.embed_write.w_w1, &mut sc.xw);
+        maybe_round_bf16(&mut sc.xw, bf16);
         for v in &mut sc.xw {
             *v = gelu_approx(*v);
         }
+        maybe_round_bf16(&mut sc.xw, bf16);
         self.m_write_step(
             &self.embed_write.m_write,
             &sc.o_buf,
@@ -1093,27 +1220,29 @@ impl LoomFormerTrunk {
             let mha = &layer.loom_mha;
 
             rms_norm(&sc.x_cur, &layer.ln_1, self.cfg.norm_eps, &mut sc.h1);
+            maybe_round_bf16(&mut sc.h1, bf16);
 
             // MShift + m_norm
             if let Some(m_prev) = cache.prev_m[layer_idx].as_deref() {
-                gemv_bias(
-                    &sc.h1,
-                    &mha.m_shift.w_sg,
-                    &mha.m_shift.b_sg,
-                    &mut sc.sg_logits,
-                );
+                gemv(&sc.h1, &mha.m_shift.w_sg, &mut sc.sg_logits);
+                maybe_round_bf16(&mut sc.sg_logits, bf16);
+                for (dst, &b) in sc.sg_logits.iter_mut().zip(&mha.m_shift.b_sg) {
+                    *dst += b;
+                }
                 for k in 0..dk {
                     let z = sigmoid(sc.sg_logits[k]);
                     let one_m_z = 1.0 - z;
                     for j in 0..hd {
                         let idx = k * hd + j;
-                        sc.m_tilde[idx] = z * m_prev[idx] + one_m_z * sc.m_cur[idx];
+                        let mixed = z * m_prev[idx] + one_m_z * sc.m_cur[idx];
+                        sc.m_tilde[idx] = if bf16 { round_bf16(mixed) } else { mixed };
                     }
                 }
             } else {
                 sc.m_tilde.copy_from_slice(&sc.m_cur);
             }
             rms_norm_unit_inplace(&mut sc.m_tilde, self.cfg.norm_eps);
+            maybe_round_bf16(&mut sc.m_tilde, bf16);
 
             // Update prev_m[layer_idx] with M_in before layer writes modify m_cur!
             match &mut cache.prev_m[layer_idx] {
@@ -1122,9 +1251,11 @@ impl LoomFormerTrunk {
             }
 
             gemv(&sc.h1, &mha.w_r1, &mut sc.xr);
+            maybe_round_bf16(&mut sc.xr, bf16);
             for v in &mut sc.xr {
                 *v = gelu_approx(*v);
             }
+            maybe_round_bf16(&mut sc.xr, bf16);
 
             self.m_read_step(
                 &mha.read_q,
@@ -1177,8 +1308,12 @@ impl LoomFormerTrunk {
 
             gemv(&sc.h1, &mha.w_q, &mut sc.qr);
             gemv(&sc.h1, &mha.w_k, &mut sc.kr);
+            maybe_round_bf16(&mut sc.qr, bf16);
+            maybe_round_bf16(&mut sc.kr, bf16);
             self.rope.apply_heads_inplace(&mut sc.qr, nh, pos);
             self.rope.apply_heads_inplace(&mut sc.kr, nh, pos);
+            maybe_round_bf16(&mut sc.qr, bf16);
+            maybe_round_bf16(&mut sc.kr, bf16);
 
             for h in 0..nh {
                 let dst_off = h * qk_dim;
@@ -1192,6 +1327,11 @@ impl LoomFormerTrunk {
                     .copy_from_slice(&sc.kr[r_off..r_off + rdim]);
             }
 
+            for v in &mut sc.q_full {
+                *v *= self.attn_scale;
+            }
+            maybe_round_bf16(&mut sc.q_full, bf16);
+
             // Strictly causal horizontal attention over prior patches 0..cur_pos (before pushing current K/V)
             let cur_pos = kv.len;
             sc.o_buf.copy_from_slice(&sc.o_m);
@@ -1202,16 +1342,24 @@ impl LoomFormerTrunk {
                     for src in 0..cur_pos {
                         let k_h =
                             &kv.k[src * qk_stride + h * qk_dim..src * qk_stride + (h + 1) * qk_dim];
-                        sc.scores[src] = dot_f32_slice(q_h, k_h) * self.attn_scale;
+                        sc.scores[src] = dot_f32_slice(q_h, k_h);
                     }
                     softmax_inplace(&mut sc.scores[..cur_pos]);
-                    let out_h = &mut sc.o_buf[h * hd..(h + 1) * hd];
+                    maybe_round_bf16(&mut sc.scores[..cur_pos], bf16);
+                    let horiz_h = &mut sc.dx[..hd];
+                    horiz_h.fill(0.0);
                     for src in 0..cur_pos {
                         let prob = sc.scores[src];
                         let v_h = &kv.v[src * d_model + h * hd..src * d_model + (h + 1) * hd];
                         for j in 0..hd {
-                            out_h[j] += prob * v_h[j];
+                            horiz_h[j] += prob * v_h[j];
                         }
+                    }
+                    maybe_round_bf16(horiz_h, bf16);
+                    let out_h = &mut sc.o_buf[h * hd..(h + 1) * hd];
+                    for j in 0..hd {
+                        let sum = out_h[j] + horiz_h[j];
+                        out_h[j] = if bf16 { round_bf16(sum) } else { sum };
                     }
                 }
             }
@@ -1219,23 +1367,29 @@ impl LoomFormerTrunk {
 
             gemv(&sc.o_buf, &mha.w_o, &mut sc.dx);
             for (xi, &dxi) in sc.x_cur.iter_mut().zip(&sc.dx) {
-                *xi += dxi;
+                let sum = *xi + if bf16 { round_bf16(dxi) } else { dxi };
+                *xi = if bf16 { round_bf16(sum) } else { sum };
             }
 
             // ffn_x
             rms_norm(&sc.x_cur, &layer.ln_2, self.cfg.norm_eps, &mut sc.h2);
+            maybe_round_bf16(&mut sc.h2, bf16);
             let fx_dim = layer.ffn_x.gate.out_dim;
             gemv(&sc.h2, &layer.ffn_x.gate, &mut sc.ffn_gate[..fx_dim]);
             gemv(&sc.h2, &layer.ffn_x.up, &mut sc.ffn_up[..fx_dim]);
+            maybe_round_bf16(&mut sc.ffn_gate[..fx_dim], bf16);
+            maybe_round_bf16(&mut sc.ffn_up[..fx_dim], bf16);
             swiglu_inplace(
                 &mut sc.ffn_gate[..fx_dim],
                 &sc.ffn_up[..fx_dim],
                 self.cfg.loom.situ_beta1,
                 self.cfg.loom.situ_beta2,
             );
+            maybe_round_bf16(&mut sc.ffn_gate[..fx_dim], bf16);
             gemv(&sc.ffn_gate[..fx_dim], &layer.ffn_x.down, &mut sc.dx);
             for (xi, &dxi) in sc.x_cur.iter_mut().zip(&sc.dx) {
-                *xi += dxi;
+                let sum = *xi + if bf16 { round_bf16(dxi) } else { dxi };
+                *xi = if bf16 { round_bf16(sum) } else { sum };
             }
 
             if layer.write_m
@@ -1251,10 +1405,13 @@ impl LoomFormerTrunk {
                 for chunk in sc.o_norm.chunks_exact_mut(hd) {
                     rms_norm_unit_inplace(chunk, self.write_eps);
                 }
+                maybe_round_bf16(&mut sc.o_norm, bf16);
                 gemv(&sc.h1, w_w1, &mut sc.xw);
+                maybe_round_bf16(&mut sc.xw, bf16);
                 for v in &mut sc.xw {
                     *v = gelu_approx(*v);
                 }
+                maybe_round_bf16(&mut sc.xw, bf16);
                 self.m_write_step(
                     mw,
                     &sc.o_norm,
@@ -1268,13 +1425,19 @@ impl LoomFormerTrunk {
                 let fm_dim = ffn_m.gate.out_dim;
                 gemv(&sc.h2, &ffn_m.gate, &mut sc.ffn_gate[..fm_dim]);
                 gemv(&sc.h2, &ffn_m.up, &mut sc.ffn_up[..fm_dim]);
+                maybe_round_bf16(&mut sc.ffn_gate[..fm_dim], bf16);
+                maybe_round_bf16(&mut sc.ffn_up[..fm_dim], bf16);
                 swiglu_inplace(&mut sc.ffn_gate[..fm_dim], &sc.ffn_up[..fm_dim], 0.0, 0.0);
+                maybe_round_bf16(&mut sc.ffn_gate[..fm_dim], bf16);
                 gemv(&sc.ffn_gate[..fm_dim], &ffn_m.down, &mut sc.o_ffn);
+                maybe_round_bf16(&mut sc.o_ffn, bf16);
 
                 gemv(&sc.h2, ffn_w_w1, &mut sc.xw);
+                maybe_round_bf16(&mut sc.xw, bf16);
                 for v in &mut sc.xw {
                     *v = gelu_approx(*v);
                 }
+                maybe_round_bf16(&mut sc.xw, bf16);
                 self.m_write_step(
                     ffn_mw,
                     &sc.o_ffn,
@@ -1286,12 +1449,14 @@ impl LoomFormerTrunk {
                 );
 
                 for ((mi, &da), &df) in sc.m_cur.iter_mut().zip(&sc.dm_attn).zip(&sc.dm_ffn) {
-                    *mi += da + df;
+                    let sum = *mi + da + df;
+                    *mi = if bf16 { round_bf16(sum) } else { sum };
                 }
             }
         }
 
         cache.pos += 1;
         rms_norm(&sc.x_cur, &self.final_norm, self.cfg.norm_eps, out);
+        maybe_round_bf16(out, bf16);
     }
 }

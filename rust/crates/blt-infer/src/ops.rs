@@ -8,6 +8,41 @@ pub const fn bf16_to_f32(bits: u16) -> f32 {
     f32::from_bits((bits as u32) << 16)
 }
 
+/// Round `f32` to nearest-even `bfloat16` represented as `f32` (matches JAX `jnp.bfloat16` cast).
+#[inline]
+pub const fn round_bf16(x: f32) -> f32 {
+    let bits = x.to_bits();
+    if (bits & 0x7FFF_FFFF) > 0x7F80_0000 {
+        return f32::from_bits(bits | 0x0040_0000);
+    }
+    let rounding_offset = 0x0000_7FFF_u32 + ((bits >> 16) & 1);
+    f32::from_bits(bits.wrapping_add(rounding_offset) & 0xFFFF_0000)
+}
+
+/// Conditionally round every element of `slice` to `bfloat16` precision (no-op when `bf16 == false`).
+#[inline]
+pub fn maybe_round_bf16(slice: &mut [f32], bf16: bool) {
+    if bf16 {
+        for v in slice.iter_mut() {
+            *v = round_bf16(*v);
+        }
+    }
+}
+
+/// Residual addition `dst[i] += delta[i]`, rounding both `delta[i]` and the sum to `bf16` when enabled.
+#[inline]
+pub fn add_residual(dst: &mut [f32], delta: &[f32], bf16: bool) {
+    if bf16 {
+        for (d, &p) in dst.iter_mut().zip(delta) {
+            *d = round_bf16(*d + round_bf16(p));
+        }
+    } else {
+        for (d, &p) in dst.iter_mut().zip(delta) {
+            *d += p;
+        }
+    }
+}
+
 /// Compact backing storage for weight matrices and embedding tables.
 #[derive(Debug, Clone)]
 pub enum WeightStorage {
@@ -785,5 +820,21 @@ mod tests {
 
         assert!((gelu_approx(0.0)).abs() < 1e-6);
         assert!((gelu_approx(1.0) - 0.841_192).abs() < 1e-5);
+    }
+
+    #[test]
+    fn round_bf16_matches_ieee_round_to_nearest_even() {
+        // Exact bf16 values unchanged
+        assert_eq!(round_bf16(0.0).to_bits(), 0.0f32.to_bits());
+        assert_eq!(round_bf16(1.0).to_bits(), 1.0f32.to_bits());
+        assert_eq!(round_bf16(-12.0625).to_bits(), (-12.0625f32).to_bits());
+        // Tie-to-even: 1.0 + 0.5 ULP (even LSB=0 -> rounds down to 1.0)
+        let tie_even = f32::from_bits(0x3F80_8000);
+        assert_eq!(round_bf16(tie_even).to_bits(), 0x3F80_0000);
+        // Tie-to-odd: 1.0 + 1.5 ULP (odd LSB=1 -> rounds up to 1.0 + 2 ULP)
+        let tie_odd = f32::from_bits(0x3F81_8000);
+        assert_eq!(round_bf16(tie_odd).to_bits(), 0x3F82_0000);
+        // NaN remains NaN
+        assert!(round_bf16(f32::NAN).is_nan());
     }
 }
