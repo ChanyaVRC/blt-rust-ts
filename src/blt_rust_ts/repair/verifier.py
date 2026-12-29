@@ -12,12 +12,14 @@ Provides:
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import dataclasses
 import difflib
 import os
 import re
 import shutil
 import tempfile
+import threading
 from pathlib import Path
 from typing import Literal, Sequence
 
@@ -31,6 +33,9 @@ from blt_rust_ts.eval.verifier import (
 )
 from blt_rust_ts.repair.hunk import apply_hunk_patch
 from blt_rust_ts.repair.protocol import RepairFormat, RepairTask
+
+DEFAULT_EXEC_TIMEOUT: float = 15.0
+DEFAULT_TS_MAX_WORKERS: int = 6
 
 _RUST_CHEAT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("rust_allow_attr", re.compile(r"#!?\[\s*allow\s*\(")),
@@ -384,7 +389,7 @@ def run_behavioral_test(
     *,
     runner: CommandRunner = default_command_runner,
     compile_timeout: float = 15.0,
-    exec_timeout: float = 3.0,
+    exec_timeout: float = DEFAULT_EXEC_TIMEOUT,
     temp_base: str | None = None,
 ) -> tuple[bool, str]:
     """Compile and execute a hidden deterministic unit-test harness against `code`."""
@@ -455,7 +460,7 @@ def verify_repair_candidate(
     run_tests: bool = True,
     runner: CommandRunner = default_command_runner,
     compile_timeout: float = 15.0,
-    exec_timeout: float = 3.0,
+    exec_timeout: float = DEFAULT_EXEC_TIMEOUT,
     temp_base: str | None = None,
 ) -> RepairVerification:
     """Verify a candidate repair with anti-cheat checks, real compiler, tests, and reward."""
@@ -652,7 +657,7 @@ def verify_hunk_turn2_candidate(
     reward_profile: RewardProfile = "default",
     runner: CommandRunner = default_command_runner,
     compile_timeout: float = 15.0,
-    exec_timeout: float = 3.0,
+    exec_timeout: float = DEFAULT_EXEC_TIMEOUT,
     temp_base: str | None = None,
 ) -> RepairVerification:
     """Apply a Turn-2 Hunk patch strictly to `base_code`, then verify against original `task`.
@@ -768,7 +773,7 @@ def verify_hunk_repair_candidate(
     reward_profile: RewardProfile = "default",
     runner: CommandRunner = default_command_runner,
     compile_timeout: float = 15.0,
-    exec_timeout: float = 3.0,
+    exec_timeout: float = DEFAULT_EXEC_TIMEOUT,
     temp_base: str | None = None,
 ) -> RepairVerification:
     """Apply a local Hunk patch strictly, then run the exact same compiler+test+anti-cheat verifier.
@@ -805,9 +810,10 @@ def verify_hunk_turn2_batch(
     reward_profile: RewardProfile = "default",
     run_tests: bool = True,
     max_workers: int = 8,
+    ts_max_workers: int | None = DEFAULT_TS_MAX_WORKERS,
     runner: CommandRunner = default_command_runner,
     compile_timeout: float = 15.0,
-    exec_timeout: float = 3.0,
+    exec_timeout: float = DEFAULT_EXEC_TIMEOUT,
     temp_base: str | None = None,
 ) -> list[RepairVerification]:
     """Verify a batch of Turn-2 `(task, base_code, patch_text)` triples concurrently."""
@@ -818,20 +824,28 @@ def verify_hunk_turn2_batch(
     if not tasks:
         return []
 
-    def _call_one(t: RepairTask, bc: str, c: str) -> RepairVerification:
-        return verify_hunk_turn2_candidate(
-            t,
-            bc,
-            c,
-            run_tests=run_tests,
-            reward_profile=reward_profile,
-            runner=runner,
-            compile_timeout=compile_timeout,
-            exec_timeout=exec_timeout,
-            temp_base=temp_base,
-        )
-
     workers = max(1, min(int(max_workers), len(tasks)))
+    ts_sem: threading.BoundedSemaphore | None = None
+    if workers > 1 and ts_max_workers is not None and int(ts_max_workers) > 0:
+        cap = min(workers, int(ts_max_workers))
+        if cap < workers:
+            ts_sem = threading.BoundedSemaphore(cap)
+
+    def _call_one(t: RepairTask, bc: str, c: str) -> RepairVerification:
+        guard = ts_sem if (ts_sem is not None and t.language == "typescript") else contextlib.nullcontext()
+        with guard:
+            return verify_hunk_turn2_candidate(
+                t,
+                bc,
+                c,
+                run_tests=run_tests,
+                reward_profile=reward_profile,
+                runner=runner,
+                compile_timeout=compile_timeout,
+                exec_timeout=exec_timeout,
+                temp_base=temp_base,
+            )
+
     if workers == 1:
         return [_call_one(t, bc, c) for t, bc, c in zip(tasks, base_codes, candidates)]
 
@@ -848,9 +862,10 @@ def verify_repair_batch(
     reward_profile: RewardProfile = "default",
     run_tests: bool = True,
     max_workers: int = 8,
+    ts_max_workers: int | None = DEFAULT_TS_MAX_WORKERS,
     runner: CommandRunner = default_command_runner,
     compile_timeout: float = 15.0,
-    exec_timeout: float = 3.0,
+    exec_timeout: float = DEFAULT_EXEC_TIMEOUT,
     temp_base: str | None = None,
 ) -> list[RepairVerification]:
     """Verify a batch of `(task, candidate)` pairs concurrently via CPU threads."""
@@ -858,33 +873,44 @@ def verify_repair_batch(
         raise ValueError(f"Mismatched batch lengths: {len(tasks)} tasks vs {len(candidates)} candidates")
     if not tasks:
         return []
+
+    workers = max(1, min(int(max_workers), len(tasks)))
+    ts_sem: threading.BoundedSemaphore | None = None
+    if workers > 1 and ts_max_workers is not None and int(ts_max_workers) > 0:
+        cap = min(workers, int(ts_max_workers))
+        if cap < workers:
+            ts_sem = threading.BoundedSemaphore(cap)
+
     if repair_format == "hunk":
         def _call_one(t: RepairTask, c: str) -> RepairVerification:
-            return verify_hunk_repair_candidate(
-                t,
-                c,
-                run_tests=run_tests,
-                reward_profile=reward_profile,
-                runner=runner,
-                compile_timeout=compile_timeout,
-                exec_timeout=exec_timeout,
-                temp_base=temp_base,
-            )
+            guard = ts_sem if (ts_sem is not None and t.language == "typescript") else contextlib.nullcontext()
+            with guard:
+                return verify_hunk_repair_candidate(
+                    t,
+                    c,
+                    run_tests=run_tests,
+                    reward_profile=reward_profile,
+                    runner=runner,
+                    compile_timeout=compile_timeout,
+                    exec_timeout=exec_timeout,
+                    temp_base=temp_base,
+                )
     elif repair_format == "full":
         def _call_one(t: RepairTask, c: str) -> RepairVerification:
-            return verify_repair_candidate(
-                t,
-                c,
-                run_tests=run_tests,
-                runner=runner,
-                compile_timeout=compile_timeout,
-                exec_timeout=exec_timeout,
-                temp_base=temp_base,
-            )
+            guard = ts_sem if (ts_sem is not None and t.language == "typescript") else contextlib.nullcontext()
+            with guard:
+                return verify_repair_candidate(
+                    t,
+                    c,
+                    run_tests=run_tests,
+                    runner=runner,
+                    compile_timeout=compile_timeout,
+                    exec_timeout=exec_timeout,
+                    temp_base=temp_base,
+                )
     else:
         raise ValueError(f"Unsupported repair_format: {repair_format!r}")
 
-    workers = max(1, min(int(max_workers), len(tasks)))
     if workers == 1:
         return [_call_one(t, c) for t, c in zip(tasks, candidates)]
 

@@ -37,6 +37,7 @@ from blt_rust_ts.repair.protocol import (
     extract_repair_completion,
 )
 from blt_rust_ts.repair.verifier import (
+    DEFAULT_EXEC_TIMEOUT,
     RepairVerification,
     verify_hunk_turn2_batch,
     verify_repair_batch,
@@ -241,6 +242,7 @@ def evaluate_repair_tasks(
     top_p: float = 0.95,
     seed: int = 42,
     verify_workers: int = 8,
+    exec_timeout: float = DEFAULT_EXEC_TIMEOUT,
     run_tests: bool = True,
     generator: BatchedByteGenerator | None = None,
     cache_dir: str | Path | None = None,
@@ -303,6 +305,7 @@ def evaluate_repair_tasks(
         repair_format=repair_format,
         run_tests=run_tests,
         max_workers=verify_workers,
+        exec_timeout=exec_timeout,
     )
     ver_s = time.perf_counter() - t_ver0
 
@@ -424,6 +427,7 @@ def evaluate_repair_tasks_two_turn(
     top_p: float = 0.95,
     seed: int = 42,
     verify_workers: int = 8,
+    exec_timeout: float = DEFAULT_EXEC_TIMEOUT,
     run_tests: bool = True,
     generator: BatchedByteGenerator | None = None,
     runner: CommandRunner = default_command_runner,
@@ -498,6 +502,7 @@ def evaluate_repair_tasks_two_turn(
         repair_format="hunk",
         run_tests=False,
         max_workers=verify_workers,
+        exec_timeout=exec_timeout,
         runner=runner,
     )
 
@@ -557,6 +562,7 @@ def evaluate_repair_tasks_two_turn(
             t2_cands,
             run_tests=run_tests,
             max_workers=verify_workers,
+            exec_timeout=exec_timeout,
             runner=runner,
         )
         for idx, spec, cand, gr, ver in zip(retry_indices, retry_specs, t2_cands, t2_gen_results, t2_vers):
@@ -577,6 +583,7 @@ def evaluate_repair_tasks_two_turn(
             repair_format="hunk",
             run_tests=True,
             max_workers=verify_workers,
+            exec_timeout=exec_timeout,
             runner=runner,
         )
         for idx, v_scored in zip(t1_passed_compile_idxs, t1_scored):
@@ -599,6 +606,7 @@ def evaluate_repair_tasks_two_turn(
             repair_format="hunk",
             run_tests=run_tests,
             max_workers=verify_workers,
+            exec_timeout=exec_timeout,
             runner=runner,
         )
         for owner, ev in zip(extra_owners, extra_vers):

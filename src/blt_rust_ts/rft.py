@@ -47,6 +47,7 @@ from blt_rust_ts.repair.protocol import (
     extract_repair_completion,
 )
 from blt_rust_ts.repair.verifier import (
+    DEFAULT_EXEC_TIMEOUT,
     RepairVerification,
     RewardProfile,
     detect_cheats,
@@ -74,6 +75,7 @@ class RFTCollectConfig:
     max_sample_bytes: int = 1020
     gen_batch_size: int = 48
     verify_workers: int = 12
+    exec_timeout: float = DEFAULT_EXEC_TIMEOUT
     reward_profile: RewardProfile = "strict_pass"
     include_greedy: bool = False
     seed: int = 42
@@ -622,6 +624,7 @@ class Turn2CollectConfig:
     max_patch_bytes: int = 160
     gen_batch_size: int = 48
     verify_workers: int = 12
+    exec_timeout: float = DEFAULT_EXEC_TIMEOUT
     reward_profile: RewardProfile = "strict_pass"
     include_greedy: bool = True
     seed: int = 742
@@ -924,6 +927,7 @@ def collect_turn2_diag_trajectories(
         reward_profile=collect_cfg.reward_profile,
         run_tests=True,
         max_workers=collect_cfg.verify_workers,
+        exec_timeout=collect_cfg.exec_timeout,
     )
     print(
         f"[t2-collect] Verified {len(flat_t2_vers)} Turn-2 rollouts in {time.perf_counter() - t_v0:.1f}s "
