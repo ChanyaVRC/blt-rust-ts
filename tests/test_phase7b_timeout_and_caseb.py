@@ -103,3 +103,56 @@ def test_verify_batch_passes_15s_exec_timeout_and_caps_ts_concurrency() -> None:
     assert len(seen_exec_timeouts) == 12
     assert all(t == 15.0 for t in seen_exec_timeouts)
     assert max_active_ts <= 3, f"Expected TS concurrency <= 3, saw {max_active_ts}"
+
+
+def test_unique_offset_resolution_accepts_unique_nearby_and_rejects_ambiguous_or_far() -> None:
+    from blt_rust_ts.repair.hunk import apply_hunk_patch
+
+    code = (
+        "pub fn compute(n: i32) -> i32 {\n"
+        "    let base_val = n * 2;\n"
+        "    let mut sum = 0;\n"
+        "    let dup = 1;\n"
+        "    sum += base_val + dup;\n"
+        "    let dup_two = dup;\n"
+        "    let far_target = 99;\n"
+        "    sum + dup_two + far_target\n"
+        "}\n"
+    )
+    # 1. Exact span unique in whole file, off by +2 lines (L04 instead of L02):
+    #    - strict mode MUST reject with span_not_found(L4)
+    #    - allow_unique_offset=True MUST resolve to L02 and report unique_offset_resolutions == 1
+    patch_ok = "@L04 s\n-let base_val = n * 2;\n+let base_val = n * 3;\n"
+    strict_res = apply_hunk_patch(code, patch_ok)
+    assert not strict_res.ok
+    assert strict_res.error == "span_not_found(L4)"
+
+    safe_res = apply_hunk_patch(code, patch_ok, allow_unique_offset=True, max_line_offset=3)
+    assert safe_res.ok, f"Expected safe unique resolution, got {safe_res.error}"
+    assert safe_res.unique_offset_resolutions == 1
+    assert "    let base_val = n * 3;\n" in safe_res.patched_code
+
+    # 2. Ambiguous span appearing on multiple lines (`dup` appears on L04, L05, L06, L08): MUST REJECT!
+    patch_ambig = "@L02 s\n-dup\n+dup_x\n"
+    ambig_res = apply_hunk_patch(code, patch_ambig, allow_unique_offset=True, max_line_offset=3)
+    assert not ambig_res.ok
+    assert ambig_res.error == "span_not_found(L2)"
+
+    # 3. Unique span but beyond max_line_offset=3 (`far_target` is at L07, requested at L02 -> delta=5): MUST REJECT!
+    patch_far = "@L02 s\n-far_target = 99;\n+far_target = 42;\n"
+    far_res = apply_hunk_patch(code, patch_far, allow_unique_offset=True, max_line_offset=3)
+    assert not far_res.ok
+    assert far_res.error == "span_not_found(L2)"
+
+    # 4. Short trivial span (<3 non-ws chars, e.g. `99`) even if unique: MUST REJECT!
+    patch_short = "@L06 s\n-99\n+42\n"
+    short_res = apply_hunk_patch(code, patch_short, allow_unique_offset=True, max_line_offset=3)
+    assert not short_res.ok
+    assert short_res.error == "span_not_found(L6)"
+
+    # 5. Collision with range op (`@L02 d` deletes L02 while `@L04 s` tries to relocate to L02): MUST REJECT!
+    patch_collide = "@L02 d\n@L04 s\n-let base_val = n * 2;\n+let base_val = n * 3;\n"
+    collide_res = apply_hunk_patch(code, patch_collide, allow_unique_offset=True, max_line_offset=3)
+    assert not collide_res.ok
+    assert collide_res.error == "span_not_found(L4)"
+

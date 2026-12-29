@@ -62,6 +62,7 @@ class HunkApplyResult:
     error: str = ""
     num_hunks: int = 0
     patch_bytes: int = 0
+    unique_offset_resolutions: int = 0
 
 
 def format_numbered_source(code: str) -> str:
@@ -420,12 +421,25 @@ def parse_hunk_patch(patch_text: str) -> tuple[list[HunkEdit], str]:
     return edits, ""
 
 
-def apply_hunk_patch(buggy_code: str, patch_text: str) -> HunkApplyResult:
+def apply_hunk_patch(
+    buggy_code: str,
+    patch_text: str,
+    *,
+    allow_unique_offset: bool = False,
+    max_line_offset: int = 3,
+) -> HunkApplyResult:
     """Strictly validate and deterministically apply `patch_text` to `buggy_code`.
 
     All line indices refer to original 1-based line numbers in `buggy_code`.
     Fails cleanly (`ok=False`) on malformed syntax, out-of-range lines, overlapping edits,
     missing or non-unique search spans (`count != 1`), or no-op patches.
+
+    When `allow_unique_offset=True`, a `span_not_found` on a `s` hunk may be relocated ONLY IF:
+      1. `len(old_span.strip()) >= 3`,
+      2. `old_span` occurs strictly once across the ENTIRE original file (`total_hits == 1`),
+      3. `abs(resolved_line - start_line) <= max_line_offset`, and
+      4. `resolved_line` does not collide with any range (`r`/`d`) or other span edit.
+    Ambiguous or distant spans are 100% rejected.
     """
     patch_bytes = len(patch_text.encode("utf-8", errors="replace"))
     edits, parse_err = parse_hunk_patch(patch_text)
@@ -522,6 +536,58 @@ def apply_hunk_patch(buggy_code: str, patch_text: str) -> HunkApplyResult:
                 patch_bytes=patch_bytes,
             )
 
+    # Pre-resolve span edits (strict exact line match, or optional unique-only nearby offset).
+    original_span_lines = set(span_edits_by_line.keys())
+    resolved_span_by_line: dict[int, list[HunkEdit]] = {}
+    unique_offset_resolutions = 0
+
+    for orig_ln in sorted(span_edits_by_line.keys()):
+        orig_line_text = orig_lines[orig_ln - 1]
+        for ed in span_edits_by_line[orig_ln]:
+            hits = orig_line_text.count(ed.old_span)
+            if hits == 1:
+                resolved_span_by_line.setdefault(orig_ln, []).append(ed)
+                continue
+            if hits > 1:
+                return HunkApplyResult(
+                    ok=False,
+                    patched_code="",
+                    error=f"span_not_unique(L{orig_ln}, count={hits})",
+                    num_hunks=len(edits),
+                    patch_bytes=patch_bytes,
+                )
+            # hits == 0: try safe unique-only nearby offset resolution if explicitly enabled.
+            relocated_ln: int | None = None
+            if allow_unique_offset and max_line_offset > 0 and len(ed.old_span.strip()) >= 3:
+                total_hits = 0
+                sole_line = 0
+                for cand_ln, cand_text in enumerate(orig_lines, start=1):
+                    c = cand_text.count(ed.old_span)
+                    if c > 0:
+                        total_hits += c
+                        sole_line = cand_ln
+                        if total_hits > 1:
+                            break
+                if (
+                    total_hits == 1
+                    and abs(sole_line - orig_ln) <= max_line_offset
+                    and sole_line not in covered_by_range
+                    and sole_line not in original_span_lines
+                    and sole_line not in resolved_span_by_line
+                ):
+                    relocated_ln = sole_line
+
+            if relocated_ln is None:
+                return HunkApplyResult(
+                    ok=False,
+                    patched_code="",
+                    error=f"span_not_found(L{orig_ln})",
+                    num_hunks=len(edits),
+                    patch_bytes=patch_bytes,
+                )
+            resolved_span_by_line.setdefault(relocated_ln, []).append(ed)
+            unique_offset_resolutions += 1
+
     # Apply in ascending original 1-based line order.
     out_lines: list[str] = []
     if 0 in inserts_after:
@@ -540,8 +606,8 @@ def apply_hunk_patch(buggy_code: str, patch_text: str) -> HunkApplyResult:
             continue
 
         line_text = orig_lines[cur_line_no - 1]
-        if cur_line_no in span_edits_by_line:
-            for ed in span_edits_by_line[cur_line_no]:
+        if cur_line_no in resolved_span_by_line:
+            for ed in resolved_span_by_line[cur_line_no]:
                 hits = line_text.count(ed.old_span)
                 if hits == 0:
                     return HunkApplyResult(
@@ -582,4 +648,5 @@ def apply_hunk_patch(buggy_code: str, patch_text: str) -> HunkApplyResult:
         error="",
         num_hunks=len(edits),
         patch_bytes=patch_bytes,
+        unique_offset_resolutions=unique_offset_resolutions,
     )

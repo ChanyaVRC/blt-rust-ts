@@ -24,6 +24,28 @@ pub struct HunkEdit {
     pub new_lines: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HunkApplyOptions {
+    pub allow_unique_offset: bool,
+    pub max_line_offset: usize,
+}
+
+impl HunkApplyOptions {
+    pub const fn strict() -> Self {
+        Self {
+            allow_unique_offset: false,
+            max_line_offset: 3,
+        }
+    }
+
+    pub const fn unique_offset(max_line_offset: usize) -> Self {
+        Self {
+            allow_unique_offset: true,
+            max_line_offset,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HunkApplyResult {
     pub ok: bool,
@@ -31,6 +53,7 @@ pub struct HunkApplyResult {
     pub error: String,
     pub num_hunks: usize,
     pub patch_bytes: usize,
+    pub unique_offset_resolutions: usize,
 }
 
 /// Prefix every line of `code` with 1-based zero-padded line numbers (`01| ...`).
@@ -464,8 +487,19 @@ pub fn parse_hunk_patch(patch_text: &str) -> Result<Vec<HunkEdit>, String> {
 }
 
 /// Strictly validate and deterministically apply `patch_text` to `buggy_code`.
-#[allow(clippy::too_many_lines)]
 pub fn apply_hunk_patch(buggy_code: &str, patch_text: &str) -> HunkApplyResult {
+    apply_hunk_patch_with_options(buggy_code, patch_text, HunkApplyOptions::strict())
+}
+
+/// Validate and apply `patch_text` to `buggy_code` with configurable safe unique-offset resolution.
+///
+/// Exact specification parity with Python `hunk.apply_hunk_patch`.
+#[allow(clippy::too_many_lines)]
+pub fn apply_hunk_patch_with_options(
+    buggy_code: &str,
+    patch_text: &str,
+    opts: HunkApplyOptions,
+) -> HunkApplyResult {
     let patch_bytes = patch_text.len();
     let edits = match parse_hunk_patch(patch_text) {
         Ok(e) => e,
@@ -476,6 +510,7 @@ pub fn apply_hunk_patch(buggy_code: &str, patch_text: &str) -> HunkApplyResult {
                 error: err,
                 num_hunks: 0,
                 patch_bytes,
+                unique_offset_resolutions: 0,
             };
         }
     };
@@ -491,6 +526,7 @@ pub fn apply_hunk_patch(buggy_code: &str, patch_text: &str) -> HunkApplyResult {
         error,
         num_hunks,
         patch_bytes,
+        unique_offset_resolutions: 0,
     };
 
     let mut span_by_line: BTreeMap<usize, Vec<&HunkEdit>> = BTreeMap::new();
@@ -552,6 +588,57 @@ pub fn apply_hunk_patch(buggy_code: &str, patch_text: &str) -> HunkApplyResult {
         }
     }
 
+    // Pre-resolve span edits (strict exact line match, or optional unique-only nearby offset).
+    let original_span_lines: HashSet<usize> = span_by_line.keys().copied().collect();
+    let mut resolved_span_by_line: BTreeMap<usize, Vec<&HunkEdit>> = BTreeMap::new();
+    let mut unique_offset_resolutions = 0usize;
+
+    for (&orig_ln, spans) in &span_by_line {
+        let orig_line_text = orig_lines[orig_ln - 1];
+        for &ed in spans {
+            let hits = orig_line_text.matches(&ed.old_span).count();
+            if hits == 1 {
+                resolved_span_by_line.entry(orig_ln).or_default().push(ed);
+                continue;
+            }
+            if hits > 1 {
+                return fail(format!("span_not_unique(L{orig_ln}, count={hits})"));
+            }
+            // hits == 0: try safe unique-only nearby offset resolution if enabled.
+            let mut relocated_ln: Option<usize> = None;
+            if opts.allow_unique_offset
+                && opts.max_line_offset > 0
+                && ed.old_span.trim().chars().count() >= 3
+            {
+                let mut total_hits = 0usize;
+                let mut sole_line = 0usize;
+                for (idx, cand_text) in orig_lines.iter().enumerate() {
+                    let c = cand_text.matches(&ed.old_span).count();
+                    if c > 0 {
+                        total_hits += c;
+                        sole_line = idx + 1;
+                        if total_hits > 1 {
+                            break;
+                        }
+                    }
+                }
+                if total_hits == 1
+                    && sole_line.abs_diff(orig_ln) <= opts.max_line_offset
+                    && !covered_by_range.contains(&sole_line)
+                    && !original_span_lines.contains(&sole_line)
+                    && !resolved_span_by_line.contains_key(&sole_line)
+                {
+                    relocated_ln = Some(sole_line);
+                }
+            }
+            let Some(dest_ln) = relocated_ln else {
+                return fail(format!("span_not_found(L{orig_ln})"));
+            };
+            resolved_span_by_line.entry(dest_ln).or_default().push(ed);
+            unique_offset_resolutions += 1;
+        }
+    }
+
     let mut out_lines: Vec<String> = Vec::with_capacity(num_lines + 8);
     if let Some(ins) = inserts_after.get(&0) {
         out_lines.extend(ins.iter().cloned());
@@ -571,7 +658,7 @@ pub fn apply_hunk_patch(buggy_code: &str, patch_text: &str) -> HunkApplyResult {
         }
 
         let mut line_text = orig_lines[cur_line_no - 1].to_string();
-        if let Some(spans) = span_by_line.get(&cur_line_no) {
+        if let Some(spans) = resolved_span_by_line.get(&cur_line_no) {
             for ed in spans {
                 let hits = line_text.matches(&ed.old_span).count();
                 if hits == 0 {
@@ -604,6 +691,7 @@ pub fn apply_hunk_patch(buggy_code: &str, patch_text: &str) -> HunkApplyResult {
         error: String::new(),
         num_hunks,
         patch_bytes,
+        unique_offset_resolutions,
     }
 }
 
@@ -797,5 +885,62 @@ mod tests {
                 .turn2_diag
                 .contains("[apply_error: code_v1_too_long]")
         );
+    }
+
+    #[test]
+    fn unique_offset_resolution_matches_python_golden_specification() {
+        let code = concat!(
+            "pub fn compute(n: i32) -> i32 {\n",
+            "    let base_val = n * 2;\n",
+            "    let mut sum = 0;\n",
+            "    let dup = 1;\n",
+            "    sum += base_val + dup;\n",
+            "    let dup_two = dup;\n",
+            "    let far_target = 99;\n",
+            "    sum + dup_two + far_target\n",
+            "}\n",
+        );
+        let patch_ok = "@L04 s\n-let base_val = n * 2;\n+let base_val = n * 3;\n";
+        let strict_res = apply_hunk_patch(code, patch_ok);
+        assert!(!strict_res.ok);
+        assert_eq!(strict_res.error, "span_not_found(L4)");
+
+        let opts = HunkApplyOptions::unique_offset(3);
+        let safe_res = apply_hunk_patch_with_options(code, patch_ok, opts);
+        assert!(safe_res.ok, "err={}", safe_res.error);
+        assert_eq!(safe_res.unique_offset_resolutions, 1);
+        assert!(
+            safe_res
+                .patched_code
+                .contains("    let base_val = n * 3;\n")
+        );
+
+        // Ambiguous span (multiple occurrences across file) must be rejected.
+        let ambig = apply_hunk_patch_with_options(code, "@L02 s\n-dup\n+dup_x\n", opts);
+        assert!(!ambig.ok);
+        assert_eq!(ambig.error, "span_not_found(L2)");
+
+        // Unique span beyond max_line_offset=3 must be rejected.
+        let far = apply_hunk_patch_with_options(
+            code,
+            "@L02 s\n-far_target = 99;\n+far_target = 42;\n",
+            opts,
+        );
+        assert!(!far.ok);
+        assert_eq!(far.error, "span_not_found(L2)");
+
+        // Short trivial span (<3 non-whitespace chars) must be rejected.
+        let short = apply_hunk_patch_with_options(code, "@L06 s\n-99\n+42\n", opts);
+        assert!(!short.ok);
+        assert_eq!(short.error, "span_not_found(L6)");
+
+        // Collision with range op (@L02 d) must be rejected.
+        let collide = apply_hunk_patch_with_options(
+            code,
+            "@L02 d\n@L04 s\n-let base_val = n * 2;\n+let base_val = n * 3;\n",
+            opts,
+        );
+        assert!(!collide.ok);
+        assert_eq!(collide.error, "span_not_found(L4)");
     }
 }
