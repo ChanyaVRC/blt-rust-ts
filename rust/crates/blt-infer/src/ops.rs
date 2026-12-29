@@ -343,15 +343,6 @@ pub fn gemv(x: &[f32], w: &WeightMatrix, out: &mut [f32]) {
     }
 }
 
-/// Matrix-vector product plus bias `out = x @ W + bias`.
-#[inline]
-pub fn gemv_bias(x: &[f32], w: &WeightMatrix, bias: &[f32], out: &mut [f32]) {
-    gemv(x, w, out);
-    for (o, &b) in out.iter_mut().zip(bias) {
-        *o += b;
-    }
-}
-
 /// 4-token x 4-output micro-kernel for `bf16` weights (keeps 4 weight rows hot in L1 across tokens).
 #[inline]
 fn gemm_4x4_bf16(xs: [&[f32]; 4], ws: [&[u16]; 4]) -> [[f32; 4]; 4] {
@@ -565,17 +556,6 @@ pub fn gemm(x: &[f32], seq_len: usize, w: &WeightMatrix, out: &mut [f32]) {
                     let x_chunk = &x[t_start * in_dim..(t_start + tb) * in_dim];
                     gemm_block_f32(x_chunk, tb, in_dim, out_dim, data, out_chunk);
                 });
-        }
-    }
-}
-
-/// Batched matrix product plus row-broadcast bias.
-pub fn gemm_bias(x: &[f32], seq_len: usize, w: &WeightMatrix, bias: &[f32], out: &mut [f32]) {
-    gemm(x, seq_len, w, out);
-    let out_dim = w.out_dim;
-    for row in out.chunks_exact_mut(out_dim) {
-        for (v, &b) in row.iter_mut().zip(bias) {
-            *v += b;
         }
     }
 }
