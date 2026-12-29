@@ -24,6 +24,21 @@ from blt_rust_ts.repair.hunk import (
 )
 
 RepairFormat = Literal["full", "hunk"]
+Turn2Case = Literal["compile_fail", "apply_fail", "cheat_rejected"]
+DEFAULT_TURN2_MAX_PROMPT_BYTES: int = 880
+_MIN_TURN2_DIAG_BUDGET: int = 64
+
+
+@dataclasses.dataclass(frozen=True)
+class Turn2PromptSpec:
+    """Structured Turn-2 `<|diag|>` diagnostic feedback prompt specification."""
+
+    case: Turn2Case
+    file_path: str
+    base_code: str
+    turn2_diag: str
+    prompt_bytes: bytes
+    fell_back_to_original: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -170,6 +185,180 @@ def format_repair_sample(
         ),
         completion_payload,
     ]
+    if add_bos_eos:
+        parts.append(ControlByte.EOS)
+    return encode_segments(parts)
+
+
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    """Truncate `text` cleanly on a UTF-8 codepoint boundary so encoded length <= `max_bytes`."""
+    if max_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    return raw[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _ensure_trailing_newline(text: str) -> str:
+    if not text:
+        return ""
+    return text if text.endswith("\n") else (text + "\n")
+
+
+def fit_diag_to_budget(header: str, diag_body: str, max_diag_bytes: int | None) -> str:
+    """Fit `header + diag_body` inside `max_diag_bytes` without ever dropping `header` or breaking UTF-8."""
+    hdr = _ensure_trailing_newline(header.strip("\r\n")) if header.strip() else ""
+    body = _ensure_trailing_newline(diag_body.strip("\r\n")) if diag_body.strip() else ""
+    full = hdr + body
+    if max_diag_bytes is None:
+        return full
+    budget = max(0, int(max_diag_bytes))
+    if len(full.encode("utf-8")) <= budget:
+        return full
+
+    hdr_bytes = hdr.encode("utf-8")
+    if len(hdr_bytes) > budget:
+        if budget >= 2:
+            return _truncate_utf8_bytes(hdr.rstrip("\n"), budget - 1) + "\n"
+        return _truncate_utf8_bytes(hdr, budget)
+
+    rem = budget - len(hdr_bytes)
+    if rem <= 0 or not body:
+        return hdr
+
+    kept_lines: list[str] = []
+    used = 0
+    lines = body.splitlines()
+    for ln in lines:
+        ln_bytes = len(ln.encode("utf-8")) + 1  # +1 for '\n'
+        if used + ln_bytes <= rem:
+            kept_lines.append(ln)
+            used += ln_bytes
+        else:
+            break
+
+    if kept_lines:
+        return hdr + "\n".join(kept_lines) + "\n"
+
+    # Even the first line exceeded remaining budget: cleanly truncate with ellipsis.
+    first = lines[0]
+    if rem >= 5:
+        clipped = _truncate_utf8_bytes(first, rem - 4) + "...\n"
+    elif rem >= 2:
+        clipped = _truncate_utf8_bytes(first, rem - 1) + "\n"
+    else:
+        clipped = _truncate_utf8_bytes(first, rem)
+    return hdr + clipped
+
+
+def build_turn2_repair_prompt(
+    file_path: str,
+    original_code: str,
+    original_diag: str,
+    *,
+    turn1_patch_applied: bool,
+    turn1_patched_code: str = "",
+    turn1_patch_error: str = "",
+    turn1_is_cheat: bool = False,
+    turn1_cheat_reasons: Sequence[str] = (),
+    turn1_compile_diag: str = "",
+    max_prompt_bytes: int | None = DEFAULT_TURN2_MAX_PROMPT_BYTES,
+    add_bos: bool = True,
+) -> Turn2PromptSpec:
+    """Build a backward-compatible, zero-truncation Turn-2 `<|diag|>` feedback Hunk prompt.
+
+    Case A (`compile_fail`): Turn 1 patch applied cleanly (non-cheat) to produce `code_v1`
+        which still failed real compilation (`rustc` / `tsc --strict`). Presents numbered
+        `code_v1` with `[turn2: compile_fail]` + the fresh compiler diagnostic for `code_v1`.
+        If `code_v1` alone overflows the bounded window (`max_prompt_bytes`), falls back cleanly
+        to Case B on `original_code` with `[apply_error: code_v1_too_long]` so control framing
+        (`<|file|>`, `<|diff_old|>`, `<|diag|>`, `<|diff_new|>`) is never truncated.
+    Case B (`apply_fail` / `cheat_rejected`): Turn 1 failed patch application or was rejected
+        by anti-cheat. Presents numbered `original_code` with concise `[apply_error: ...]` or
+        `[cheat_rejected: ...]` + the original compiler diagnostic.
+    """
+    fell_back = False
+
+    if turn1_is_cheat:
+        case: Turn2Case = "cheat_rejected"
+        reasons_txt = ", ".join(r for r in turn1_cheat_reasons[:3] if r) or "policy_violation"
+        header = f"[cheat_rejected: {reasons_txt}]"
+        base_code = original_code
+        raw_diag = original_diag
+    elif not turn1_patch_applied:
+        case = "apply_fail"
+        err_txt = turn1_patch_error.strip() or "patch_apply_failed"
+        header = f"[apply_error: {err_txt}]"
+        base_code = original_code
+        raw_diag = original_diag
+    else:
+        if not turn1_patched_code.strip():
+            raise ValueError("turn1_patched_code must be non-empty when turn1_patch_applied=True")
+        case = "compile_fail"
+        header = "[turn2: compile_fail]"
+        base_code = turn1_patched_code
+        raw_diag = turn1_compile_diag if turn1_compile_diag.strip() else original_diag
+
+    def _fixed_overhead(code: str) -> int:
+        # <bos>? + <file> + path + \n + <diff_old> + numbered(code) + <diag> + <diff_new>
+        base_ctrl = (1 if add_bos else 0) + 5
+        numbered = format_numbered_source(code)
+        return base_ctrl + len(file_path.encode("utf-8")) + len(numbered.encode("utf-8"))
+
+    if max_prompt_bytes is not None:
+        overhead = _fixed_overhead(base_code)
+        diag_budget = int(max_prompt_bytes) - overhead
+        if case == "compile_fail" and diag_budget < _MIN_TURN2_DIAG_BUDGET:
+            # Oversized code_v1 would squeeze out <|diag|>; safely fall back to original code.
+            fell_back = True
+            case = "apply_fail"
+            header = "[apply_error: code_v1_too_long]"
+            base_code = original_code
+            raw_diag = original_diag
+            overhead = _fixed_overhead(base_code)
+            diag_budget = max(0, int(max_prompt_bytes) - overhead)
+        turn2_diag = fit_diag_to_budget(header, raw_diag, max(0, diag_budget))
+    else:
+        turn2_diag = fit_diag_to_budget(header, raw_diag, None)
+
+    prompt_bytes = format_repair_prompt(
+        file_path,
+        base_code,
+        turn2_diag,
+        add_bos=add_bos,
+        repair_format="hunk",
+    )
+    return Turn2PromptSpec(
+        case=case,
+        file_path=file_path,
+        base_code=base_code,
+        turn2_diag=turn2_diag,
+        prompt_bytes=prompt_bytes,
+        fell_back_to_original=fell_back,
+    )
+
+
+def format_turn2_repair_sample(
+    spec: Turn2PromptSpec,
+    target_code: str,
+    *,
+    add_bos_eos: bool = True,
+) -> bytes:
+    """Format a complete Turn-2 `<|diag|>` Hunk training sequence (`spec.base_code -> target_code`)."""
+    completion_payload = extract_minimal_hunk_patch(spec.base_code, target_code)
+    prompt = (
+        spec.prompt_bytes
+        if add_bos_eos
+        else format_repair_prompt(
+            spec.file_path,
+            spec.base_code,
+            spec.turn2_diag,
+            add_bos=False,
+            repair_format="hunk",
+        )
+    )
+    parts: list[str | ControlByte | bytes] = [prompt, completion_payload]
     if add_bos_eos:
         parts.append(ControlByte.EOS)
     return encode_segments(parts)
