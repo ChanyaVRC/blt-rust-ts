@@ -5,8 +5,8 @@ use rayon::prelude::*;
 
 use crate::bltw::{BltwError, BltwFile};
 use crate::ops::{
-    RopeFreqs, WeightMatrix, add_residual, dot_f32_slice, gemm, gemv, maybe_round_bf16, rms_norm,
-    round_bf16, softmax_inplace, swiglu_inplace,
+    RopeFreqs, WeightMatrix, add_residual, attn_multi_head_step, dot_f32_slice, gemm, gemv,
+    gemv_multi, maybe_round_bf16, rms_norm, round_bf16, softmax_inplace, swiglu_inplace,
 };
 use crate::transformer::{CausalBlock, LayerKvCache, StepScratch};
 
@@ -579,25 +579,19 @@ impl LocalDecoderBlock {
             let win_len = cur_pos - win_start + 1;
             let mut scores = vec![0.0f32; win_len];
             let q_row = &q_buf[t * d_local..(t + 1) * d_local];
-            for head in 0..num_heads {
-                let off = head * head_dim;
-                let q_h = &q_row[off..off + head_dim];
-                for (idx, src) in (win_start..=cur_pos).enumerate() {
-                    let k_h = &k_all[src * d_local + off..src * d_local + off + head_dim];
-                    scores[idx] = dot_f32_slice(q_h, k_h);
-                }
-                softmax_inplace(&mut scores);
-                maybe_round_bf16(&mut scores, bf16);
-                let out_h = &mut out_row[off..off + head_dim];
-                out_h.fill(0.0);
-                for (idx, src) in (win_start..=cur_pos).enumerate() {
-                    let weight = scores[idx];
-                    let v_h = &v_all[src * d_local + off..src * d_local + off + head_dim];
-                    for j in 0..head_dim {
-                        out_h[j] += weight * v_h[j];
-                    }
-                }
-            }
+            attn_multi_head_step(
+                q_row,
+                k_all,
+                v_all,
+                num_heads,
+                head_dim,
+                head_dim,
+                win_start,
+                cur_pos + 1,
+                bf16,
+                &mut scores,
+                out_row,
+            );
             maybe_round_bf16(out_row, bf16);
         };
 
@@ -643,7 +637,7 @@ impl LocalDecoderBlock {
     }
 
     /// Single-byte incremental decode step (zero heap allocations; reuses cached cross K/V within a patch).
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn forward_step(
         &self,
         x: &mut [f32],
@@ -655,7 +649,6 @@ impl LocalDecoderBlock {
         cache: &mut DecoderLayerCache,
         sc: &mut StepScratch,
     ) {
-        let d_local = self.d_local;
         let num_heads = self.num_heads;
         let head_dim = self.head_dim;
         let bf16 = self.bf16_act;
@@ -664,14 +657,24 @@ impl LocalDecoderBlock {
         if cache.cached_patch_id != Some(patch_id) {
             rms_norm(prev2, &self.ln_cross_kv, self.norm_eps, &mut sc.h);
             maybe_round_bf16(&mut sc.h, bf16);
-            gemv(&sc.h, &self.cross_k, &mut cache.ck0);
-            gemv(&sc.h, &self.cross_v, &mut cache.cv0);
+            gemv_multi(
+                &sc.h,
+                &mut [
+                    (&self.cross_k, &mut cache.ck0),
+                    (&self.cross_v, &mut cache.cv0),
+                ],
+            );
             maybe_round_bf16(&mut cache.ck0, bf16);
             maybe_round_bf16(&mut cache.cv0, bf16);
             rms_norm(prev1, &self.ln_cross_kv, self.norm_eps, &mut sc.h);
             maybe_round_bf16(&mut sc.h, bf16);
-            gemv(&sc.h, &self.cross_k, &mut cache.ck1);
-            gemv(&sc.h, &self.cross_v, &mut cache.cv1);
+            gemv_multi(
+                &sc.h,
+                &mut [
+                    (&self.cross_k, &mut cache.ck1),
+                    (&self.cross_v, &mut cache.cv1),
+                ],
+            );
             maybe_round_bf16(&mut cache.ck1, bf16);
             maybe_round_bf16(&mut cache.cv1, bf16);
             cache.cached_patch_id = Some(patch_id);
@@ -703,9 +706,14 @@ impl LocalDecoderBlock {
         // 2. Sliding-window causal self-attention
         rms_norm(x, &self.ln_self, self.norm_eps, &mut sc.h);
         maybe_round_bf16(&mut sc.h, bf16);
-        gemv(&sc.h, &self.q_proj, &mut sc.q);
-        gemv(&sc.h, &self.k_proj, &mut sc.k);
-        gemv(&sc.h, &self.v_proj, &mut sc.v);
+        gemv_multi(
+            &sc.h,
+            &mut [
+                (&self.q_proj, &mut sc.q),
+                (&self.k_proj, &mut sc.k),
+                (&self.v_proj, &mut sc.v),
+            ],
+        );
         maybe_round_bf16(&mut sc.q, bf16);
         maybe_round_bf16(&mut sc.k, bf16);
         maybe_round_bf16(&mut sc.v, bf16);
@@ -727,26 +735,19 @@ impl LocalDecoderBlock {
         };
         let win_len = cur_pos - win_start + 1;
         sc.scores.resize(win_len, 0.0);
-
-        for head in 0..num_heads {
-            let off = head * head_dim;
-            let q_h = &sc.q[off..off + head_dim];
-            for (idx, src) in (win_start..=cur_pos).enumerate() {
-                let k_h = &cache.self_kv.k[src * d_local + off..src * d_local + off + head_dim];
-                sc.scores[idx] = dot_f32_slice(q_h, k_h);
-            }
-            softmax_inplace(&mut sc.scores[..win_len]);
-            maybe_round_bf16(&mut sc.scores[..win_len], bf16);
-            let out_h = &mut sc.attn[off..off + head_dim];
-            out_h.fill(0.0);
-            for (idx, src) in (win_start..=cur_pos).enumerate() {
-                let prob = sc.scores[idx];
-                let v_h = &cache.self_kv.v[src * d_local + off..src * d_local + off + head_dim];
-                for j in 0..head_dim {
-                    out_h[j] += prob * v_h[j];
-                }
-            }
-        }
+        attn_multi_head_step(
+            &sc.q,
+            &cache.self_kv.k,
+            &cache.self_kv.v,
+            num_heads,
+            head_dim,
+            head_dim,
+            win_start,
+            cur_pos + 1,
+            bf16,
+            &mut sc.scores[..win_len],
+            &mut sc.attn,
+        );
         maybe_round_bf16(&mut sc.attn, bf16);
         gemv(&sc.attn, &self.o_proj, &mut sc.proj);
         add_residual(x, &sc.proj, bf16);
@@ -754,8 +755,10 @@ impl LocalDecoderBlock {
         // 3. SwiGLU FFN
         rms_norm(x, &self.ln_mlp, self.norm_eps, &mut sc.h);
         maybe_round_bf16(&mut sc.h, bf16);
-        gemv(&sc.h, &self.gate_proj, &mut sc.gate);
-        gemv(&sc.h, &self.up_proj, &mut sc.up);
+        gemv_multi(
+            &sc.h,
+            &mut [(&self.gate_proj, &mut sc.gate), (&self.up_proj, &mut sc.up)],
+        );
         maybe_round_bf16(&mut sc.gate, bf16);
         maybe_round_bf16(&mut sc.up, bf16);
         swiglu_inplace(&mut sc.gate, &sc.up, 0.0, 0.0);

@@ -4,8 +4,9 @@ use rayon::prelude::*;
 
 use crate::bltw::{BltwError, BltwFile};
 use crate::ops::{
-    RopeFreqs, WeightMatrix, dot_f32_slice, gelu_approx, gemm, gemv, maybe_round_bf16, rms_norm,
-    rms_norm_unit, rms_norm_unit_inplace, round_bf16, sigmoid, softmax_inplace, swiglu_inplace,
+    RopeFreqs, WeightMatrix, attn_multi_head_step, gelu_approx, gemm, gemv, gemv_multi,
+    maybe_round_bf16, rms_norm, rms_norm_unit, rms_norm_unit_inplace, round_bf16, sigmoid,
+    swiglu_inplace,
 };
 use crate::transformer::LayerKvCache;
 
@@ -1024,30 +1025,24 @@ impl LoomFormerTrunk {
                 }
                 let q_row = &q_full[t * qk_stride..(t + 1) * qk_stride];
                 let mut scores = vec![0.0f32; cur_pos];
-                let mut horiz_h = vec![0.0f32; hd];
-                for h in 0..nh {
-                    let q_h = &q_row[h * qk_dim..(h + 1) * qk_dim];
-                    for src in 0..cur_pos {
-                        let k_h = &k_all
-                            [src * qk_stride + h * qk_dim..src * qk_stride + (h + 1) * qk_dim];
-                        scores[src] = dot_f32_slice(q_h, k_h);
-                    }
-                    softmax_inplace(&mut scores);
-                    maybe_round_bf16(&mut scores, bf16);
-                    horiz_h.fill(0.0);
-                    for src in 0..cur_pos {
-                        let prob = scores[src];
-                        let v_h = &v_all[src * d_model + h * hd..src * d_model + (h + 1) * hd];
-                        for j in 0..hd {
-                            horiz_h[j] += prob * v_h[j];
-                        }
-                    }
-                    maybe_round_bf16(&mut horiz_h, bf16);
-                    let out_h = &mut o_row[h * hd..(h + 1) * hd];
-                    for j in 0..hd {
-                        let sum = out_h[j] + horiz_h[j];
-                        out_h[j] = if bf16 { round_bf16(sum) } else { sum };
-                    }
+                let mut horiz = vec![0.0f32; d_model];
+                attn_multi_head_step(
+                    q_row,
+                    k_all,
+                    v_all,
+                    nh,
+                    qk_dim,
+                    hd,
+                    0,
+                    cur_pos,
+                    bf16,
+                    &mut scores,
+                    &mut horiz,
+                );
+                maybe_round_bf16(&mut horiz, bf16);
+                for (dst, &hv) in o_row.iter_mut().zip(&horiz) {
+                    let sum = *dst + hv;
+                    *dst = if bf16 { round_bf16(sum) } else { sum };
                 }
             };
 
@@ -1171,13 +1166,11 @@ impl LoomFormerTrunk {
     /// Single-patch incremental step (`O(1)` in patch count except attention dot products; zero heap allocs).
     #[allow(clippy::too_many_lines, clippy::similar_names)]
     pub fn step(&self, patch_latent: &[f32], cache: &mut LoomTrunkCache, out: &mut [f32]) {
-        let d_model = self.cfg.d_model;
         let nh = self.cfg.num_heads;
         let hd = self.cfg.head_dim();
         let dk = self.cfg.loom.d_k;
         let rdim = self.cfg.loom.rope_dim;
         let qk_dim = hd + rdim;
-        let qk_stride = nh * qk_dim;
         let pos = cache.pos;
         let bf16 = self.bf16_act;
         let sc = &mut cache.scratch;
@@ -1306,8 +1299,7 @@ impl LoomFormerTrunk {
                 &mut sc.qm_buf,
             );
 
-            gemv(&sc.h1, &mha.w_q, &mut sc.qr);
-            gemv(&sc.h1, &mha.w_k, &mut sc.kr);
+            gemv_multi(&sc.h1, &mut [(&mha.w_q, &mut sc.qr), (&mha.w_k, &mut sc.kr)]);
             maybe_round_bf16(&mut sc.qr, bf16);
             maybe_round_bf16(&mut sc.kr, bf16);
             self.rope.apply_heads_inplace(&mut sc.qr, nh, pos);
@@ -1337,30 +1329,23 @@ impl LoomFormerTrunk {
             sc.o_buf.copy_from_slice(&sc.o_m);
             if cur_pos > 0 {
                 sc.scores.resize(cur_pos, 0.0);
-                for h in 0..nh {
-                    let q_h = &sc.q_full[h * qk_dim..(h + 1) * qk_dim];
-                    for src in 0..cur_pos {
-                        let k_h =
-                            &kv.k[src * qk_stride + h * qk_dim..src * qk_stride + (h + 1) * qk_dim];
-                        sc.scores[src] = dot_f32_slice(q_h, k_h);
-                    }
-                    softmax_inplace(&mut sc.scores[..cur_pos]);
-                    maybe_round_bf16(&mut sc.scores[..cur_pos], bf16);
-                    let horiz_h = &mut sc.dx[..hd];
-                    horiz_h.fill(0.0);
-                    for src in 0..cur_pos {
-                        let prob = sc.scores[src];
-                        let v_h = &kv.v[src * d_model + h * hd..src * d_model + (h + 1) * hd];
-                        for j in 0..hd {
-                            horiz_h[j] += prob * v_h[j];
-                        }
-                    }
-                    maybe_round_bf16(horiz_h, bf16);
-                    let out_h = &mut sc.o_buf[h * hd..(h + 1) * hd];
-                    for j in 0..hd {
-                        let sum = out_h[j] + horiz_h[j];
-                        out_h[j] = if bf16 { round_bf16(sum) } else { sum };
-                    }
+                attn_multi_head_step(
+                    &sc.q_full,
+                    &kv.k,
+                    &kv.v,
+                    nh,
+                    qk_dim,
+                    hd,
+                    0,
+                    cur_pos,
+                    bf16,
+                    &mut sc.scores[..cur_pos],
+                    &mut sc.dx,
+                );
+                maybe_round_bf16(&mut sc.dx, bf16);
+                for (dst, &hv) in sc.o_buf.iter_mut().zip(&sc.dx) {
+                    let sum = *dst + hv;
+                    *dst = if bf16 { round_bf16(sum) } else { sum };
                 }
             }
             kv.push(&sc.k_full, &sc.v_cur);
@@ -1375,8 +1360,13 @@ impl LoomFormerTrunk {
             rms_norm(&sc.x_cur, &layer.ln_2, self.cfg.norm_eps, &mut sc.h2);
             maybe_round_bf16(&mut sc.h2, bf16);
             let fx_dim = layer.ffn_x.gate.out_dim;
-            gemv(&sc.h2, &layer.ffn_x.gate, &mut sc.ffn_gate[..fx_dim]);
-            gemv(&sc.h2, &layer.ffn_x.up, &mut sc.ffn_up[..fx_dim]);
+            gemv_multi(
+                &sc.h2,
+                &mut [
+                    (&layer.ffn_x.gate, &mut sc.ffn_gate[..fx_dim]),
+                    (&layer.ffn_x.up, &mut sc.ffn_up[..fx_dim]),
+                ],
+            );
             maybe_round_bf16(&mut sc.ffn_gate[..fx_dim], bf16);
             maybe_round_bf16(&mut sc.ffn_up[..fx_dim], bf16);
             swiglu_inplace(
@@ -1423,8 +1413,13 @@ impl LoomFormerTrunk {
                 );
 
                 let fm_dim = ffn_m.gate.out_dim;
-                gemv(&sc.h2, &ffn_m.gate, &mut sc.ffn_gate[..fm_dim]);
-                gemv(&sc.h2, &ffn_m.up, &mut sc.ffn_up[..fm_dim]);
+                gemv_multi(
+                    &sc.h2,
+                    &mut [
+                        (&ffn_m.gate, &mut sc.ffn_gate[..fm_dim]),
+                        (&ffn_m.up, &mut sc.ffn_up[..fm_dim]),
+                    ],
+                );
                 maybe_round_bf16(&mut sc.ffn_gate[..fm_dim], bf16);
                 maybe_round_bf16(&mut sc.ffn_up[..fm_dim], bf16);
                 swiglu_inplace(&mut sc.ffn_gate[..fm_dim], &sc.ffn_up[..fm_dim], 0.0, 0.0);

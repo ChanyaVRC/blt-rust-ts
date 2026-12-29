@@ -7,6 +7,7 @@ description = "Pure safe-Rust CPU inference engine for 30M ByteEntropyModel and 
 
 [dependencies]
 blt-bytes.workspace = true
+pulp.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
