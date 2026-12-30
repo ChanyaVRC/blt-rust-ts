@@ -32,6 +32,7 @@ from blt_rust_ts.repair.local_engine import (
     resolve_model_paths,
     run_wsl_generate_worker,
 )
+from blt_rust_ts.repair.noop_ban import VALID_NOOP_BAN_MODES, resolve_noop_ban_mode
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -90,6 +91,23 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=1,
         help="Number of <|diag|> feedback repair turns (1 = single-turn; 2+ = iterative compiler-feedback repair).",
+    )
+    noop_group = parser.add_mutually_exclusive_group()
+    noop_group.add_argument(
+        "--ban-noop",
+        action="store_true",
+        help="Enable decoder-side noop_span ban constraint.",
+    )
+    noop_group.add_argument(
+        "--no-ban-noop",
+        action="store_true",
+        help="Disable decoder-side noop_span ban constraint.",
+    )
+    parser.add_argument(
+        "--noop-ban-strategy",
+        choices=VALID_NOOP_BAN_MODES,
+        default=None,
+        help="Decoder-side noop_span ban strategy (off, fsm, rollback, rollback-fsm).",
     )
     parser.add_argument(
         "--temperature",
@@ -331,6 +349,11 @@ def main(
         parser.error("the following arguments are required: file")
 
     def _build_model() -> JaxRepairModel | WslGpuRepairModel:
+        noop_mode = resolve_noop_ban_mode(
+            bool(args.ban_noop),
+            bool(args.no_ban_noop),
+            args.noop_ban_strategy,
+        )
         paths = resolve_model_paths(
             preset=args.preset,
             weights=args.weights,
@@ -354,6 +377,7 @@ def main(
                 enable_fast_weights=not bool(args.no_fast_weights),
                 wsl_distro=args.wsl_distro,
                 wsl_python=args.wsl_python,
+                noop_ban=noop_mode,
             )
         if resolved == "cpu" and os.name != "nt":
             os.environ.setdefault("JAX_PLATFORMS", "cpu")
@@ -368,6 +392,7 @@ def main(
             enable_cache=not bool(args.no_cache),
             fast_weights_dir=args.fast_weights_dir,
             enable_fast_weights=not bool(args.no_fast_weights),
+            noop_ban=noop_mode,
         )
 
     is_batch = len(args.files) > 1 or Path(args.files[0]).is_dir()

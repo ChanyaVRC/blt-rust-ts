@@ -34,6 +34,7 @@ from blt_rust_ts.eval.verifier import (
     parse_ts_diagnostics,
 )
 from blt_rust_ts.repair.hunk import apply_hunk_patch
+from blt_rust_ts.repair.noop_ban import DEFAULT_NOOP_BAN_MODE, NoopBanMode
 from blt_rust_ts.repair.protocol import (
     build_turn2_repair_prompt,
     extract_repair_completion,
@@ -753,6 +754,7 @@ class JaxRepairModel:
         enable_cache: bool = True,
         fast_weights_dir: str | Path | None = None,
         enable_fast_weights: bool = True,
+        noop_ban: NoopBanMode = DEFAULT_NOOP_BAN_MODE,
     ) -> None:
         import jax
         from flax import nnx
@@ -768,6 +770,7 @@ class JaxRepairModel:
         self.cache_dir = configure_jax_compilation_cache(cache_dir, enabled=enable_cache)
         self.fast_weights_dir = Path(fast_weights_dir) if fast_weights_dir is not None else None
         self.enable_fast_weights = bool(enable_fast_weights)
+        self.noop_ban: NoopBanMode = noop_ban
         self.max_new_bytes = int(max_new_bytes)
         self.top_p = float(top_p)
         self.seq_len_override = seq_len
@@ -912,6 +915,7 @@ class JaxRepairModel:
             entropy_params=self.ent_params,
             tau=self.cfg.packer.entropy_threshold,
             delta_tau=self.cfg.packer.delta_threshold,
+            noop_ban=self.noop_ban,
         )
         self.last_generate_s += time.perf_counter() - t_gen0
         self.last_full_steps += int(getattr(gen, "last_full_steps", 0))
@@ -969,6 +973,7 @@ class WslGpuRepairModel:
         enable_fast_weights: bool = True,
         wsl_distro: str = DEFAULT_WSL_DISTRO,
         wsl_python: str | None = None,
+        noop_ban: NoopBanMode = DEFAULT_NOOP_BAN_MODE,
         wsl_runner: WslRunnerFn = _default_wsl_runner,
     ) -> None:
         self.paths = paths
@@ -983,8 +988,10 @@ class WslGpuRepairModel:
         self.enable_cache = bool(enable_cache)
         self.fast_weights_dir = Path(fast_weights_dir) if fast_weights_dir is not None else None
         self.enable_fast_weights = bool(enable_fast_weights)
+        self.noop_ban: NoopBanMode = noop_ban
         self.wsl_distro = wsl_distro
         self.wsl_python = wsl_python or default_wsl_python()
+        self.noop_ban: NoopBanMode = noop_ban
         self._wsl_runner = wsl_runner
 
         self.is_cpu = False
@@ -1027,6 +1034,7 @@ class WslGpuRepairModel:
             "seq_len": self.seq_len_override,
             "max_patches": self.max_patches_override,
             "gen_batch_size": self.gen_batch_size_override,
+            "noop_ban": self.noop_ban,
         }
 
     def _invoke_worker(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1167,6 +1175,7 @@ def run_wsl_generate_worker(stdin_text: str) -> str:
         enable_cache=bool(req.get("enable_cache", True)),
         fast_weights_dir=req.get("fast_weights_dir"),
         enable_fast_weights=bool(req.get("enable_fast_weights", True)),
+        noop_ban=req.get("noop_ban", DEFAULT_NOOP_BAN_MODE),
     )
     if "requests" in req:
         batch_results: list[dict[str, Any]] = []

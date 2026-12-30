@@ -26,6 +26,15 @@ from blt_rust_ts.patcher import (
     heuristic_byte_entropies,
 )
 from blt_rust_ts.repack import _as_pure_dict, repack_sequence_from_entropies
+from blt_rust_ts.repair.noop_ban import (
+    NoopBanFsm,
+    NoopBanMode,
+    StepChoice,
+    find_noop_span_range,
+    pick_min_margin_rollbacks,
+    record_step_choice,
+    sample_next_byte_masked,
+)
 
 Array = jax.Array
 
@@ -404,6 +413,7 @@ class BatchedByteGenerator:
         tau: float = 2.6,
         delta_tau: float = 1.5,
         forbid_pad: bool = True,
+        noop_ban: NoopBanMode = "off",
         log_prefix: str | None = None,
     ) -> list[GenerationResult]:
         """Generate completions for an arbitrary list of prompts in static-size chunks."""
@@ -457,6 +467,7 @@ class BatchedByteGenerator:
                 tau=tau,
                 delta_tau=delta_tau,
                 forbid_pad=forbid_pad,
+                noop_ban=noop_ban,
             )
             results.extend(chunk_res)
             if log_prefix:
@@ -483,6 +494,8 @@ class BatchedByteGenerator:
         tau: float,
         delta_tau: float,
         forbid_pad: bool,
+        noop_ban: NoopBanMode = "off",
+        _fsm_prefix: bytes = b"",
     ) -> list[GenerationResult]:
         n_active = len(chunk_prompts)
         bs = self.batch_size
@@ -490,6 +503,13 @@ class BatchedByteGenerator:
         generated = [bytearray() for _ in range(n_active)]
         finished = [False] * n_active
         rngs = [np.random.default_rng(s) for s in seeds]
+        use_fsm = noop_ban == "fsm"
+        record_choices = noop_ban in ("rollback", "rollback-fsm")
+        fsms = [
+            (NoopBanFsm.from_prefix(_fsm_prefix) if _fsm_prefix else NoopBanFsm()) if use_fsm else None
+            for _ in range(n_active)
+        ]
+        step_choices: list[list[StepChoice]] = [[] for _ in range(n_active)]
 
         padded_u8 = np.full((bs, self.seq_len), PAD_BYTE, dtype=np.uint8)
         b_batch = np.full((bs, self.seq_len), PAD_BYTE, dtype=np.uint8)
@@ -619,18 +639,97 @@ class BatchedByteGenerator:
             for i in range(n_active):
                 if finished[i]:
                     continue
-                next_byte = _sample_next_byte(
-                    logits_np[i],
-                    temperature=temps[i],
-                    top_p=top_p,
-                    rng=rngs[i],
-                    forbid_pad=forbid_pad,
-                )
+                fsm_i = fsms[i]
+                if fsm_i is not None:
+                    banned = fsm_i.forbidden_bytes()
+                    next_byte = sample_next_byte_masked(
+                        logits_np[i],
+                        temperature=temps[i],
+                        top_p=top_p,
+                        rng=rngs[i],
+                        forbid_pad=forbid_pad,
+                        forbidden=banned,
+                    )
+                else:
+                    next_byte = _sample_next_byte(
+                        logits_np[i],
+                        temperature=temps[i],
+                        top_p=top_p,
+                        rng=rngs[i],
+                        forbid_pad=forbid_pad,
+                    )
+                if record_choices:
+                    step_choices[i].append(
+                        record_step_choice(logits_np[i], next_byte, forbid_pad=forbid_pad)
+                    )
                 if next_byte == EOS_BYTE:
                     finished[i] = True
                     continue
                 generated[i].append(next_byte)
                 cur_bufs[i].append(next_byte)
+                if fsm_i is not None:
+                    fsm_i.advance(next_byte)
+
+        # Strategy B (and B+A): if unconstrained pass emitted `noop_span`, roll back to
+        # the minimum-margin byte position (top-2 candidates) and re-decode the suffix.
+        if record_choices:
+            use_fsm_retry = noop_ban == "rollback-fsm"
+            for i in range(n_active):
+                noop = find_noop_span_range(generated[i], stopped_on_eos=finished[i])
+                if noop is None:
+                    continue
+                cands = pick_min_margin_rollbacks(noop, step_choices[i], max_candidates=2)
+                escaped_bytes: bytearray | None = None
+                escaped_eos = False
+                for attempt_idx, cand in enumerate(cands):
+                    prefix_gen = bytearray(generated[i][: cand.pos])
+                    prefix_gen.append(cand.alt_byte)
+                    remaining = max(0, max_new_bytes - len(prefix_gen))
+                    retry_prompt = chunk_prompts[i] + bytes(prefix_gen)
+                    retry_mode: NoopBanMode = "fsm" if use_fsm_retry else "off"
+                    retry_res = self._generate_chunk(
+                        pure_params,
+                        [retry_prompt],
+                        max_new_bytes=remaining,
+                        temps=[temps[i]],
+                        top_p=top_p,
+                        seeds=[seeds[i] + (attempt_idx + 1) * 1_000_003],
+                        pure_entropy=pure_entropy,
+                        tau=tau,
+                        delta_tau=delta_tau,
+                        forbid_pad=forbid_pad,
+                        noop_ban=retry_mode,
+                        _fsm_prefix=bytes(prefix_gen) if use_fsm_retry else b"",
+                    )[0]
+                    cand_gen = bytearray(prefix_gen)
+                    cand_gen.extend(retry_res.generated_bytes)
+                    escaped_bytes = cand_gen
+                    escaped_eos = retry_res.stopped_on_eos
+                    if find_noop_span_range(cand_gen, stopped_on_eos=escaped_eos) is None:
+                        break
+                if escaped_bytes is not None:
+                    if (
+                        use_fsm_retry
+                        and find_noop_span_range(escaped_bytes, stopped_on_eos=escaped_eos) is not None
+                    ):
+                        fb = self._generate_chunk(
+                            pure_params,
+                            [chunk_prompts[i]],
+                            max_new_bytes=max_new_bytes,
+                            temps=[temps[i]],
+                            top_p=top_p,
+                            seeds=[seeds[i]],
+                            pure_entropy=pure_entropy,
+                            tau=tau,
+                            delta_tau=delta_tau,
+                            forbid_pad=forbid_pad,
+                            noop_ban="fsm",
+                        )[0]
+                        generated[i] = bytearray(fb.generated_bytes)
+                        finished[i] = fb.stopped_on_eos
+                    else:
+                        generated[i] = escaped_bytes
+                        finished[i] = escaped_eos
 
         out: list[GenerationResult] = []
         for i in range(n_active):
