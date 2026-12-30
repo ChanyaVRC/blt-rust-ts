@@ -33,7 +33,7 @@ def test_cli_parser_defaults_and_flags() -> None:
     assert args.preset == "phase7b"
     args_p9 = parser.parse_args(["demo.rs", "--preset", "phase9"])
     assert args_p9.preset == "phase9"
-    assert args.k == 1
+    assert args.k == 4
     assert args.apply is False
     assert args.backup is False
     assert args.json_output is False

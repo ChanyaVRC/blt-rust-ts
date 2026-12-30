@@ -141,8 +141,8 @@ enum Commands {
         /// Directory containing `.bltw`/`.bltq` fast-weights caches (auto-resolved via CLI -> env -> config.toml -> CWD).
         #[arg(long = "cache-dir", alias = "fast-weights-dir")]
         fast_weights_dir: Option<PathBuf>,
-        /// Number of candidates (`1` = greedy; `>1` = KV-shared Best-of-K with seeded temperature sampling + verifier rerank).
-        #[arg(long, default_value_t = 1)]
+        /// Number of candidates (`1` = greedy; `>1` = KV-shared Best-of-K with seeded temperature sampling + verifier rerank; default: Adaptive `4`).
+        #[arg(long, default_value_t = 4)]
         k: usize,
         /// Enable Adaptive Best-of-K early exit (default ON: stop after candidate 0 if clean pass).
         #[arg(long, conflicts_with = "no_adaptive_k")]
@@ -962,6 +962,7 @@ mod tests {
             Commands::Repair {
                 preset: PresetArg::Phase7b,
                 quant: QuantArg::Q8,
+                k: 4,
                 turns: 1,
                 threads: None,
                 ..

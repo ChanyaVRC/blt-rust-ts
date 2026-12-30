@@ -84,8 +84,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--k",
         type=int,
-        default=1,
-        help="Number of candidates (1 = greedy; >1 = Best-of-K: 1 greedy + k-1 sampled).",
+        default=4,
+        help="Number of candidates (1 = greedy; >1 = Adaptive Best-of-K: 1 greedy + up to k-1 sampled; default: 4).",
     )
     adaptive_group = parser.add_mutually_exclusive_group()
     adaptive_group.add_argument(
