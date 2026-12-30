@@ -95,6 +95,8 @@ pub struct GenerationResult {
     pub cached_steps: usize,
     pub noop_ban_triggered: bool,
     pub noop_rollbacks: usize,
+    pub sum_logprob: f64,
+    pub mean_logprob: f64,
 }
 
 /// Prefill timing and patch summary.
@@ -443,6 +445,7 @@ impl BltModel {
         } else {
             Vec::new()
         };
+        let mut step_logprobs: Vec<f64> = Vec::with_capacity(spec.max_new_bytes);
 
         for step_idx in 0..spec.max_new_bytes {
             let next_byte = if let Some(ref f) = fsm {
@@ -486,6 +489,9 @@ impl BltModel {
                 )
             };
 
+            let lp = byte_log_prob(&session.last_logits, next_byte, spec.forbid_pad);
+            step_logprobs.push(lp);
+
             if record_choices {
                 step_choices.push(record_step_choice(
                     &session.last_logits,
@@ -512,19 +518,28 @@ impl BltModel {
             }
         }
 
+        let mut sum_logprob: f64 = step_logprobs.iter().sum();
+        let mut lp_count: usize = step_logprobs.len();
+
         // Strategy B (and B+A): if first pass produced `noop_span`, roll back to the
         // minimum-margin byte position (trying top-2 candidates) and re-decode the suffix.
         if record_choices && let Some(noop) = find_noop_span_range(&generated, stopped_on_eos) {
             let prompt_bytes = session.bytes[..prompt_len].to_vec();
             let candidates = pick_min_margin_rollbacks(&noop, &step_choices, 2);
             let use_fsm_on_retry = spec.noop_ban == NoopBanMode::RollbackWithFsm;
-            let mut escaped: Option<(Vec<u8>, bool)> = None;
+            let mut escaped: Option<(Vec<u8>, bool, f64, usize)> = None;
 
             for (attempt_idx, cand) in candidates.iter().enumerate() {
                 noop_rollbacks += 1;
                 let mut prefix_gen = generated[..cand.pos].to_vec();
                 prefix_gen.push(cand.alt_byte);
                 let remaining = spec.max_new_bytes.saturating_sub(prefix_gen.len());
+                let mut retry_sum_lp: f64 = step_logprobs[..cand.pos].iter().sum();
+                // Exact alt-byte log-prob from recorded margin relative to chosen byte at `cand.pos`.
+                if let Some(&orig_lp) = step_logprobs.get(cand.pos) {
+                    retry_sum_lp += orig_lp - f64::from(cand.margin);
+                }
+                let mut retry_lp_count = cand.pos + 1;
 
                 let mut full_prefix = Vec::with_capacity(prompt_bytes.len() + prefix_gen.len());
                 full_prefix.extend_from_slice(&prompt_bytes);
@@ -559,6 +574,8 @@ impl BltModel {
                             &mut retry_rng,
                         )
                     };
+                    retry_sum_lp += byte_log_prob(&retry_session.last_logits, b, spec.forbid_pad);
+                    retry_lp_count += 1;
                     if b == EOS_BYTE {
                         retry_eos = true;
                         break;
@@ -578,13 +595,13 @@ impl BltModel {
                 }
 
                 let still_noop = find_noop_span_range(&prefix_gen, retry_eos).is_some();
-                escaped = Some((prefix_gen, retry_eos));
+                escaped = Some((prefix_gen, retry_eos, retry_sum_lp, retry_lp_count));
                 if !still_noop {
                     break;
                 }
             }
 
-            if let Some((new_gen, new_eos)) = escaped {
+            if let Some((new_gen, new_eos, new_sum_lp, new_lp_count)) = escaped {
                 let still_noop = find_noop_span_range(&new_gen, new_eos).is_some();
                 if still_noop && spec.noop_ban == NoopBanMode::RollbackWithFsm {
                     // Final fallback: pure FSM Terminator Ban from prompt.
@@ -600,10 +617,14 @@ impl BltModel {
                     stopped_on_eos = fb_res.stopped_on_eos;
                     full_steps += fb_res.full_steps;
                     cached_steps += fb_res.cached_steps;
+                    sum_logprob = fb_res.sum_logprob;
+                    lp_count = generated.len() + usize::from(stopped_on_eos);
                     noop_ban_triggered = true;
                 } else {
                     generated = new_gen;
                     stopped_on_eos = new_eos;
+                    sum_logprob = new_sum_lp;
+                    lp_count = new_lp_count;
                     noop_ban_triggered = true;
                 }
             }
@@ -612,6 +633,11 @@ impl BltModel {
         let generate_s = t0.elapsed().as_secs_f64();
         let text = decode_bytes(&generated, false, true);
         let num_generated_bytes = generated.len();
+        let mean_logprob = if lp_count > 0 {
+            sum_logprob / (lp_count as f64)
+        } else {
+            0.0
+        };
         GenerationResult {
             generated_bytes: generated,
             text,
@@ -623,6 +649,8 @@ impl BltModel {
             cached_steps,
             noop_ban_triggered,
             noop_rollbacks,
+            sum_logprob,
+            mean_logprob,
         }
     }
 
@@ -792,4 +820,88 @@ pub fn sample_next_byte(
         }
     }
     order[keep_count.saturating_sub(1)] as u8
+}
+
+/// Compute exact natural log-probability `log softmax(logits)[byte]` with optional `PAD_BYTE` masking.
+pub fn byte_log_prob(logits: &[f32], byte: u8, forbid_pad: bool) -> f64 {
+    debug_assert_eq!(logits.len(), VOCAB_SIZE);
+    let target_idx = usize::from(byte);
+    if forbid_pad && byte == PAD_BYTE {
+        return -50.0;
+    }
+    let mut max_v = f64::NEG_INFINITY;
+    for (i, &raw) in logits.iter().enumerate() {
+        if forbid_pad && i == usize::from(PAD_BYTE) {
+            continue;
+        }
+        let v = f64::from(raw);
+        if v.is_finite() && v > max_v {
+            max_v = v;
+        }
+    }
+    if !max_v.is_finite() {
+        return -50.0;
+    }
+    let mut sum_exp = 0.0f64;
+    for (i, &raw) in logits.iter().enumerate() {
+        if forbid_pad && i == usize::from(PAD_BYTE) {
+            continue;
+        }
+        let v = f64::from(raw);
+        if v.is_finite() {
+            sum_exp += (v - max_v).exp();
+        }
+    }
+    if !sum_exp.is_finite() || sum_exp <= 0.0 {
+        return -50.0;
+    }
+    let target_v = f64::from(logits[target_idx]);
+    if !target_v.is_finite() {
+        return -50.0;
+    }
+    target_v - (max_v + sum_exp.ln())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_log_prob_computes_exact_log_softmax_and_respects_pad_mask() {
+        let mut logits = [-100.0f32; VOCAB_SIZE];
+        logits[usize::from(b'a')] = 2.0;
+        logits[usize::from(b'b')] = 2.0;
+        logits[usize::from(PAD_BYTE)] = 10.0;
+
+        // With forbid_pad = true, PAD_BYTE is excluded so 'a' and 'b' tie at p = 0.5 => ln(0.5)
+        let lp_a = byte_log_prob(&logits, b'a', true);
+        let lp_b = byte_log_prob(&logits, b'b', true);
+        assert!((lp_a - 0.5f64.ln()).abs() < 1e-6, "got {lp_a}");
+        assert!((lp_b - 0.5f64.ln()).abs() < 1e-6, "got {lp_b}");
+        assert!((byte_log_prob(&logits, PAD_BYTE, true) + 50.0).abs() < 1e-9);
+
+        // With forbid_pad = false, PAD_BYTE dominates so 'a' has logprob ~ -8.0
+        let lp_a_unmasked = byte_log_prob(&logits, b'a', false);
+        assert!(lp_a_unmasked < -7.5, "expected < -7.5, got {lp_a_unmasked}");
+    }
+
+    #[test]
+    fn seeded_sampling_is_reproducible_across_runs_and_temperatures() {
+        let mut logits = [-10.0f32; VOCAB_SIZE];
+        logits[usize::from(b'x')] = 3.0;
+        logits[usize::from(b'y')] = 2.4;
+        logits[usize::from(b'z')] = 1.9;
+
+        for temp in [0.0f32, 0.35, 0.55, 0.75] {
+            let mut rng1 = SimpleRng::new(12345);
+            let mut rng2 = SimpleRng::new(12345);
+            let seq1: Vec<u8> = (0..16)
+                .map(|_| sample_next_byte(&logits, temp, 0.95, true, &mut rng1))
+                .collect();
+            let seq2: Vec<u8> = (0..16)
+                .map(|_| sample_next_byte(&logits, temp, 0.95, true, &mut rng2))
+                .collect();
+            assert_eq!(seq1, seq2);
+        }
+    }
 }

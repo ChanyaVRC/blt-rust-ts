@@ -17,7 +17,7 @@ pub mod transformer;
 
 pub use blt::{
     BltConfig, BltModel, BltSession, CandidateSpec, GenerationResult, PrefillStats, SimpleRng,
-    sample_next_byte,
+    byte_log_prob, sample_next_byte,
 };
 pub use bltw::{BltwError, BltwFile, TensorDtype, TensorMeta};
 pub use entropy::{
