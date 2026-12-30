@@ -791,4 +791,122 @@ mod tests {
         let s_high = compute_rerank_score(0.80, 0.02, -0.2);
         assert!(s_high > s_low);
     }
+
+    #[test]
+    fn api_guard_mode_as_str_and_rerank_formula_exact_values() {
+        assert_eq!(ApiGuardMode::Prefer.as_str(), "prefer");
+        assert_eq!(ApiGuardMode::Strict.as_str(), "strict");
+        assert_eq!(ApiGuardMode::Off.as_str(), "off");
+
+        // Exact temperature scaling for non-default and zero base_temp, plus high c_idx clamp.
+        assert!((candidate_temperature(1, 0.0) - 0.35).abs() < 1e-6);
+        assert!((candidate_temperature(1, 1.30) - 0.70).abs() < 1e-6);
+        assert!((candidate_temperature(2, 0.325) - 0.275).abs() < 1e-6);
+        assert!((candidate_temperature(6, 0.65) - 0.85).abs() < 1e-6);
+
+        // Exact compute_rerank_score values including non-finite mean_logprob penalty (-0.10).
+        let exact = compute_rerank_score(0.80, 0.02, -1.0);
+        assert!((exact - 0.80).abs() < 1e-9, "got {exact}");
+        let non_finite = compute_rerank_score(0.80, 0.02, f64::NAN);
+        assert!((non_finite - 0.72).abs() < 1e-9, "got {non_finite}");
+    }
+
+    #[test]
+    fn strip_comments_preserves_strings_escapes_and_handles_line_and_block_comments() {
+        let ts = concat!(
+            "const a = \"http://x/*y\\\"//z\"; // trailing comment\n",
+            "const b = 'a\\'//b/*c';\n",
+            "const c = `t\\`//d/*e`;\n",
+            "/* block\nline2 */const d = 1;\n",
+            "const e = 2; // eof_no_newline",
+        );
+        let stripped = strip_comments("typescript", ts);
+        assert!(stripped.contains("\"http://x/*y\\\"//z\""));
+        assert!(stripped.contains("'a\\'//b/*c'"));
+        assert!(stripped.contains("`t\\`//d/*e`"));
+        assert!(!stripped.contains("trailing comment"));
+        assert!(!stripped.contains("line2"));
+        assert!(!stripped.contains("eof_no_newline"));
+        assert!(stripped.contains("const d = 1;"));
+        assert_eq!(stripped.lines().count(), ts.lines().count());
+
+        // Unterminated block comment at EOF should be stripped cleanly without panic.
+        assert_eq!(
+            strip_comments("typescript", "const x = 1; /* open"),
+            "const x = 1; "
+        );
+
+        // Rust single-quote lifetimes stay intact while double-quoted strings preserve // and escapes.
+        let rs = "let s = \"a\\\"//b\"; // cut\npub fn f<'a>(x: &'a str) -> &'a str { x }\n";
+        let rs_clean = strip_comments("rust", rs);
+        assert!(rs_clean.contains("\"a\\\"//b\""));
+        assert!(!rs_clean.contains("cut"));
+        assert!(rs_clean.contains("'a"));
+    }
+
+    #[test]
+    fn collect_header_handles_nested_braces_in_parens_brackets_and_ts_arrows() {
+        let ts = concat!(
+            "export const mapper: (x: number) => number = (x) => x + 1;\n",
+            "export function withOpts(opts: { a: number }, arr: [{ b: string }]): number {\n",
+            "  return opts.a + arr.length;\n",
+            "}\n",
+        );
+        let sigs = extract_public_signatures("typescript", ts);
+        assert_eq!(sigs.len(), 2);
+        assert_eq!(sigs[0].header, "export const mapper: (x: number) => number");
+        assert_eq!(
+            sigs[1].header,
+            "export function withOpts(opts: { a: number }, arr: [{ b: string }]): number"
+        );
+
+        // Rust pub type stops at ';', not '{', and check_public_api_preserved distinguishes removed vs changed by kind+name.
+        let rs_orig =
+            "pub type Alias = i32;\npub struct Foo { pub x: i32 }\npub fn Foo() -> i32 { 1 }\n";
+        let rs_removed_fn = "pub type Alias = i32;\npub struct Foo { pub x: i32 }\n";
+        let rep = check_public_api_preserved("rust", rs_orig, rs_removed_fn);
+        assert!(!rep.api_preserved);
+        assert_eq!(rep.violations, vec!["removed(pub fn Foo() -> i32)"]);
+    }
+
+    #[test]
+    fn assess_quality_handles_escapes_all_throw_keywords_and_dedup_signals() {
+        // Escaped quotes inside string literal should not falsely match "null"
+        let orig = "export function f(x: string | null): string { return x.trim(); }\n";
+        let escaped_non_null = "export function f(x: string | null): string { const s = \"a\\\"null\"; return (x ?? '').trim() + s; }\n";
+        assert!(!assess_quality("typescript", orig, escaped_non_null).has_unnatural_stub);
+
+        // Unclosed quote should not count as matching literal
+        assert_eq!(
+            count_exact_string_literal("typescript", "let s = \"null", "null"),
+            0
+        );
+
+        // All throw stub keywords: todo, stub, unimplemented
+        for msg in ["todo", "stub", "unimplemented"] {
+            let cand = format!(
+                "export function f(x: string | null): string {{ throw new Error(\"{msg}\"); }}\n"
+            );
+            let q = assess_quality("typescript", orig, &cand);
+            assert!(q.has_unnatural_stub, "expected stub for {msg}");
+            assert_eq!(q.stub_reasons, vec!["added_unimplemented_throw"]);
+        }
+
+        // Unchanged code yields zero idiomatic bonus (no >= leak)
+        let q_same = assess_quality("typescript", orig, orig);
+        assert_eq!(q_same.idiomatic_bonus, 0.0);
+        assert_eq!(q_same.idiomatic_signals.len(), 0);
+
+        // Both return '' and return "" map to single deduplicated signal label
+        let dup_sig = "export function f(x: string | null): string { if (!x) return ''; if (x === 'a') return \"\"; return x; }\n";
+        let q_dup = assess_quality("typescript", orig, dup_sig);
+        assert_eq!(
+            q_dup
+                .idiomatic_signals
+                .iter()
+                .filter(|s| s.as_str() == "empty_string_fallback")
+                .count(),
+            1
+        );
+    }
 }

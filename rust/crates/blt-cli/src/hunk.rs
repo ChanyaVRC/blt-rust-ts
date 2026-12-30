@@ -1265,4 +1265,33 @@ mod tests {
             format!("[apply_error: span_not_found(L8)]\n{diag}")
         );
     }
+
+    #[test]
+    fn turn2_case_as_str_and_guard_prompt_budget_boundary() {
+        assert_eq!(Turn2Case::CompileFail.as_str(), "compile_fail");
+        assert_eq!(Turn2Case::ApplyFail.as_str(), "apply_fail");
+        assert_eq!(Turn2Case::CheatRejected.as_str(), "cheat_rejected");
+        assert_eq!(Turn2Case::ApiGuard.as_str(), "api_guard");
+        assert_eq!(Turn2Case::QualityGuard.as_str(), "quality_guard");
+
+        let code = "pub fn f(x: i32) -> i32 {\n    x\n}\n";
+        let orig_diag = "f.rs:2:5: error[E0308]: line one\nf.rs:2:5: error[E0308]: line two with extra detail\n";
+        let hdr = "[api_guard: preserve public signature `pub fn f(x: i32) -> i32`; fix body]";
+        let tight_limit =
+            6 + "f.rs".len() + format_numbered_source(code).len() + hdr.len() + 1 + 40;
+        let spec = build_turn2_guard_prompt(
+            "f.rs",
+            code,
+            orig_diag,
+            Turn2Case::ApiGuard,
+            hdr,
+            Some(tight_limit),
+        );
+        assert_eq!(spec.case, Turn2Case::ApiGuard);
+        assert!(spec.turn2_diag.starts_with(hdr));
+        assert!(spec.prompt_bytes.len() <= tight_limit);
+        // Should keep line 1 of orig_diag and clip line 2 rather than dropping everything
+        assert!(spec.turn2_diag.contains("line one"));
+        assert!(!spec.turn2_diag.contains("line two"));
+    }
 }
