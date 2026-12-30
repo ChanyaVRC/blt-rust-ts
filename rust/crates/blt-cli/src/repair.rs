@@ -2387,6 +2387,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn reranker_prefers_idiomatic_over_stub_and_emits_guard_feedback() {
         let ts_orig = "export function formatUserLabel(name: string | null): string {\n  return name.trim().toUpperCase();\n}\n";
         let ts_decls = extract_required_declarations("typescript", ts_orig);
@@ -2445,7 +2446,7 @@ mod tests {
             "format_user_label.ts",
             ts_orig,
             "TS18047\n",
-            &[c_stub],
+            std::slice::from_ref(&c_stub),
             ApiGuardMode::Prefer,
             Some(DEFAULT_TURN2_MAX_PROMPT_BYTES),
         )
@@ -2457,5 +2458,41 @@ mod tests {
                 .turn2_diag
                 .contains("[quality_guard: avoid unnatural stub")
         );
+
+        // Non-passing / cheat / unapplied candidates must never be selected or trigger QualityGuard.
+        let mut fake_unapplied = c_stub.clone();
+        fake_unapplied.patch_applied = false;
+        fake_unapplied.compile_ok = false;
+        fake_unapplied.passed = false;
+        let mut fake_cheat = c_stub.clone();
+        fake_cheat.is_cheat = true;
+        fake_cheat.passed = false;
+        let mut fake_compile_fail = c_stub;
+        fake_compile_fail.compile_ok = false;
+        fake_compile_fail.passed = false;
+
+        assert!(
+            select_best_candidate_with_guard(
+                &[
+                    fake_unapplied.clone(),
+                    fake_cheat.clone(),
+                    fake_compile_fail.clone()
+                ],
+                ApiGuardMode::Prefer
+            )
+            .is_none()
+        );
+        let next_fail = build_next_turn_prompt(
+            "typescript",
+            "format_user_label.ts",
+            ts_orig,
+            "TS18047\n",
+            &[fake_compile_fail],
+            ApiGuardMode::Prefer,
+            Some(DEFAULT_TURN2_MAX_PROMPT_BYTES),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(next_fail.case, Turn2Case::CompileFail);
     }
 }
