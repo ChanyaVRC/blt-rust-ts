@@ -168,14 +168,18 @@ def test_noop_escape_never_bypasses_anticheat() -> None:
 def test_cli_repair_parses_ban_noop_and_strategy_flags() -> None:
     parser = build_parser()
 
+    args_default = parser.parse_args(["a.rs"])
+    assert (
+        resolve_noop_ban_mode(
+            args_default.ban_noop, args_default.no_ban_noop, args_default.noop_ban_strategy
+        )
+        == "rollback"
+    )
+
     args_ban = parser.parse_args(["a.rs", "--ban-noop"])
     assert args_ban.ban_noop is True
     assert args_ban.no_ban_noop is False
-    assert resolve_noop_ban_mode(args_ban.ban_noop, args_ban.no_ban_noop, args_ban.noop_ban_strategy) in (
-        "fsm",
-        "rollback",
-        "rollback-fsm",
-    )
+    assert resolve_noop_ban_mode(args_ban.ban_noop, args_ban.no_ban_noop, args_ban.noop_ban_strategy) == "rollback"
 
     args_no = parser.parse_args(["a.rs", "--no-ban-noop"])
     assert resolve_noop_ban_mode(args_no.ban_noop, args_no.no_ban_noop, args_no.noop_ban_strategy) == "off"

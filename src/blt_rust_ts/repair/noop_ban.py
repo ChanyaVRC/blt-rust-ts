@@ -16,7 +16,7 @@ NoopBanMode = Literal["off", "fsm", "rollback", "rollback-fsm"]
 VALID_NOOP_BAN_MODES: tuple[NoopBanMode, ...] = ("off", "fsm", "rollback", "rollback-fsm")
 
 DEFAULT_NOOP_BAN_STRATEGY: NoopBanMode = "rollback"
-DEFAULT_NOOP_BAN_MODE: NoopBanMode = "off"
+DEFAULT_NOOP_BAN_MODE: NoopBanMode = "rollback"
 
 
 def resolve_noop_ban_mode(

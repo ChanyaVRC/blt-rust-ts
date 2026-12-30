@@ -243,18 +243,8 @@ impl NativeRepairEngine {
 }
 
 fn default_fast_weights_dir() -> PathBuf {
-    if let Ok(env_dir) = std::env::var("BLT_FAST_WEIGHTS_DIR")
-        && !env_dir.trim().is_empty()
-    {
-        return PathBuf::from(env_dir.trim());
-    }
-    let f_dir = PathBuf::from("F:/cache/blt-rust-ts/fast-weights");
-    if f_dir.is_dir() {
-        return f_dir;
-    }
-    std::env::temp_dir()
-        .join("blt-rust-ts")
-        .join("fast-weights")
+    let (_, cfg) = crate::config::load_user_config();
+    crate::config::resolve_cache_dir(None, &cfg).path
 }
 
 fn find_bltw_by_stem(dir: &Path, stem: &str) -> Option<PathBuf> {
@@ -425,9 +415,12 @@ impl TempDirGuard {
         {
             PathBuf::from(env_tmp.trim())
         } else {
-            let f_data = PathBuf::from("F:/source/blt-rust-ts/data");
-            if cfg!(windows) && f_data.is_dir() {
-                f_data.join("tmp_verify")
+            let (_, cfg) = crate::config::load_user_config();
+            if cfg!(windows)
+                && let Some(dd) = crate::config::resolve_data_dir(&cfg)
+                && dd.path.is_dir()
+            {
+                dd.path.join("tmp_verify")
             } else {
                 std::env::temp_dir()
             }
@@ -449,7 +442,7 @@ impl Drop for TempDirGuard {
     }
 }
 
-fn find_rustc_program() -> String {
+pub(crate) fn find_rustc_program() -> String {
     if let Ok(env_bin) = std::env::var("BLT_RUSTC_BIN")
         && Path::new(env_bin.trim()).is_file()
     {
@@ -458,11 +451,23 @@ fn find_rustc_program() -> String {
     "rustc".to_string()
 }
 
-fn find_tsc_program() -> (String, Vec<String>) {
+pub(crate) fn find_tsc_program() -> (String, Vec<String>) {
     if let Ok(env_bin) = std::env::var("BLT_TSC_BIN")
         && Path::new(env_bin.trim()).is_file()
     {
         return (env_bin.trim().to_string(), Vec::new());
+    }
+    let (_, cfg) = crate::config::load_user_config();
+    if let Some(dd) = crate::config::resolve_data_dir(&cfg) {
+        for rel in [
+            "tools/ts/node_modules/.bin/tsc.cmd",
+            "tools/ts/node_modules/.bin/tsc",
+        ] {
+            let cand = dd.path.join(rel);
+            if cand.is_file() {
+                return (cand.display().to_string(), Vec::new());
+            }
+        }
     }
     let candidates = [
         "F:/source/blt-rust-ts/data/tools/ts/node_modules/.bin/tsc.cmd",
@@ -474,6 +479,19 @@ fn find_tsc_program() -> (String, Vec<String>) {
         if Path::new(c).is_file() {
             return (c.to_string(), Vec::new());
         }
+    }
+    if cfg!(windows) {
+        if let Ok(path_var) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                for name in ["tsc.cmd", "tsc.exe"] {
+                    let cand = dir.join(name);
+                    if cand.is_file() {
+                        return (cand.display().to_string(), Vec::new());
+                    }
+                }
+            }
+        }
+        return ("tsc.cmd".to_string(), Vec::new());
     }
     ("tsc".to_string(), Vec::new())
 }

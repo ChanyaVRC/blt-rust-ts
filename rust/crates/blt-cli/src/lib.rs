@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod anticheat;
+pub mod config;
 pub mod hunk;
 pub mod repair;
 
@@ -21,6 +22,7 @@ use blt_verifier::{Language, SystemCommandRunner, VerifyConfig, verify_workspace
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
+use crate::config::{render_doctor_human, run_doctor};
 use crate::repair::{
     ModelPreset, RepairOptions, render_batch_human, render_single_human, run_eval_jsonl,
     run_repair_targets,
@@ -134,8 +136,8 @@ enum Commands {
         /// Path to 30M entropy patcher `.bltw` archive (auto-detected by default; pass `none` to disable).
         #[arg(long)]
         entropy_weights: Option<String>,
-        /// Directory containing `.bltw` fast-weights caches (default: `F:/cache/blt-rust-ts/fast-weights`).
-        #[arg(long)]
+        /// Directory containing `.bltw`/`.bltq` fast-weights caches (auto-resolved via CLI -> env -> config.toml -> CWD).
+        #[arg(long = "cache-dir", alias = "fast-weights-dir")]
         fast_weights_dir: Option<PathBuf>,
         /// Number of candidates (`1` = greedy; `>1` = Best-of-K with seeded temperature sampling + verifier rerank).
         #[arg(long, default_value_t = 1)]
@@ -191,6 +193,27 @@ enum Commands {
         /// Optional path to write JSON report (especially useful with `--eval-jsonl`).
         #[arg(long)]
         out_json: Option<PathBuf>,
+    },
+    /// Inspect `blt-cli` version, defaults, resolved weights/.bltq caches, and `rustc`/`tsc` availability.
+    Doctor {
+        /// Built-in 500M model preset to check (`phase7b` [default], `rft-r2`, `surgery`, `ortho`, or `phase7`).
+        #[arg(long, value_enum, default_value_t = PresetArg::Phase7b)]
+        preset: PresetArg,
+        /// Weight quantization mode to check (`q8` [default], `bf16`, or `q4`).
+        #[arg(long, value_enum, default_value_t = QuantArg::Q8)]
+        quant: QuantArg,
+        /// Explicit path to a 500M `.bltw` weights archive (overrides `--preset`).
+        #[arg(long)]
+        weights: Option<PathBuf>,
+        /// Path to 30M entropy patcher `.bltw` archive (auto-detected by default; pass `none` to disable).
+        #[arg(long)]
+        entropy_weights: Option<String>,
+        /// Explicit directory containing `.bltw`/`.bltq` fast-weights caches.
+        #[arg(long = "cache-dir", alias = "fast-weights-dir")]
+        cache_dir: Option<PathBuf>,
+        /// Emit machine-readable JSON output to stdout.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -283,8 +306,9 @@ impl From<NoopBanArg> for NoopBanMode {
 /// Default `noop_span` ban strategy when `--ban-noop` is active.
 pub const DEFAULT_NOOP_BAN_STRATEGY: NoopBanMode = NoopBanMode::MinMarginRollback;
 /// Default `noop_span` ban mode when neither `--ban-noop` nor `--no-ban-noop` is passed.
-/// (Finalized after the 128-task local ablation evidence gate.)
-pub const DEFAULT_NOOP_BAN_MODE: NoopBanMode = NoopBanMode::Off;
+/// Promoted to Strategy B (`MinMarginRollback`) per 128-task local ablation (`68 -> 69/128` Full Behavioral,
+/// `79 -> 80/128` Compile+AC, `noop_span 24 -> 0`, `0/128` cheat). Pass `--no-ban-noop` to disable.
+pub const DEFAULT_NOOP_BAN_MODE: NoopBanMode = NoopBanMode::MinMarginRollback;
 
 fn resolve_noop_ban_mode(
     ban_noop: bool,
@@ -511,6 +535,35 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     ExitCode::FAILURE
                 })
             }
+        }
+        Commands::Doctor {
+            preset,
+            quant,
+            weights,
+            entropy_weights,
+            cache_dir,
+            json,
+        } => {
+            let report = run_doctor(
+                preset.into(),
+                quant.into(),
+                1,
+                DEFAULT_NOOP_BAN_MODE,
+                weights,
+                entropy_weights,
+                cache_dir.as_deref(),
+            );
+            if json {
+                let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+                println!("{text}");
+            } else {
+                println!("{}", render_doctor_human(&report));
+            }
+            Ok(if report.healthy {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
         }
     }
 }
@@ -942,6 +995,10 @@ mod tests {
             }
         ));
         assert_eq!(
+            resolve_noop_ban_mode(false, false, None),
+            NoopBanMode::MinMarginRollback
+        );
+        assert_eq!(
             resolve_noop_ban_mode(true, false, None),
             DEFAULT_NOOP_BAN_STRATEGY
         );
@@ -988,5 +1045,45 @@ mod tests {
             Cli::try_parse_from(["blt-cli", "repair", "a.rs", "--ban-noop", "--no-ban-noop"])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn cli_parses_doctor_and_cache_dir_alias() {
+        let doc = Cli::try_parse_from(["blt-cli", "doctor", "--json"]).unwrap();
+        assert!(matches!(
+            doc.command,
+            Commands::Doctor {
+                preset: PresetArg::Phase7b,
+                quant: QuantArg::Q8,
+                json: true,
+                ..
+            }
+        ));
+
+        let rep_cache =
+            Cli::try_parse_from(["blt-cli", "repair", "a.rs", "--cache-dir", "F:/tmp/fw"]).unwrap();
+        assert!(matches!(
+            rep_cache.command,
+            Commands::Repair {
+                fast_weights_dir: Some(ref p),
+                ..
+            } if p == Path::new("F:/tmp/fw")
+        ));
+
+        let rep_legacy = Cli::try_parse_from([
+            "blt-cli",
+            "repair",
+            "a.rs",
+            "--fast-weights-dir",
+            "F:/tmp/fw2",
+        ])
+        .unwrap();
+        assert!(matches!(
+            rep_legacy.command,
+            Commands::Repair {
+                fast_weights_dir: Some(ref p),
+                ..
+            } if p == Path::new("F:/tmp/fw2")
+        ));
     }
 }
