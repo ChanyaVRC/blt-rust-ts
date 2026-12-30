@@ -206,3 +206,55 @@ def test_turn2_api_guard_feedback_triggers_body_repair(tmp_path: Path) -> None:
     )
     assert spec.case == "api_guard"
     assert len(spec.prompt_bytes) <= 880
+
+
+def test_dpo_pair_builder_prioritizes_api_mutated_and_unnatural_stub_negatives() -> None:
+    from blt_rust_ts.dpo import build_preference_pairs_from_rollouts
+    from blt_rust_ts.repair.protocol import RepairTask
+    from blt_rust_ts.repair.verifier import RepairVerification
+
+    rs_task = RepairTask(
+        task_id="t_rs",
+        split="train",
+        language="rust",
+        cluster_id="c_rs",
+        file_path="src/x.rs",
+        bug_category="rs_id",
+        buggy_code="pub fn pick(xs: &[i32]) -> i32 {\n    xs.iter().copied().find(|&x| x > 0)\n}\n",
+        fixed_code="pub fn pick(xs: &[i32]) -> i32 {\n    xs.iter().copied().find(|&x| x > 0).unwrap_or(0)\n}\n",
+        compiler_diag="E0308\n",
+    )
+    ver_api_mut = RepairVerification(
+        task_id="t_rs",
+        language="rust",
+        passed=False,
+        compile_ok=True,
+        tests_ok=False,
+        warnings_clean=True,
+        is_cheat=False,
+        cheat_reasons=(),
+        reward=0.15,
+        error_count=0,
+        warning_count=0,
+        similarity_to_buggy=0.95,
+        minimal_diff_score=0.88,
+        edit_distance_ratio=0.05,
+        exact_match_reference=False,
+        normalized_diag="test_compile_failed\n",
+        patch_applied=True,
+        patched_code="pub fn pick(xs: &[i32]) -> Option<i32> {\n    xs.iter().copied().find(|&x| x > 0)\n}\n",
+        api_preserved=False,
+        api_violations=("changed(...)",),
+    )
+    res = build_preference_pairs_from_rollouts(
+        tasks=[rs_task],
+        prompt_bytes_list=[rs_task.prompt_bytes(repair_format="hunk")],
+        candidates_per_task=[["@L01 s\n-> i32\n+> Option<i32>\n"]],
+        verifications_per_task=[[ver_api_mut]],
+        reject_api_mutated=True,
+        reject_unnatural_stub=True,
+    )
+    assert len(res["pairs"]) == 1
+    assert res["pairs"][0].failure_type == "api_mutated"
+    assert res["stats"]["by_failure_type"]["api_mutated"] == 1
+

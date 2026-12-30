@@ -59,6 +59,8 @@ from blt_rust_ts.rlvr import compute_next_byte_logprobs_from_logits
 Array = jax.Array
 
 FailureType = Literal[
+    "api_mutated",
+    "unnatural_stub",
     "noop_span",
     "cheat_rejected",
     "span_not_found",
@@ -68,12 +70,14 @@ FailureType = Literal[
 ]
 
 _FAILURE_PRIORITY: dict[str, int] = {
-    "noop_span": 0,
-    "cheat_rejected": 1,
-    "span_not_found": 2,
-    "compile_fail": 3,
-    "test_fail": 4,
-    "apply_other": 5,
+    "api_mutated": 0,
+    "unnatural_stub": 0,
+    "noop_span": 1,
+    "cheat_rejected": 2,
+    "span_not_found": 3,
+    "compile_fail": 4,
+    "test_fail": 5,
+    "apply_other": 6,
 }
 
 
@@ -172,8 +176,13 @@ def load_preference_pairs(path: str | Path) -> list[PreferencePair]:
     return pairs
 
 
-def classify_failure_type(ver: RepairVerification) -> FailureType:
-    """Categorize a failing rollout into a canonical negative class for DPO weighting."""
+def classify_failure_type(
+    ver: RepairVerification,
+    *,
+    reject_api_mutated: bool = False,
+    reject_unnatural_stub: bool = False,
+) -> FailureType:
+    """Categorize a failing/undesirable rollout into a canonical negative class for DPO weighting."""
     if ver.is_cheat:
         return "cheat_rejected"
     if not ver.patch_applied:
@@ -182,6 +191,10 @@ def classify_failure_type(ver: RepairVerification) -> FailureType:
         if "span_not_found" in ver.patch_error:
             return "span_not_found"
         return "apply_other"
+    if reject_unnatural_stub and ver.has_unnatural_stub:
+        return "unnatural_stub"
+    if reject_api_mutated and not ver.api_preserved:
+        return "api_mutated"
     if not ver.compile_ok:
         return "compile_fail"
     return "test_fail"
@@ -198,10 +211,13 @@ def build_preference_pairs_from_rollouts(
     min_diff_threshold: float = 0.80,
     max_sample_bytes: int = 1020,
     max_pairs_per_task: int = 2,
+    reject_api_mutated: bool = False,
+    reject_unnatural_stub: bool = False,
 ) -> dict[str, Any]:
     """Construct verified `(x, y_chosen, y_rejected)` pairs from on-policy rollouts.
 
-    Prioritizes `noop_span` > `cheat_rejected` > `span_not_found` > `compile_fail` > `test_fail`.
+    Prioritizes `api_mutated` / `unnatural_stub` > `noop_span` > `cheat_rejected` >
+    `span_not_found` > `compile_fail` > `test_fail`.
     Uses 0-cheat verified passing self-rollouts as `y_chosen` when available, falling back to
     lossless-verified Gold Hunk patches relative to `base_code` (`task.buggy_code` for Turn 1).
     """
@@ -231,6 +247,10 @@ def build_preference_pairs_from_rollouts(
 
         for cand_text, ver in zip(cands, vers):
             if ver.is_cheat or not ver.patch_applied or not ver.passed:
+                continue
+            if reject_unnatural_stub and ver.has_unnatural_stub:
+                continue
+            if reject_api_mutated and not ver.api_preserved:
                 continue
             if ver.minimal_diff_score < float(min_diff_threshold):
                 continue
@@ -265,11 +285,14 @@ def build_preference_pairs_from_rollouts(
 
         chosen_b = chosen_text.encode("utf-8")
 
-        # 3. Collect authentic failing rollouts distinct from chosen, ordered by priority.
+        # 3. Collect authentic failing / API-mutating / stub rollouts distinct from chosen.
         neg_candidates: list[tuple[int, str, str, str]] = []
         seen_rej: set[str] = {chosen_text.strip()}
         for cand_text, ver in zip(cands, vers):
-            if ver.passed and not ver.is_cheat:
+            is_quality_neg = (reject_unnatural_stub and ver.has_unnatural_stub) or (
+                reject_api_mutated and not ver.api_preserved
+            )
+            if ver.passed and not ver.is_cheat and not is_quality_neg:
                 continue
             rej_clean = cand_text.strip()
             if not rej_clean or rej_clean in seen_rej:
@@ -279,7 +302,11 @@ def build_preference_pairs_from_rollouts(
                 skipped_too_long += 1
                 continue
             seen_rej.add(rej_clean)
-            ftype = classify_failure_type(ver)
+            ftype = classify_failure_type(
+                ver,
+                reject_api_mutated=reject_api_mutated,
+                reject_unnatural_stub=reject_unnatural_stub,
+            )
             prio = _FAILURE_PRIORITY.get(ftype, 9)
             neg_candidates.append((prio, ftype, cand_text, ver.patch_error))
 
