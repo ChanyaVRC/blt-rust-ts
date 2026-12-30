@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Sequence
 
 from blt_rust_ts.eval.verifier import CommandRunner, default_command_runner
+from blt_rust_ts.repair.api_guard import DEFAULT_API_GUARD_MODE, VALID_API_GUARD_MODES
 from blt_rust_ts.repair.local_engine import (
     DEFAULT_CONFIG_REL_PATH,
     DEFAULT_ENTROPY_CONFIG_REL_PATH,
@@ -85,6 +86,23 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=1,
         help="Number of candidates (1 = greedy; >1 = Best-of-K: 1 greedy + k-1 sampled).",
+    )
+    adaptive_group = parser.add_mutually_exclusive_group()
+    adaptive_group.add_argument(
+        "--adaptive-k",
+        action="store_true",
+        help="Enable Adaptive Best-of-K early exit (default ON: stop after candidate 0 if clean pass).",
+    )
+    adaptive_group.add_argument(
+        "--no-adaptive-k",
+        action="store_true",
+        help="Disable Adaptive Best-of-K early exit (always generate all k candidates).",
+    )
+    parser.add_argument(
+        "--api-guard",
+        choices=VALID_API_GUARD_MODES,
+        default=DEFAULT_API_GUARD_MODE,
+        help="Public API signature guard: prefer (default), strict, or off.",
     )
     parser.add_argument(
         "--turns",
@@ -404,6 +422,8 @@ def main(
                 model_factory=_build_model if generator_fn is None else None,
                 generator_fn=generator_fn,
                 k=args.k,
+                adaptive_k=not bool(args.no_adaptive_k),
+                api_guard=args.api_guard,
                 turns=args.turns,
                 sample_temperature=args.temperature,
                 seed=args.seed,

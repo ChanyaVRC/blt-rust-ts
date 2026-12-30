@@ -31,6 +31,10 @@ from blt_rust_ts.eval.verifier import (
     parse_rust_diagnostics,
     parse_ts_diagnostics,
 )
+from blt_rust_ts.repair.api_guard import (
+    assess_quality,
+    check_public_api_preserved,
+)
 from blt_rust_ts.repair.hunk import apply_hunk_patch
 from blt_rust_ts.repair.protocol import RepairFormat, RepairTask
 
@@ -97,6 +101,10 @@ class RepairVerification:
     patch_error: str = ""
     patched_code: str = ""
     unique_offset_resolutions: int = 0
+    api_preserved: bool = True
+    api_violations: tuple[str, ...] = ()
+    has_unnatural_stub: bool = False
+    stub_reasons: tuple[str, ...] = ()
 
 
 def _default_temp_base() -> str | None:
@@ -471,6 +479,8 @@ def verify_repair_candidate(
         cand_code,
         required_declarations=task.required_declarations,
     )
+    api_rep = check_public_api_preserved(task.language, task.buggy_code, cand_code)
+    qual_rep = assess_quality(task.language, task.buggy_code, cand_code)
     sim, edit_ratio, min_diff = compute_minimal_diff_score(task.buggy_code, cand_code)
     exact_ref = cand_code.strip() == task.fixed_code.strip()
 
@@ -492,6 +502,10 @@ def verify_repair_candidate(
             edit_distance_ratio=edit_ratio,
             exact_match_reference=False,
             normalized_diag="CHEAT_REJECTED: " + ", ".join(cheat.reasons) + "\n",
+            api_preserved=api_rep.api_preserved,
+            api_violations=api_rep.violations,
+            has_unnatural_stub=qual_rep.has_unnatural_stub,
+            stub_reasons=qual_rep.stub_reasons,
         )
 
     # Fast check for verbatim copy of buggy code (guaranteed failing, saves subprocess time).
@@ -618,6 +632,10 @@ def verify_repair_candidate(
         edit_distance_ratio=edit_ratio,
         exact_match_reference=exact_ref,
         normalized_diag=norm_diag,
+        api_preserved=api_rep.api_preserved,
+        api_violations=api_rep.violations,
+        has_unnatural_stub=qual_rep.has_unnatural_stub,
+        stub_reasons=qual_rep.stub_reasons,
     )
 
 

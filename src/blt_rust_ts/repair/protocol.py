@@ -24,7 +24,7 @@ from blt_rust_ts.repair.hunk import (
 )
 
 RepairFormat = Literal["full", "hunk"]
-Turn2Case = Literal["compile_fail", "apply_fail", "cheat_rejected"]
+Turn2Case = Literal["compile_fail", "apply_fail", "cheat_rejected", "api_guard", "quality_guard"]
 DEFAULT_TURN2_MAX_PROMPT_BYTES: int = 880
 _MIN_TURN2_DIAG_BUDGET: int = 64
 
@@ -477,6 +477,48 @@ def build_turn2_repair_prompt(
         turn2_diag=turn2_diag,
         prompt_bytes=prompt_bytes,
         fell_back_to_original=fell_back,
+    )
+
+
+def build_turn2_guard_prompt(
+    file_path: str,
+    original_code: str,
+    original_diag: str,
+    *,
+    case: Turn2Case,
+    guard_header: str,
+    max_prompt_bytes: int | None = DEFAULT_TURN2_MAX_PROMPT_BYTES,
+    add_bos: bool = True,
+) -> Turn2PromptSpec:
+    """Build a Turn-2 `<|diag|>` prompt on `original_code` with an explicit guard header.
+
+    Byte-for-byte parity with Rust `hunk::build_turn2_guard_prompt`.
+    """
+    base_ctrl = (1 if add_bos else 0) + 5
+    overhead = (
+        base_ctrl
+        + len(file_path.encode("utf-8"))
+        + len(format_numbered_source(original_code).encode("utf-8"))
+    )
+    if max_prompt_bytes is not None:
+        diag_budget = max(0, int(max_prompt_bytes) - overhead)
+        turn2_diag = fit_diag_to_budget(guard_header, original_diag, diag_budget)
+    else:
+        turn2_diag = fit_diag_to_budget(guard_header, original_diag, None)
+    prompt_bytes = format_repair_prompt(
+        file_path,
+        original_code,
+        turn2_diag,
+        add_bos=add_bos,
+        repair_format="hunk",
+    )
+    return Turn2PromptSpec(
+        case=case,
+        file_path=file_path,
+        base_code=original_code,
+        turn2_diag=turn2_diag,
+        prompt_bytes=prompt_bytes,
+        fell_back_to_original=False,
     )
 
 

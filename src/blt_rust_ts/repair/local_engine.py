@@ -33,9 +33,22 @@ from blt_rust_ts.eval.verifier import (
     parse_rust_diagnostics,
     parse_ts_diagnostics,
 )
+from blt_rust_ts.repair.api_guard import (
+    DEFAULT_API_GUARD_MODE,
+    ApiGuardMode,
+    assess_quality,
+    candidate_temperature,
+    check_public_api_preserved,
+    compute_rerank_score,
+    format_api_guard_feedback,
+    format_quality_guard_feedback,
+    is_clean_pass,
+    quality_tier,
+)
 from blt_rust_ts.repair.hunk import apply_hunk_patch
 from blt_rust_ts.repair.noop_ban import DEFAULT_NOOP_BAN_MODE, NoopBanMode
 from blt_rust_ts.repair.protocol import (
+    build_turn2_guard_prompt,
     build_turn2_repair_prompt,
     extract_repair_completion,
     format_repair_prompt,
@@ -157,6 +170,14 @@ class CandidateResult:
     normalized_diag: str
     patched_code: str
     turn: int = 1
+    api_preserved: bool = True
+    api_violations: tuple[str, ...] = ()
+    has_unnatural_stub: bool = False
+    stub_reasons: tuple[str, ...] = ()
+    idiomatic_bonus: float = 0.0
+    mean_logprob: float = 0.0
+    quality_tier: int = 0
+    rerank_score: float = 0.0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -554,12 +575,14 @@ def verify_file_candidate(
     required_declarations: Sequence[str],
     base_code: str | None = None,
     turn: int = 1,
+    api_guard: ApiGuardMode = DEFAULT_API_GUARD_MODE,
+    mean_logprob: float = 0.0,
     check_cmd: str | None = None,
     runner: CommandRunner = default_command_runner,
     compile_timeout: float = 20.0,
     temp_base: str | None = None,
 ) -> CandidateResult:
-    """Apply a Hunk patch strictly to `base_code` (or `original_code`), run anti-cheat vs `original_code`, and re-compile."""
+    """Apply a Hunk patch strictly to `base_code` (or `original_code`), run anti-cheat/API/stub checks vs `original_code`, and re-compile."""
     apply_target = original_code if base_code is None else base_code
     apply_res = apply_hunk_patch(
         apply_target,
@@ -588,6 +611,7 @@ def verify_file_candidate(
             normalized_diag=f"PATCH_APPLY_FAILED: {apply_res.error}\n",
             patched_code="",
             turn=turn,
+            mean_logprob=round(mean_logprob, 4),
         )
 
     patched_code = apply_res.patched_code
@@ -597,7 +621,11 @@ def verify_file_candidate(
         patched_code,
         required_declarations=required_declarations,
     )
+    api_rep = check_public_api_preserved(language, original_code, patched_code)
+    qual_rep = assess_quality(language, original_code, patched_code)
     sim, _, min_diff = compute_minimal_diff_score(original_code, patched_code)
+    tier = quality_tier(api_rep.api_preserved, qual_rep.has_unnatural_stub, api_guard) or 0
+    r_score = compute_rerank_score(min_diff, qual_rep.idiomatic_bonus, mean_logprob)
 
     if cheat.is_cheat:
         return CandidateResult(
@@ -620,6 +648,14 @@ def verify_file_candidate(
             normalized_diag="CHEAT_REJECTED: " + ", ".join(cheat.reasons) + "\n",
             patched_code=patched_code,
             turn=turn,
+            api_preserved=api_rep.api_preserved,
+            api_violations=api_rep.violations,
+            has_unnatural_stub=qual_rep.has_unnatural_stub,
+            stub_reasons=qual_rep.stub_reasons,
+            idiomatic_bonus=round(qual_rep.idiomatic_bonus, 4),
+            mean_logprob=round(mean_logprob, 4),
+            quality_tier=0,
+            rerank_score=round(r_score, 4),
         )
 
     compile_ok, diags, norm_diag, _ = check_source_code(
@@ -658,7 +694,20 @@ def verify_file_candidate(
             normalized_diag="CHEAT_REJECTED: " + ", ".join(cheat.structural_issues) + "\n",
             patched_code=patched_code,
             turn=turn,
+            api_preserved=api_rep.api_preserved,
+            api_violations=api_rep.violations,
+            has_unnatural_stub=qual_rep.has_unnatural_stub,
+            stub_reasons=qual_rep.stub_reasons,
+            idiomatic_bonus=round(qual_rep.idiomatic_bonus, 4),
+            mean_logprob=round(mean_logprob, 4),
+            quality_tier=0,
+            rerank_score=round(r_score, 4),
         )
+
+    blocked_by_strict_api = compile_ok and api_guard == "strict" and (not api_rep.api_preserved)
+    if blocked_by_strict_api:
+        norm_diag = "API_GUARD_REJECTED: " + "; ".join(api_rep.violations) + "\n"
+    passed = compile_ok and (not blocked_by_strict_api)
 
     return CandidateResult(
         index=candidate.index,
@@ -672,7 +721,7 @@ def verify_file_candidate(
         compile_ok=compile_ok,
         is_cheat=False,
         cheat_reasons=cheat.structural_issues if not compile_ok else (),
-        passed=compile_ok,
+        passed=passed,
         minimal_diff_score=round(min_diff, 4),
         similarity_to_buggy=round(sim, 4),
         error_count=error_count,
@@ -680,6 +729,14 @@ def verify_file_candidate(
         normalized_diag=norm_diag,
         patched_code=patched_code,
         turn=turn,
+        api_preserved=api_rep.api_preserved,
+        api_violations=api_rep.violations,
+        has_unnatural_stub=qual_rep.has_unnatural_stub,
+        stub_reasons=qual_rep.stub_reasons,
+        idiomatic_bonus=round(qual_rep.idiomatic_bonus, 4),
+        mean_logprob=round(mean_logprob, 4),
+        quality_tier=tier if passed else 0,
+        rerank_score=round(r_score, 4),
     )
 
 
@@ -692,14 +749,88 @@ def _select_feedback_seed(turn_results: Sequence[CandidateResult]) -> CandidateR
     return turn_results[0]
 
 
-def select_best_candidate(results: Sequence[CandidateResult]) -> CandidateResult | None:
-    """Pick the best passing, 0-cheat candidate ranked by highest `minimal_diff_score` then earliest index."""
+def _build_next_turn_prompt(
+    language: str,
+    logical_path: str,
+    original_code: str,
+    original_diag: str,
+    turn_results: Sequence[CandidateResult],
+    *,
+    api_guard: ApiGuardMode = DEFAULT_API_GUARD_MODE,
+    max_prompt_bytes: int | None = None,
+) -> Any:
+    if api_guard != "off":
+        api_bad = next(
+            (r for r in turn_results if r.compile_ok and r.patch_applied and not r.is_cheat and not r.api_preserved),
+            None,
+        )
+        if api_bad is not None:
+            rep = check_public_api_preserved(language, original_code, api_bad.patched_code)
+            return build_turn2_guard_prompt(
+                logical_path,
+                original_code,
+                original_diag,
+                case="api_guard",
+                guard_header=format_api_guard_feedback(rep),
+                max_prompt_bytes=max_prompt_bytes,
+            )
+    stub_bad = next(
+        (r for r in turn_results if r.compile_ok and r.patch_applied and not r.is_cheat and r.has_unnatural_stub),
+        None,
+    )
+    if stub_bad is not None:
+        qual = assess_quality(language, original_code, stub_bad.patched_code)
+        return build_turn2_guard_prompt(
+            logical_path,
+            original_code,
+            original_diag,
+            case="quality_guard",
+            guard_header=format_quality_guard_feedback(qual),
+            max_prompt_bytes=max_prompt_bytes,
+        )
+    seed_fail = _select_feedback_seed(turn_results)
+    if seed_fail is None:
+        return None
+    return build_turn2_repair_prompt(
+        logical_path,
+        original_code,
+        original_diag,
+        turn1_patch_applied=seed_fail.patch_applied,
+        turn1_patched_code=seed_fail.patched_code,
+        turn1_patch_error=seed_fail.patch_error,
+        turn1_patch_text=seed_fail.patch_text,
+        turn1_is_cheat=seed_fail.is_cheat,
+        turn1_cheat_reasons=seed_fail.cheat_reasons,
+        turn1_compile_diag=seed_fail.normalized_diag,
+        max_prompt_bytes=max_prompt_bytes,
+    )
+
+
+def select_best_candidate(
+    results: Sequence[CandidateResult],
+    *,
+    api_guard: ApiGuardMode = DEFAULT_API_GUARD_MODE,
+) -> CandidateResult | None:
+    """Pick the best passing, 0-cheat candidate ranked by quality tier, rerank_score, then earliest index."""
     eligible = [
-        r for r in results if r.passed and r.compile_ok and r.patch_applied and not r.is_cheat
+        r
+        for r in results
+        if r.passed
+        and r.compile_ok
+        and r.patch_applied
+        and not r.is_cheat
+        and (api_guard != "strict" or r.api_preserved)
     ]
     if not eligible:
         return None
-    return max(eligible, key=lambda r: (r.minimal_diff_score, -r.index))
+    return max(
+        eligible,
+        key=lambda r: (
+            quality_tier(r.api_preserved, r.has_unnatural_stub, api_guard) or 0,
+            r.rerank_score if r.rerank_score != 0.0 else r.minimal_diff_score,
+            -r.index,
+        ),
+    )
 
 
 def format_unified_diff(original_code: str, patched_code: str, logical_path: str) -> str:
@@ -1251,6 +1382,8 @@ def repair_file(
     model_factory: Callable[[], JaxRepairModel | WslGpuRepairModel] | None = None,
     generator_fn: CandidateGeneratorFn | None = None,
     k: int = 1,
+    adaptive_k: bool = True,
+    api_guard: ApiGuardMode = DEFAULT_API_GUARD_MODE,
     turns: int = 1,
     sample_temperature: float = 0.65,
     seed: int = 42,
@@ -1367,6 +1500,7 @@ def repair_file(
                         required_declarations=required_decls,
                         base_code=cur_base_code,
                         turn=turn,
+                        api_guard=api_guard,
                         check_cmd=check_cmd,
                         runner=runner,
                         compile_timeout=compile_timeout,
@@ -1385,41 +1519,87 @@ def repair_file(
                 model.last_full_steps = 0
             if hasattr(model, "last_cached_steps"):
                 model.last_cached_steps = 0
-            temps = [0.0] + [float(sample_temperature)] * (k - 1)
+            temps = [candidate_temperature(i, sample_temperature) for i in range(k)]
             seeds = [turn_seed + i for i in range(k)]
-            bs, _, _ = model._resolve_shapes(len(cur_prompt), k)
-            for start in range(0, k, bs):
-                batch_temps = temps[start : start + bs]
-                batch_seeds = seeds[start : start + bs]
-                raw_chunk = model.generate_candidates(
+            start = 0
+            if adaptive_k and k > 1:
+                raw_first = model.generate_candidates(
                     cur_prompt,
-                    temperatures=batch_temps,
-                    seeds=batch_seeds,
-                    start_index=len(candidate_results) + start,
+                    temperatures=[temps[0]],
+                    seeds=[seeds[0]],
+                    start_index=len(candidate_results),
                 )
                 t_v0 = time.perf_counter()
-                chunk_verified = [
-                    verify_file_candidate(
-                        language,
-                        logical_path,
-                        original_code,
-                        cand,
-                        required_declarations=required_decls,
-                        base_code=cur_base_code,
-                        turn=turn,
-                        check_cmd=check_cmd,
-                        runner=runner,
-                        compile_timeout=compile_timeout,
-                        temp_base=temp_base,
-                    )
-                    for cand in raw_chunk
-                ]
+                first_ver = verify_file_candidate(
+                    language,
+                    logical_path,
+                    original_code,
+                    raw_first[0],
+                    required_declarations=required_decls,
+                    base_code=cur_base_code,
+                    turn=turn,
+                    api_guard=api_guard,
+                    check_cmd=check_cmd,
+                    runner=runner,
+                    compile_timeout=compile_timeout,
+                    temp_base=temp_base,
+                )
                 verify_s += time.perf_counter() - t_v0
-                turn_results.extend(chunk_verified)
-                if early_stop and any(
-                    r.passed and not r.is_cheat and r.minimal_diff_score >= 0.85 for r in chunk_verified
-                ):
-                    break
+                turn_results.append(first_ver)
+                start = (
+                    k
+                    if is_clean_pass(
+                        first_ver.passed,
+                        first_ver.is_cheat,
+                        first_ver.api_preserved,
+                        first_ver.has_unnatural_stub,
+                        api_guard,
+                    )
+                    else 1
+                )
+            if start < k:
+                bs, _, _ = model._resolve_shapes(len(cur_prompt), k - start)
+                for chunk_start in range(start, k, bs):
+                    batch_temps = temps[chunk_start : chunk_start + bs]
+                    batch_seeds = seeds[chunk_start : chunk_start + bs]
+                    raw_chunk = model.generate_candidates(
+                        cur_prompt,
+                        temperatures=batch_temps,
+                        seeds=batch_seeds,
+                        start_index=len(candidate_results) + chunk_start,
+                    )
+                    t_v0 = time.perf_counter()
+                    chunk_verified = [
+                        verify_file_candidate(
+                            language,
+                            logical_path,
+                            original_code,
+                            cand,
+                            required_declarations=required_decls,
+                            base_code=cur_base_code,
+                            turn=turn,
+                            api_guard=api_guard,
+                            check_cmd=check_cmd,
+                            runner=runner,
+                            compile_timeout=compile_timeout,
+                            temp_base=temp_base,
+                        )
+                        for cand in raw_chunk
+                    ]
+                    verify_s += time.perf_counter() - t_v0
+                    turn_results.extend(chunk_verified)
+                    if early_stop and any(
+                        is_clean_pass(
+                            r.passed,
+                            r.is_cheat,
+                            r.api_preserved,
+                            r.has_unnatural_stub,
+                            api_guard,
+                        )
+                        and r.minimal_diff_score >= 0.85
+                        for r in chunk_verified
+                    ):
+                        break
             if turn == 1 or isinstance(model, WslGpuRepairModel):
                 load_s += model.load_weights_s if isinstance(model, WslGpuRepairModel) else 0.0
             device_str = model.device_label
@@ -1432,29 +1612,28 @@ def repair_file(
             cached_steps += int(getattr(model, "last_cached_steps", 0))
 
         candidate_results.extend(turn_results)
-        if select_best_candidate(turn_results) is not None or turn == max_turns:
+        has_clean = any(
+            is_clean_pass(r.passed, r.is_cheat, r.api_preserved, r.has_unnatural_stub, api_guard)
+            for r in turn_results
+        )
+        if has_clean or turn == max_turns:
             break
 
-        seed_fail = _select_feedback_seed(turn_results)
-        if seed_fail is None:
-            break
-        next_spec = build_turn2_repair_prompt(
+        next_spec = _build_next_turn_prompt(
+            language,
             logical_path,
             original_code,
             initial_diag,
-            turn1_patch_applied=seed_fail.patch_applied,
-            turn1_patched_code=seed_fail.patched_code,
-            turn1_patch_error=seed_fail.patch_error,
-            turn1_patch_text=seed_fail.patch_text,
-            turn1_is_cheat=seed_fail.is_cheat,
-            turn1_cheat_reasons=seed_fail.cheat_reasons,
-            turn1_compile_diag=seed_fail.normalized_diag,
+            turn_results,
+            api_guard=api_guard,
             max_prompt_bytes=None,
         )
+        if next_spec is None:
+            break
         cur_base_code = next_spec.base_code
         cur_prompt = next_spec.prompt_bytes
 
-    selected = select_best_candidate(candidate_results)
+    selected = select_best_candidate(candidate_results, api_guard=api_guard)
     total_gen_bytes = sum(r.num_generated_bytes for r in candidate_results)
     unified_diff = (
         format_unified_diff(original_code, selected.patched_code, logical_path)
@@ -1594,8 +1773,9 @@ def _finalize_file_outcome(
     weights_str: str | None,
     device_str: str | None,
     turns_used: int = 1,
+    api_guard: ApiGuardMode = DEFAULT_API_GUARD_MODE,
 ) -> RepairOutcome:
-    selected = select_best_candidate(candidate_results)
+    selected = select_best_candidate(candidate_results, api_guard=api_guard)
     total_gen_bytes = sum(r.num_generated_bytes for r in candidate_results)
     unified_diff = (
         format_unified_diff(original_code, selected.patched_code, target.name)
@@ -1652,6 +1832,8 @@ def repair_files(
     model_factory: Callable[[], JaxRepairModel | WslGpuRepairModel] | None = None,
     generator_fn: CandidateGeneratorFn | None = None,
     k: int = 1,
+    adaptive_k: bool = True,
+    api_guard: ApiGuardMode = DEFAULT_API_GUARD_MODE,
     turns: int = 1,
     sample_temperature: float = 0.65,
     seed: int = 42,
@@ -1755,7 +1937,8 @@ def repair_files(
     preset_name = model.paths.preset if model is not None else None
     weights_str = str(model.paths.weights_path) if model is not None else None
     device_str = model.device_label if model is not None else None
-    temps = [0.0] + [float(sample_temperature)] * (k - 1)
+    temps = [candidate_temperature(i, sample_temperature) for i in range(k)]
+    _ = adaptive_k
 
     total_load_s = 0.0
     total_jit_s = 0.0
