@@ -121,7 +121,7 @@ enum Commands {
         /// Path(s) to `.rs`/`.ts` file(s) or directory(ies) to diagnose and repair.
         #[arg(required_unless_present = "eval_jsonl")]
         files: Vec<PathBuf>,
-        /// Built-in 500M model preset (`phase7b` [default], `rft-r2`, `surgery`, `ortho`, or `phase7`).
+        /// Built-in 500M model preset (`phase7b` [default], `phase9`, `rft-r2`, `surgery`, `ortho`, or `phase7`).
         #[arg(long, value_enum, default_value_t = PresetArg::Phase7b)]
         preset: PresetArg,
         /// Weight quantization mode (`q8` [default], `bf16`, or `q4`; auto-caches `.bltq` alongside `.bltw`).
@@ -196,7 +196,7 @@ enum Commands {
     },
     /// Inspect `blt-cli` version, defaults, resolved weights/.bltq caches, and `rustc`/`tsc` availability.
     Doctor {
-        /// Built-in 500M model preset to check (`phase7b` [default], `rft-r2`, `surgery`, `ortho`, or `phase7`).
+        /// Built-in 500M model preset to check (`phase7b` [default], `phase9`, `rft-r2`, `surgery`, `ortho`, or `phase7`).
         #[arg(long, value_enum, default_value_t = PresetArg::Phase7b)]
         preset: PresetArg,
         /// Weight quantization mode to check (`q8` [default], `bf16`, or `q4`).
@@ -238,6 +238,8 @@ impl From<LangArg> for Language {
 enum PresetArg {
     #[value(name = "phase7b")]
     Phase7b,
+    #[value(name = "phase9")]
+    Phase9,
     #[value(name = "rft-r2")]
     RftR2,
     #[value(name = "surgery")]
@@ -252,6 +254,7 @@ impl From<PresetArg> for ModelPreset {
     fn from(value: PresetArg) -> Self {
         match value {
             PresetArg::Phase7b => Self::Phase7b,
+            PresetArg::Phase9 => Self::Phase9,
             PresetArg::RftR2 => Self::RftR2,
             PresetArg::Surgery => Self::Surgery,
             PresetArg::Ortho => Self::Ortho,
@@ -980,6 +983,24 @@ mod tests {
                 ..
             }
         ));
+
+        let parsed_9 = Cli::try_parse_from([
+            "blt-cli", "repair", "a.rs", "--preset", "phase9", "--turns", "2",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed_9.command,
+            Commands::Repair {
+                preset: PresetArg::Phase9,
+                turns: 2,
+                ..
+            }
+        ));
+        assert_eq!(ModelPreset::Phase9.as_str(), "phase9");
+        assert_eq!(
+            ModelPreset::Phase9.file_stem(),
+            "blt_500m_phase9_dpo_multiline_weights"
+        );
     }
 
     #[test]
