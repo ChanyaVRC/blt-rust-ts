@@ -376,9 +376,11 @@ def balance_preference_pairs(
     noop_weight: int = 2,
     cheat_weight: int = 3,
     span_not_found_weight: int = 1,
+    api_mutated_weight: int = 3,
+    stub_weight: int = 3,
     seed: int = 942,
 ) -> tuple[list[PreferencePair], dict[str, Any]]:
-    """Upweight `noop_span`/`cheat_rejected` negatives and balance Rust/TypeScript 50:50."""
+    """Upweight `api_mutated`/`unnatural_stub`/`noop_span`/`cheat_rejected` negatives and balance Rust/TS 50:50."""
     if not pairs:
         return [], {"total": 0, "by_language": {}, "by_failure_type": {}, "by_turn": {}}
 
@@ -387,7 +389,11 @@ def balance_preference_pairs(
     def _expand(items: Sequence[PreferencePair]) -> list[PreferencePair]:
         out: list[PreferencePair] = []
         for p in items:
-            if p.failure_type == "noop_span":
+            if p.failure_type == "api_mutated":
+                mult = max(1, int(api_mutated_weight))
+            elif p.failure_type == "unnatural_stub":
+                mult = max(1, int(stub_weight))
+            elif p.failure_type == "noop_span":
                 mult = max(1, int(noop_weight))
             elif p.failure_type == "cheat_rejected":
                 mult = max(1, int(cheat_weight))
