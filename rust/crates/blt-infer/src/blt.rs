@@ -883,6 +883,15 @@ mod tests {
         // With forbid_pad = false, PAD_BYTE dominates so 'a' has logprob ~ -8.0
         let lp_a_unmasked = byte_log_prob(&logits, b'a', false);
         assert!(lp_a_unmasked < -7.5, "expected < -7.5, got {lp_a_unmasked}");
+
+        // Non-finite logits fall back safely to -50.0
+        let all_nan = [f32::NAN; VOCAB_SIZE];
+        assert!((byte_log_prob(&all_nan, b'a', true) + 50.0).abs() < 1e-9);
+        let mut target_nan = [-10.0f32; VOCAB_SIZE];
+        target_nan[usize::from(b'a')] = f32::NAN;
+        assert!((byte_log_prob(&target_nan, b'a', true) + 50.0).abs() < 1e-9);
+        // Mixed finite + NaN ignores NaN without poisoning finite targets
+        assert!(byte_log_prob(&target_nan, b'b', true).is_finite());
     }
 
     #[test]
