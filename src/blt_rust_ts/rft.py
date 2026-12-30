@@ -989,9 +989,11 @@ def collect_turn2_diag_trajectories(
         flush=True,
     )
 
+    t2_cands_per_task: list[list[str]] = []
     t2_vers_per_task: list[list[RepairVerification]] = []
     offset = 0
     for cnt in counts_per_task:
+        t2_cands_per_task.append(flat_t2_cands[offset : offset + cnt])
         t2_vers_per_task.append(flat_t2_vers[offset : offset + cnt])
         offset += cnt
     built = build_turn2_training_tasks_from_failures(
@@ -1008,6 +1010,8 @@ def collect_turn2_diag_trajectories(
     built["stats"]["elapsed_s"] = round(time.perf_counter() - t0, 2)
     built["stats"]["total_rollouts"] = len(flat_t2_vers)
     built["turn2_prompt_records"] = prompt_records
+    built["turn2_candidates_per_task"] = t2_cands_per_task
+    built["turn2_verifications_per_task"] = t2_vers_per_task
     return built
 
 
