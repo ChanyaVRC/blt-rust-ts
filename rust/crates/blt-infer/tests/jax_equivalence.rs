@@ -202,6 +202,7 @@ fn jax_fp32_equivalence_prefill_kv_cache_and_greedy_generation() {
             top_p: 1.0,
             seed: 0,
             forbid_pad: true,
+            ..CandidateSpec::default()
         },
     );
     assert_eq!(
@@ -319,6 +320,7 @@ fn bf16_bltw_incremental_kv_matches_prefill() {
             top_p: 1.0,
             seed: 0,
             forbid_pad: true,
+            ..CandidateSpec::default()
         },
     );
     for &b in &gen_res.generated_bytes {
@@ -371,6 +373,7 @@ fn quantized_bltq_q8_and_q4_kv_cache_matches_prefill() {
                 top_p: 1.0,
                 seed: 0,
                 forbid_pad: true,
+                ..CandidateSpec::default()
             },
         );
         for &b in &gen_res.generated_bytes {

@@ -15,6 +15,10 @@ use crate::local_codec::{
     LocalCodecConfig, LocalDecoder, LocalDecoderCache, LocalEncoder, LocalEncoderCache,
 };
 use crate::loomformer::{GlobalTrunkConfig, LoomFormerTrunk, LoomTrunkCache};
+use crate::noop_ban::{
+    NoopBanFsm, NoopBanMode, StepChoice, find_noop_span_range, pick_min_margin_rollbacks,
+    record_step_choice, sample_next_byte_masked,
+};
 use crate::quant::{BltqFile, QuantMode, WeightReader, ensure_bltq_cache};
 
 /// Full `BLTModel` configuration.
@@ -62,6 +66,7 @@ pub struct CandidateSpec {
     pub top_p: f32,
     pub seed: u64,
     pub forbid_pad: bool,
+    pub noop_ban: NoopBanMode,
 }
 
 impl Default for CandidateSpec {
@@ -72,6 +77,7 @@ impl Default for CandidateSpec {
             top_p: 0.95,
             seed: 42,
             forbid_pad: true,
+            noop_ban: NoopBanMode::Off,
         }
     }
 }
@@ -87,6 +93,8 @@ pub struct GenerationResult {
     pub generate_s: f64,
     pub full_steps: usize,
     pub cached_steps: usize,
+    pub noop_ban_triggered: bool,
+    pub noop_rollbacks: usize,
 }
 
 /// Prefill timing and patch summary.
@@ -406,6 +414,7 @@ impl BltModel {
     }
 
     /// Generate up to `spec.max_new_bytes` starting from an already-prefilled [`BltSession`].
+    #[allow(clippy::too_many_lines)]
     pub fn generate_from_session(
         &self,
         session: &mut BltSession,
@@ -414,25 +423,84 @@ impl BltModel {
         prefill_s: f64,
     ) -> GenerationResult {
         let t0 = Instant::now();
+        let prompt_len = session.bytes.len();
         let mut rng = SimpleRng::new(spec.seed);
         let mut generated = Vec::with_capacity(spec.max_new_bytes);
         let mut stopped_on_eos = false;
         let mut full_steps = 1usize; // Prefill ran the trunk once
         let mut cached_steps = 0usize;
+        let mut noop_ban_triggered = false;
+        let mut noop_rollbacks = 0usize;
+
+        let use_fsm_first_pass = spec.noop_ban == NoopBanMode::FsmTerminatorBan;
+        let record_choices = matches!(
+            spec.noop_ban,
+            NoopBanMode::MinMarginRollback | NoopBanMode::RollbackWithFsm
+        );
+        let mut fsm = use_fsm_first_pass.then(NoopBanFsm::new);
+        let mut step_choices: Vec<StepChoice> = if record_choices {
+            Vec::with_capacity(spec.max_new_bytes)
+        } else {
+            Vec::new()
+        };
 
         for step_idx in 0..spec.max_new_bytes {
-            let next_byte = sample_next_byte(
-                &session.last_logits,
-                spec.temperature,
-                spec.top_p,
-                spec.forbid_pad,
-                &mut rng,
-            );
+            let next_byte = if let Some(ref f) = fsm {
+                let mask = f.forbidden_mask();
+                if mask.iter().any(|&b| b) {
+                    let raw_top = sample_next_byte(
+                        &session.last_logits,
+                        spec.temperature,
+                        spec.top_p,
+                        spec.forbid_pad,
+                        &mut rng.clone(),
+                    );
+                    let chosen = sample_next_byte_masked(
+                        &session.last_logits,
+                        spec.temperature,
+                        spec.top_p,
+                        spec.forbid_pad,
+                        &mask,
+                        &mut rng,
+                    );
+                    if chosen != raw_top {
+                        noop_ban_triggered = true;
+                    }
+                    chosen
+                } else {
+                    sample_next_byte(
+                        &session.last_logits,
+                        spec.temperature,
+                        spec.top_p,
+                        spec.forbid_pad,
+                        &mut rng,
+                    )
+                }
+            } else {
+                sample_next_byte(
+                    &session.last_logits,
+                    spec.temperature,
+                    spec.top_p,
+                    spec.forbid_pad,
+                    &mut rng,
+                )
+            };
+
+            if record_choices {
+                step_choices.push(record_step_choice(
+                    &session.last_logits,
+                    next_byte,
+                    spec.forbid_pad,
+                ));
+            }
             if next_byte == EOS_BYTE {
                 stopped_on_eos = true;
                 break;
             }
             generated.push(next_byte);
+            if let Some(ref mut f) = fsm {
+                f.advance(next_byte);
+            }
             // Skip running a final step if we hit max_new_bytes and won't sample another byte.
             if step_idx + 1 < spec.max_new_bytes {
                 let ran_trunk = self.step(next_byte, entropy_model, session);
@@ -440,6 +508,103 @@ impl BltModel {
                     full_steps += 1;
                 } else {
                     cached_steps += 1;
+                }
+            }
+        }
+
+        // Strategy B (and B+A): if first pass produced `noop_span`, roll back to the
+        // minimum-margin byte position (trying top-2 candidates) and re-decode the suffix.
+        if record_choices && let Some(noop) = find_noop_span_range(&generated, stopped_on_eos) {
+            let prompt_bytes = session.bytes[..prompt_len].to_vec();
+            let candidates = pick_min_margin_rollbacks(&noop, &step_choices, 2);
+            let use_fsm_on_retry = spec.noop_ban == NoopBanMode::RollbackWithFsm;
+            let mut escaped: Option<(Vec<u8>, bool)> = None;
+
+            for (attempt_idx, cand) in candidates.iter().enumerate() {
+                noop_rollbacks += 1;
+                let mut prefix_gen = generated[..cand.pos].to_vec();
+                prefix_gen.push(cand.alt_byte);
+                let remaining = spec.max_new_bytes.saturating_sub(prefix_gen.len());
+
+                let mut full_prefix = Vec::with_capacity(prompt_bytes.len() + prefix_gen.len());
+                full_prefix.extend_from_slice(&prompt_bytes);
+                full_prefix.extend_from_slice(&prefix_gen);
+
+                let mut retry_session = self.prefill(&full_prefix, entropy_model, remaining);
+                full_steps += 1;
+                let mut retry_rng = SimpleRng::new(
+                    spec.seed
+                        .wrapping_add(((attempt_idx + 1) as u64).wrapping_mul(1_000_003)),
+                );
+                let mut retry_fsm = use_fsm_on_retry.then(|| NoopBanFsm::from_prefix(&prefix_gen));
+                let mut retry_eos = false;
+
+                for step_idx in 0..remaining {
+                    let b = if let Some(ref f) = retry_fsm {
+                        let mask = f.forbidden_mask();
+                        sample_next_byte_masked(
+                            &retry_session.last_logits,
+                            spec.temperature,
+                            spec.top_p,
+                            spec.forbid_pad,
+                            &mask,
+                            &mut retry_rng,
+                        )
+                    } else {
+                        sample_next_byte(
+                            &retry_session.last_logits,
+                            spec.temperature,
+                            spec.top_p,
+                            spec.forbid_pad,
+                            &mut retry_rng,
+                        )
+                    };
+                    if b == EOS_BYTE {
+                        retry_eos = true;
+                        break;
+                    }
+                    prefix_gen.push(b);
+                    if let Some(ref mut f) = retry_fsm {
+                        f.advance(b);
+                    }
+                    if step_idx + 1 < remaining {
+                        let ran_trunk = self.step(b, entropy_model, &mut retry_session);
+                        if ran_trunk {
+                            full_steps += 1;
+                        } else {
+                            cached_steps += 1;
+                        }
+                    }
+                }
+
+                let still_noop = find_noop_span_range(&prefix_gen, retry_eos).is_some();
+                escaped = Some((prefix_gen, retry_eos));
+                if !still_noop {
+                    break;
+                }
+            }
+
+            if let Some((new_gen, new_eos)) = escaped {
+                let still_noop = find_noop_span_range(&new_gen, new_eos).is_some();
+                if still_noop && spec.noop_ban == NoopBanMode::RollbackWithFsm {
+                    // Final fallback: pure FSM Terminator Ban from prompt.
+                    let mut fb_session =
+                        self.prefill(&prompt_bytes, entropy_model, spec.max_new_bytes);
+                    let fb_spec = CandidateSpec {
+                        noop_ban: NoopBanMode::FsmTerminatorBan,
+                        ..spec
+                    };
+                    let fb_res =
+                        self.generate_from_session(&mut fb_session, entropy_model, fb_spec, 0.0);
+                    generated = fb_res.generated_bytes;
+                    stopped_on_eos = fb_res.stopped_on_eos;
+                    full_steps += fb_res.full_steps;
+                    cached_steps += fb_res.cached_steps;
+                    noop_ban_triggered = true;
+                } else {
+                    generated = new_gen;
+                    stopped_on_eos = new_eos;
+                    noop_ban_triggered = true;
                 }
             }
         }
@@ -456,6 +621,8 @@ impl BltModel {
             generate_s,
             full_steps,
             cached_steps,
+            noop_ban_triggered,
+            noop_rollbacks,
         }
     }
 

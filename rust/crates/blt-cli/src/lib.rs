@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use blt_bytes::decode_bytes;
-use blt_infer::QuantMode;
+use blt_infer::{NoopBanMode, QuantMode};
 use blt_packer::{
     BltShard, FilterConfig, MultiShardConfig, PackerConfig, build_samples_from_files,
     collect_source_files, inspect_directory, pack_dataset_to_dir,
@@ -143,6 +143,15 @@ enum Commands {
         /// Number of `<|diag|>` feedback repair turns (`1` = single-turn; `2`+ = iterative compiler-feedback repair).
         #[arg(long, default_value_t = 1)]
         turns: usize,
+        /// Enable decoder-side `noop_span` ban constraint (uses `--noop-ban-strategy` if specified, else default).
+        #[arg(long, conflicts_with = "no_ban_noop")]
+        ban_noop: bool,
+        /// Disable decoder-side `noop_span` ban constraint (unconstrained baseline decoding).
+        #[arg(long, conflicts_with = "ban_noop")]
+        no_ban_noop: bool,
+        /// Decoder-side `noop_span` ban strategy (`off`, `fsm`, `rollback`, `rollback-fsm`).
+        #[arg(long, value_enum)]
+        noop_ban_strategy: Option<NoopBanArg>,
         /// Sampling temperature for candidates `2..=k` when `--k > 1`.
         #[arg(long, default_value_t = 0.65)]
         temperature: f32,
@@ -248,6 +257,52 @@ impl From<QuantArg> for QuantMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum NoopBanArg {
+    #[value(name = "off")]
+    Off,
+    #[value(name = "fsm")]
+    Fsm,
+    #[value(name = "rollback")]
+    Rollback,
+    #[value(name = "rollback-fsm")]
+    RollbackFsm,
+}
+
+impl From<NoopBanArg> for NoopBanMode {
+    fn from(value: NoopBanArg) -> Self {
+        match value {
+            NoopBanArg::Off => Self::Off,
+            NoopBanArg::Fsm => Self::FsmTerminatorBan,
+            NoopBanArg::Rollback => Self::MinMarginRollback,
+            NoopBanArg::RollbackFsm => Self::RollbackWithFsm,
+        }
+    }
+}
+
+/// Default `noop_span` ban strategy when `--ban-noop` is active.
+pub const DEFAULT_NOOP_BAN_STRATEGY: NoopBanMode = NoopBanMode::MinMarginRollback;
+/// Default `noop_span` ban mode when neither `--ban-noop` nor `--no-ban-noop` is passed.
+/// (Finalized after the 128-task local ablation evidence gate.)
+pub const DEFAULT_NOOP_BAN_MODE: NoopBanMode = NoopBanMode::Off;
+
+fn resolve_noop_ban_mode(
+    ban_noop: bool,
+    no_ban_noop: bool,
+    strategy: Option<NoopBanArg>,
+) -> NoopBanMode {
+    if no_ban_noop {
+        return NoopBanMode::Off;
+    }
+    if let Some(s) = strategy {
+        return s.into();
+    }
+    if ban_noop {
+        return DEFAULT_NOOP_BAN_STRATEGY;
+    }
+    DEFAULT_NOOP_BAN_MODE
+}
+
 #[derive(Debug, Serialize)]
 struct VerifyCliOutput {
     report: blt_verifier::VerificationReport,
@@ -339,6 +394,9 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             fast_weights_dir,
             k,
             turns,
+            ban_noop,
+            no_ban_noop,
+            noop_ban_strategy,
             temperature,
             top_p,
             seed,
@@ -362,6 +420,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 fast_weights_dir,
                 k,
                 turns,
+                noop_ban: resolve_noop_ban_mode(ban_noop, no_ban_noop, noop_ban_strategy),
                 temperature,
                 top_p,
                 seed,
@@ -868,5 +927,66 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn cli_parses_ban_noop_and_strategy_flags() {
+        let ban = Cli::try_parse_from(["blt-cli", "repair", "a.rs", "--ban-noop"]).unwrap();
+        assert!(matches!(
+            ban.command,
+            Commands::Repair {
+                ban_noop: true,
+                no_ban_noop: false,
+                noop_ban_strategy: None,
+                ..
+            }
+        ));
+        assert_eq!(
+            resolve_noop_ban_mode(true, false, None),
+            DEFAULT_NOOP_BAN_STRATEGY
+        );
+
+        let no_ban = Cli::try_parse_from(["blt-cli", "repair", "a.rs", "--no-ban-noop"]).unwrap();
+        assert!(matches!(
+            no_ban.command,
+            Commands::Repair {
+                ban_noop: false,
+                no_ban_noop: true,
+                ..
+            }
+        ));
+        assert_eq!(resolve_noop_ban_mode(false, true, None), NoopBanMode::Off);
+
+        let strat = Cli::try_parse_from([
+            "blt-cli",
+            "repair",
+            "a.rs",
+            "--ban-noop",
+            "--noop-ban-strategy",
+            "fsm",
+        ])
+        .unwrap();
+        assert!(matches!(
+            strat.command,
+            Commands::Repair {
+                ban_noop: true,
+                noop_ban_strategy: Some(NoopBanArg::Fsm),
+                ..
+            }
+        ));
+        assert_eq!(
+            resolve_noop_ban_mode(true, false, Some(NoopBanArg::Fsm)),
+            NoopBanMode::FsmTerminatorBan
+        );
+        assert_eq!(
+            resolve_noop_ban_mode(false, false, Some(NoopBanArg::RollbackFsm)),
+            NoopBanMode::RollbackWithFsm
+        );
+
+        // --ban-noop and --no-ban-noop are mutually exclusive
+        assert!(
+            Cli::try_parse_from(["blt-cli", "repair", "a.rs", "--ban-noop", "--no-ban-noop"])
+                .is_err()
+        );
     }
 }

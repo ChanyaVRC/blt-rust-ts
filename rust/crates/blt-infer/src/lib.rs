@@ -10,6 +10,7 @@ pub mod entropy;
 pub mod hash_embed;
 pub mod local_codec;
 pub mod loomformer;
+pub mod noop_ban;
 pub mod ops;
 pub mod quant;
 pub mod transformer;
@@ -26,6 +27,10 @@ pub use entropy::{
 pub use hash_embed::{ByteHashEmbedding, HashEmbedConfig};
 pub use local_codec::{LocalCodecConfig, LocalDecoder, LocalEncoder};
 pub use loomformer::{GlobalTrunkConfig, LoomFormerTrunk, LoomHyperParams};
+pub use noop_ban::{
+    NoopBanFsm, NoopBanMode, NoopSpanMatch, RollbackCandidate, StepChoice, find_noop_span_range,
+    pick_min_margin_rollbacks, record_step_choice, sample_next_byte_masked,
+};
 pub use ops::{EmbeddingTable, Q4_GROUP_SIZE, Q8_GROUP_SIZE, WeightMatrix, WeightStorage};
 pub use quant::{
     BLTQ_FORMAT_VERSION, BLTQ_MAGIC, BltqEncoding, BltqFile, QuantMode, WeightReader,

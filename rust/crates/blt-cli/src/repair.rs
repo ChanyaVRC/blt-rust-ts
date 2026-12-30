@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use blt_infer::{
-    BltConfig, BltModel, ByteEntropyModel, CandidateSpec, EntropyModelConfig, QuantMode,
+    BltConfig, BltModel, ByteEntropyModel, CandidateSpec, EntropyModelConfig, NoopBanMode,
+    QuantMode,
 };
 use blt_verifier::{
     CommandOutput, CommandRunner, Diagnostic, Severity, SystemCommandRunner,
@@ -89,6 +90,7 @@ pub struct RepairOptions {
     pub fast_weights_dir: Option<PathBuf>,
     pub k: usize,
     pub turns: usize,
+    pub noop_ban: NoopBanMode,
     pub temperature: f32,
     pub top_p: f32,
     pub seed: u64,
@@ -1077,6 +1079,7 @@ pub fn run_repair_targets(
                     top_p: opts.top_p,
                     seed: turn_seed_base.wrapping_add(c_idx as u64),
                     forbid_pad: true,
+                    noop_ban: opts.noop_ban,
                 })
                 .collect();
 
@@ -1305,11 +1308,22 @@ pub struct EvalTaskPrediction {
     pub file_path: String,
     pub turns_used: usize,
     pub turn2_case: Option<String>,
+    pub turn1_patch_text: String,
+    pub turn1_patch_applied: bool,
+    pub turn1_compile_ok: bool,
+    pub turn1_is_cheat: bool,
+    pub turn1_passed: bool,
+    pub turn1_patch_error: String,
+    pub turn2_base_code: Option<String>,
+    pub turn2_patch_text: Option<String>,
     pub patch_text: String,
+    pub patched_code: String,
     pub stopped_on_eos: bool,
     pub num_generated_bytes: usize,
     pub prefill_s: f64,
     pub generate_s: f64,
+    pub noop_ban_triggered: bool,
+    pub noop_rollbacks: usize,
     pub patch_applied: bool,
     pub compile_ok: bool,
     pub is_cheat: bool,
@@ -1322,6 +1336,7 @@ pub struct EvalJsonlReport {
     pub device: String,
     pub preset: String,
     pub quant: String,
+    pub noop_ban: String,
     pub turns: usize,
     pub weights_path: String,
     pub num_tasks: usize,
@@ -1338,6 +1353,8 @@ pub struct EvalJsonlReport {
     pub eos_count: usize,
     pub full_steps: usize,
     pub cached_steps: usize,
+    pub noop_ban_triggered_count: usize,
+    pub noop_rollbacks_total: usize,
     pub apply_count: usize,
     pub pass_count: usize,
     pub turn1_pass_count: usize,
@@ -1386,6 +1403,8 @@ pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJso
     let mut eos_count = 0usize;
     let mut full_steps = 0usize;
     let mut cached_steps = 0usize;
+    let mut noop_ban_triggered_count = 0usize;
+    let mut noop_rollbacks_total = 0usize;
     let mut apply_count = 0usize;
     let mut pass_count = 0usize;
     let mut turn1_pass_count = 0usize;
@@ -1405,6 +1424,7 @@ pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJso
         top_p: opts.top_p,
         seed: opts.seed,
         forbid_pad: true,
+        noop_ban: opts.noop_ban,
     };
 
     for task in &tasks {
@@ -1420,6 +1440,12 @@ pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJso
         let mut task_prefill_s = 0.0f64;
         let mut task_gen_s = 0.0f64;
         let mut task_bytes = 0usize;
+        let mut task_noop_triggered = false;
+        let mut task_noop_rollbacks = 0usize;
+        let mut turn1_patch_text = String::new();
+        let mut turn1_ver_saved: Option<(bool, bool, bool, bool, String)> = None;
+        let mut turn2_base_code: Option<String> = None;
+        let mut turn2_patch_text: Option<String> = None;
         let mut last_patch = String::new();
         let mut last_eos = false;
         let mut last_ver: Option<CandidateResult> = None;
@@ -1435,6 +1461,10 @@ pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJso
             task_prefill_s += gen_res.prefill_s;
             task_gen_s += gen_res.generate_s;
             task_bytes += gen_res.num_generated_bytes;
+            if gen_res.noop_ban_triggered {
+                task_noop_triggered = true;
+            }
+            task_noop_rollbacks += gen_res.noop_rollbacks;
             total_prefill_s += gen_res.prefill_s;
             total_gen_s += gen_res.generate_s;
             total_bytes += gen_res.num_generated_bytes;
@@ -1461,6 +1491,19 @@ pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJso
                 timeout,
             )?;
             total_verify_s += t_v0.elapsed().as_secs_f64();
+
+            if turn == 1 {
+                turn1_patch_text.clone_from(&patch_text);
+                turn1_ver_saved = Some((
+                    ver.patch_applied,
+                    ver.compile_ok,
+                    ver.is_cheat,
+                    ver.passed,
+                    ver.patch_error.clone(),
+                ));
+            } else if turn == 2 {
+                turn2_patch_text = Some(patch_text.clone());
+            }
 
             last_patch = patch_text;
             last_eos = gen_res.stopped_on_eos;
@@ -1496,6 +1539,7 @@ pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJso
             )?;
             if turn == 1 {
                 turn2_case = Some(next_spec.case.as_str().to_string());
+                turn2_base_code = Some(next_spec.base_code.clone());
             }
             cur_base_code = next_spec.base_code;
             cur_prompt = next_spec.prompt_bytes;
@@ -1503,6 +1547,12 @@ pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJso
         }
 
         let ver = last_ver.expect("at least one turn executed");
+        let (t1_applied, t1_compile_ok, t1_cheat, t1_passed, t1_err) =
+            turn1_ver_saved.unwrap_or((false, false, false, false, String::new()));
+        if task_noop_triggered {
+            noop_ban_triggered_count += 1;
+        }
+        noop_rollbacks_total += task_noop_rollbacks;
         if last_eos {
             eos_count += 1;
         }
@@ -1534,11 +1584,22 @@ pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJso
             file_path: task.file_path.clone(),
             turns_used,
             turn2_case,
+            turn1_patch_text,
+            turn1_patch_applied: t1_applied,
+            turn1_compile_ok: t1_compile_ok,
+            turn1_is_cheat: t1_cheat,
+            turn1_passed: t1_passed,
+            turn1_patch_error: t1_err,
+            turn2_base_code,
+            turn2_patch_text,
             patch_text: last_patch,
+            patched_code: ver.patched_code,
             stopped_on_eos: last_eos,
             num_generated_bytes: task_bytes,
             prefill_s: round4(task_prefill_s),
             generate_s: round4(task_gen_s),
+            noop_ban_triggered: task_noop_triggered,
+            noop_rollbacks: task_noop_rollbacks,
             patch_applied: ver.patch_applied,
             compile_ok: ver.compile_ok,
             is_cheat: ver.is_cheat,
@@ -1564,6 +1625,7 @@ pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJso
         device: "rust-cpu".to_string(),
         preset: engine.resolved.preset,
         quant: opts.quant.as_str().to_string(),
+        noop_ban: opts.noop_ban.as_str().to_string(),
         turns: max_turns,
         weights_path: engine.resolved.model_bltw.display().to_string(),
         num_tasks: tasks.len(),
@@ -1580,6 +1642,8 @@ pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJso
         eos_count,
         full_steps,
         cached_steps,
+        noop_ban_triggered_count,
+        noop_rollbacks_total,
         apply_count,
         pass_count,
         turn1_pass_count,
@@ -1780,6 +1844,7 @@ mod tests {
             fast_weights_dir: None,
             k: 1,
             turns: 2,
+            noop_ban: NoopBanMode::Off,
             temperature: 0.65,
             top_p: 0.95,
             seed: 42,
