@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod anticheat;
+pub mod api_guard;
 pub mod config;
 pub mod hunk;
 pub mod repair;
