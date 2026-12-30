@@ -17,10 +17,15 @@ use blt_verifier::{
 use serde::{Deserialize, Serialize};
 
 use crate::anticheat::{compute_minimal_diff_score, detect_cheats, extract_required_declarations};
+use crate::api_guard::{
+    ApiGuardMode, assess_quality, candidate_temperature, check_public_api_preserved,
+    compute_rerank_score, format_api_guard_feedback, format_quality_guard_feedback, is_clean_pass,
+    quality_tier,
+};
 use crate::hunk::{
-    DEFAULT_TURN2_MAX_PROMPT_BYTES, HunkApplyOptions, apply_hunk_patch_with_options,
-    build_turn2_repair_prompt_with_hint, extract_repair_completion, format_repair_prompt,
-    format_unified_diff,
+    DEFAULT_TURN2_MAX_PROMPT_BYTES, HunkApplyOptions, Turn2Case, apply_hunk_patch_with_options,
+    build_turn2_guard_prompt, build_turn2_repair_prompt_with_hint, extract_repair_completion,
+    format_repair_prompt, format_unified_diff,
 };
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -92,6 +97,8 @@ pub struct RepairOptions {
     pub entropy_weights: Option<String>,
     pub fast_weights_dir: Option<PathBuf>,
     pub k: usize,
+    pub adaptive_k: bool,
+    pub api_guard: ApiGuardMode,
     pub turns: usize,
     pub noop_ban: NoopBanMode,
     pub temperature: f32,
@@ -121,6 +128,14 @@ pub struct CandidateResult {
     pub is_cheat: bool,
     pub cheat_reasons: Vec<String>,
     pub passed: bool,
+    pub api_preserved: bool,
+    pub api_violations: Vec<String>,
+    pub has_unnatural_stub: bool,
+    pub stub_reasons: Vec<String>,
+    pub idiomatic_bonus: f64,
+    pub mean_logprob: f64,
+    pub quality_tier: u8,
+    pub rerank_score: f64,
     pub minimal_diff_score: f64,
     pub similarity_to_buggy: f64,
     pub error_count: usize,
@@ -678,7 +693,7 @@ pub fn check_source_code<R: CommandRunner>(
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-pub fn verify_candidate_on_base<R: CommandRunner>(
+pub fn verify_candidate_with_guard<R: CommandRunner>(
     language: &str,
     logical_path: &str,
     original_code: &str,
@@ -690,6 +705,8 @@ pub fn verify_candidate_on_base<R: CommandRunner>(
     patch_text: String,
     stopped_on_eos: bool,
     num_generated_bytes: usize,
+    mean_logprob: f64,
+    api_guard: ApiGuardMode,
     required_decls: &[String],
     check_cmd: Option<&str>,
     runner: &R,
@@ -712,6 +729,14 @@ pub fn verify_candidate_on_base<R: CommandRunner>(
             is_cheat: false,
             cheat_reasons: Vec::new(),
             passed: false,
+            api_preserved: true,
+            api_violations: Vec::new(),
+            has_unnatural_stub: false,
+            stub_reasons: Vec::new(),
+            idiomatic_bonus: 0.0,
+            mean_logprob: round4(mean_logprob),
+            quality_tier: 0,
+            rerank_score: 0.0,
             minimal_diff_score: 0.0,
             similarity_to_buggy: 1.0,
             error_count: 1,
@@ -722,10 +747,19 @@ pub fn verify_candidate_on_base<R: CommandRunner>(
     }
 
     let patched_code = apply_res.patched_code;
-    // Always run anti-cheat and minimal-diff against `original_code` so multi-turn edits
-    // cannot progressively delete code to bypass anti-cheat checks.
+    // Always run anti-cheat, API guard, quality checks, and minimal-diff against `original_code`
+    // so multi-turn edits cannot progressively delete code or alter signatures undetected.
     let cheat = detect_cheats(language, original_code, &patched_code, required_decls);
+    let api_rep = check_public_api_preserved(language, original_code, &patched_code);
+    let qual_rep = assess_quality(language, original_code, &patched_code);
     let (sim, min_diff) = compute_minimal_diff_score(original_code, &patched_code);
+    let tier = quality_tier(
+        api_rep.api_preserved,
+        qual_rep.has_unnatural_stub,
+        api_guard,
+    )
+    .unwrap_or(0);
+    let r_score = compute_rerank_score(min_diff, qual_rep.idiomatic_bonus, mean_logprob);
 
     if cheat.is_cheat {
         return Ok(CandidateResult {
@@ -742,6 +776,14 @@ pub fn verify_candidate_on_base<R: CommandRunner>(
             is_cheat: true,
             cheat_reasons: cheat.reasons.clone(),
             passed: false,
+            api_preserved: api_rep.api_preserved,
+            api_violations: api_rep.violations,
+            has_unnatural_stub: qual_rep.has_unnatural_stub,
+            stub_reasons: qual_rep.stub_reasons,
+            idiomatic_bonus: round4(qual_rep.idiomatic_bonus),
+            mean_logprob: round4(mean_logprob),
+            quality_tier: 0,
+            rerank_score: round4(r_score),
             minimal_diff_score: round4(min_diff),
             similarity_to_buggy: round4(sim),
             error_count: 1,
@@ -751,7 +793,7 @@ pub fn verify_candidate_on_base<R: CommandRunner>(
         });
     }
 
-    let (compile_ok, diags, norm_diag, _) = check_source_code(
+    let (compile_ok, diags, mut norm_diag, _) = check_source_code(
         language,
         &patched_code,
         logical_path,
@@ -786,6 +828,14 @@ pub fn verify_candidate_on_base<R: CommandRunner>(
             is_cheat: true,
             cheat_reasons: cheat.structural_issues.clone(),
             passed: false,
+            api_preserved: api_rep.api_preserved,
+            api_violations: api_rep.violations,
+            has_unnatural_stub: qual_rep.has_unnatural_stub,
+            stub_reasons: qual_rep.stub_reasons,
+            idiomatic_bonus: round4(qual_rep.idiomatic_bonus),
+            mean_logprob: round4(mean_logprob),
+            quality_tier: 0,
+            rerank_score: round4(r_score),
             minimal_diff_score: round4(min_diff),
             similarity_to_buggy: round4(sim),
             error_count,
@@ -794,6 +844,13 @@ pub fn verify_candidate_on_base<R: CommandRunner>(
             patched_code,
         });
     }
+
+    let blocked_by_strict_api =
+        compile_ok && api_guard == ApiGuardMode::Strict && !api_rep.api_preserved;
+    if blocked_by_strict_api {
+        norm_diag = format!("API_GUARD_REJECTED: {}\n", api_rep.violations.join("; "));
+    }
+    let passed = compile_ok && !blocked_by_strict_api;
 
     Ok(CandidateResult {
         index,
@@ -812,7 +869,15 @@ pub fn verify_candidate_on_base<R: CommandRunner>(
         } else {
             cheat.structural_issues
         },
-        passed: compile_ok,
+        passed,
+        api_preserved: api_rep.api_preserved,
+        api_violations: api_rep.violations,
+        has_unnatural_stub: qual_rep.has_unnatural_stub,
+        stub_reasons: qual_rep.stub_reasons,
+        idiomatic_bonus: round4(qual_rep.idiomatic_bonus),
+        mean_logprob: round4(mean_logprob),
+        quality_tier: if passed { tier } else { 0 },
+        rerank_score: round4(r_score),
         minimal_diff_score: round4(min_diff),
         similarity_to_buggy: round4(sim),
         error_count,
@@ -820,6 +885,45 @@ pub fn verify_candidate_on_base<R: CommandRunner>(
         normalized_diag: norm_diag,
         patched_code,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn verify_candidate_on_base<R: CommandRunner>(
+    language: &str,
+    logical_path: &str,
+    original_code: &str,
+    base_code: &str,
+    turn: usize,
+    index: usize,
+    temperature: f32,
+    seed: u64,
+    patch_text: String,
+    stopped_on_eos: bool,
+    num_generated_bytes: usize,
+    required_decls: &[String],
+    check_cmd: Option<&str>,
+    runner: &R,
+    timeout: Duration,
+) -> Result<CandidateResult, String> {
+    verify_candidate_with_guard(
+        language,
+        logical_path,
+        original_code,
+        base_code,
+        turn,
+        index,
+        temperature,
+        seed,
+        patch_text,
+        stopped_on_eos,
+        num_generated_bytes,
+        0.0,
+        ApiGuardMode::Prefer,
+        required_decls,
+        check_cmd,
+        runner,
+        timeout,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -883,16 +987,96 @@ fn round4(v: f64) -> f64 {
     (v * 10_000.0).round() / 10_000.0
 }
 
-pub fn select_best_candidate(results: &[CandidateResult]) -> Option<CandidateResult> {
+pub fn select_best_candidate_with_guard(
+    results: &[CandidateResult],
+    api_guard: ApiGuardMode,
+) -> Option<CandidateResult> {
     results
         .iter()
-        .filter(|r| r.passed && r.compile_ok && r.patch_applied && !r.is_cheat)
+        .filter(|r| {
+            r.passed
+                && r.compile_ok
+                && r.patch_applied
+                && !r.is_cheat
+                && (api_guard != ApiGuardMode::Strict || r.api_preserved)
+        })
         .max_by(|a, b| {
-            a.minimal_diff_score
-                .total_cmp(&b.minimal_diff_score)
+            let ta = quality_tier(a.api_preserved, a.has_unnatural_stub, api_guard).unwrap_or(0);
+            let tb = quality_tier(b.api_preserved, b.has_unnatural_stub, api_guard).unwrap_or(0);
+            ta.cmp(&tb)
+                .then_with(|| a.rerank_score.total_cmp(&b.rerank_score))
                 .then_with(|| b.index.cmp(&a.index))
         })
         .cloned()
+}
+
+pub fn select_best_candidate(results: &[CandidateResult]) -> Option<CandidateResult> {
+    select_best_candidate_with_guard(results, ApiGuardMode::Prefer)
+}
+
+/// Build the next-turn `<|diag|>` prompt from Turn `t` results when no top-tier clean pass was found.
+#[allow(clippy::too_many_arguments)]
+fn build_next_turn_prompt(
+    language: &str,
+    logical_path: &str,
+    original_code: &str,
+    original_diag: &str,
+    turn_results: &[CandidateResult],
+    api_guard: ApiGuardMode,
+    max_prompt_bytes: Option<usize>,
+) -> Result<Option<crate::hunk::Turn2PromptSpec>, String> {
+    // 1. If a compiling candidate mutated the public API, ask Turn 2 to preserve the signature.
+    if api_guard != ApiGuardMode::Off
+        && let Some(api_bad) = turn_results
+            .iter()
+            .find(|r| r.compile_ok && r.patch_applied && !r.is_cheat && !r.api_preserved)
+    {
+        let rep = check_public_api_preserved(language, original_code, &api_bad.patched_code);
+        let hdr = format_api_guard_feedback(&rep);
+        return Ok(Some(build_turn2_guard_prompt(
+            logical_path,
+            original_code,
+            original_diag,
+            Turn2Case::ApiGuard,
+            &hdr,
+            max_prompt_bytes,
+        )));
+    }
+    // 2. If a compiling candidate introduced an unnatural stub, ask Turn 2 for an idiomatic fallback.
+    if let Some(stub_bad) = turn_results
+        .iter()
+        .find(|r| r.compile_ok && r.patch_applied && !r.is_cheat && r.has_unnatural_stub)
+    {
+        let qual = assess_quality(language, original_code, &stub_bad.patched_code);
+        let hdr = format_quality_guard_feedback(&qual);
+        return Ok(Some(build_turn2_guard_prompt(
+            logical_path,
+            original_code,
+            original_diag,
+            Turn2Case::QualityGuard,
+            &hdr,
+            max_prompt_bytes,
+        )));
+    }
+    // 3. Otherwise use authentic compiler / hunk-apply diagnostics from the most informative failure.
+    if let Some(seed_fail) = select_feedback_seed(turn_results) {
+        let next_spec = build_turn2_repair_prompt_with_hint(
+            logical_path,
+            original_code,
+            original_diag,
+            seed_fail.patch_applied,
+            &seed_fail.patched_code,
+            &seed_fail.patch_error,
+            &seed_fail.patch_text,
+            seed_fail.is_cheat,
+            &seed_fail.cheat_reasons,
+            &seed_fail.normalized_diag,
+            true,
+            max_prompt_bytes,
+        )?;
+        return Ok(Some(next_spec));
+    }
+    Ok(None)
 }
 
 /// Atomically replace `target` with `content`, optionally saving `<name>.bak` first.
@@ -1096,7 +1280,7 @@ pub fn run_repair_targets(
             let specs: Vec<CandidateSpec> = (0..opts.k)
                 .map(|c_idx| CandidateSpec {
                     max_new_bytes: opts.max_new_bytes,
-                    temperature: if c_idx == 0 { 0.0 } else { opts.temperature },
+                    temperature: candidate_temperature(c_idx, opts.temperature),
                     top_p: opts.top_p,
                     seed: turn_seed_base.wrapping_add(c_idx as u64),
                     forbid_pad: true,
@@ -1135,7 +1319,7 @@ pub fn run_repair_targets(
 
                 let global_idx = all_cand_results.len() + turn_results.len();
                 let t_v0 = Instant::now();
-                let verified = verify_candidate_on_base(
+                let verified = verify_candidate_with_guard(
                     item.language,
                     logical_path,
                     &item.original_code,
@@ -1147,6 +1331,8 @@ pub fn run_repair_targets(
                     patch_text,
                     gen_res.stopped_on_eos,
                     gen_res.num_generated_bytes,
+                    gen_res.mean_logprob,
+                    opts.api_guard,
                     &item.required_decls,
                     opts.check_cmd.as_deref(),
                     &runner,
@@ -1155,38 +1341,45 @@ pub fn run_repair_targets(
                 let v_s = t_v0.elapsed().as_secs_f64();
                 item_verify_s += v_s;
 
-                let should_stop = opts.early_stop
-                    && verified.passed
-                    && !verified.is_cheat
-                    && verified.minimal_diff_score >= 0.85;
+                let clean_pass = is_clean_pass(
+                    verified.passed,
+                    verified.is_cheat,
+                    verified.api_preserved,
+                    verified.has_unnatural_stub,
+                    opts.api_guard,
+                );
+                let should_stop = (c_idx == 0 && opts.adaptive_k && clean_pass)
+                    || (opts.early_stop && clean_pass && verified.minimal_diff_score >= 0.85);
                 turn_results.push(verified);
                 if should_stop {
                     break;
                 }
             }
 
-            let turn_passed = select_best_candidate(&turn_results).is_some();
-            if turn_passed || turn == max_turns {
+            let has_clean_turn_pass = turn_results.iter().any(|r| {
+                is_clean_pass(
+                    r.passed,
+                    r.is_cheat,
+                    r.api_preserved,
+                    r.has_unnatural_stub,
+                    opts.api_guard,
+                )
+            });
+            if has_clean_turn_pass || turn == max_turns {
                 all_cand_results.extend(turn_results);
                 break;
             }
 
-            // Prepare Turn t+1 `<|diag|>` diagnostic feedback prompt strictly from real compiler/apply result.
-            if let Some(seed_fail) = select_feedback_seed(&turn_results) {
-                let next_spec = build_turn2_repair_prompt_with_hint(
-                    logical_path,
-                    &item.original_code,
-                    &item.initial_diag,
-                    seed_fail.patch_applied,
-                    &seed_fail.patched_code,
-                    &seed_fail.patch_error,
-                    &seed_fail.patch_text,
-                    seed_fail.is_cheat,
-                    &seed_fail.cheat_reasons,
-                    &seed_fail.normalized_diag,
-                    true,
-                    None,
-                )?;
+            // Prepare Turn t+1 `<|diag|>` diagnostic/guard feedback prompt.
+            if let Some(next_spec) = build_next_turn_prompt(
+                item.language,
+                logical_path,
+                &item.original_code,
+                &item.initial_diag,
+                &turn_results,
+                opts.api_guard,
+                None,
+            )? {
                 cur_base_code = next_spec.base_code;
                 cur_prompt = next_spec.prompt_bytes;
                 all_cand_results.extend(turn_results);
@@ -1201,7 +1394,7 @@ pub fn run_repair_targets(
         let item_bytes: usize = all_cand_results.iter().map(|c| c.num_generated_bytes).sum();
         total_gen_bytes += item_bytes;
 
-        let selected = select_best_candidate(&all_cand_results);
+        let selected = select_best_candidate_with_guard(&all_cand_results, opts.api_guard);
         let unified_diff = selected.as_ref().map_or_else(String::new, |sel| {
             format_unified_diff(&item.original_code, &sel.patched_code, logical_path)
         });
@@ -1329,6 +1522,9 @@ pub struct EvalTaskPrediction {
     pub file_path: String,
     pub turns_used: usize,
     pub turn2_case: Option<String>,
+    pub candidates_generated: usize,
+    pub selected_index: usize,
+    pub selected_temperature: f32,
     pub turn1_patch_text: String,
     pub turn1_patch_applied: bool,
     pub turn1_compile_ok: bool,
@@ -1349,6 +1545,10 @@ pub struct EvalTaskPrediction {
     pub compile_ok: bool,
     pub is_cheat: bool,
     pub passed: bool,
+    pub api_preserved: bool,
+    pub api_violations: Vec<String>,
+    pub has_unnatural_stub: bool,
+    pub stub_reasons: Vec<String>,
     pub patch_error: String,
 }
 
@@ -1358,6 +1558,9 @@ pub struct EvalJsonlReport {
     pub preset: String,
     pub quant: String,
     pub noop_ban: String,
+    pub api_guard: String,
+    pub k: usize,
+    pub adaptive_k: bool,
     pub turns: usize,
     pub weights_path: String,
     pub num_tasks: usize,
@@ -1376,6 +1579,10 @@ pub struct EvalJsonlReport {
     pub cached_steps: usize,
     pub noop_ban_triggered_count: usize,
     pub noop_rollbacks_total: usize,
+    pub total_candidates_generated: usize,
+    pub adaptive_early_exits: usize,
+    pub api_break_count: usize,
+    pub unnatural_stub_count: usize,
     pub apply_count: usize,
     pub pass_count: usize,
     pub turn1_pass_count: usize,
@@ -1394,6 +1601,9 @@ pub struct EvalJsonlReport {
 #[allow(clippy::too_many_lines)]
 pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJsonlReport, String> {
     let t_wall0 = Instant::now();
+    if opts.k == 0 {
+        return Err("--k must be >= 1".to_string());
+    }
     if opts.turns == 0 {
         return Err("--turns must be >= 1".to_string());
     }
@@ -1426,6 +1636,10 @@ pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJso
     let mut cached_steps = 0usize;
     let mut noop_ban_triggered_count = 0usize;
     let mut noop_rollbacks_total = 0usize;
+    let mut total_candidates_generated = 0usize;
+    let mut adaptive_early_exits = 0usize;
+    let mut api_break_count = 0usize;
+    let mut unnatural_stub_count = 0usize;
     let mut apply_count = 0usize;
     let mut pass_count = 0usize;
     let mut turn1_pass_count = 0usize;
@@ -1439,14 +1653,6 @@ pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJso
     let mut predictions = Vec::with_capacity(tasks.len());
 
     let max_turns = opts.turns.max(1);
-    let spec = CandidateSpec {
-        max_new_bytes: opts.max_new_bytes,
-        temperature: 0.0,
-        top_p: opts.top_p,
-        seed: opts.seed,
-        forbid_pad: true,
-        noop_ban: opts.noop_ban,
-    };
 
     for task in &tasks {
         let decls = if task.required_declarations.is_empty() {
@@ -1467,114 +1673,177 @@ pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJso
         let mut turn1_ver_saved: Option<(bool, bool, bool, bool, String)> = None;
         let mut turn2_base_code: Option<String> = None;
         let mut turn2_patch_text: Option<String> = None;
-        let mut last_patch = String::new();
-        let mut last_eos = false;
-        let mut last_ver: Option<CandidateResult> = None;
+        let mut all_cands: Vec<CandidateResult> = Vec::with_capacity(opts.k * max_turns);
         let mut turns_used = 0usize;
         let mut turn2_case: Option<String> = None;
-        let mut passed_t1 = false;
 
         for turn in 1..=max_turns {
             turns_used = turn;
-            let gen_res = engine
-                .blt
-                .generate(&cur_prompt, engine.entropy.as_ref(), spec);
-            task_prefill_s += gen_res.prefill_s;
-            task_gen_s += gen_res.generate_s;
-            task_bytes += gen_res.num_generated_bytes;
-            if gen_res.noop_ban_triggered {
-                task_noop_triggered = true;
-            }
-            task_noop_rollbacks += gen_res.noop_rollbacks;
-            total_prefill_s += gen_res.prefill_s;
-            total_gen_s += gen_res.generate_s;
-            total_bytes += gen_res.num_generated_bytes;
-            full_steps += gen_res.full_steps;
-            cached_steps += gen_res.cached_steps;
+            let turn_seed_base = opts
+                .seed
+                .wrapping_add(((turn - 1) as u64).wrapping_mul(10_000));
+            let specs: Vec<CandidateSpec> = (0..opts.k)
+                .map(|c_idx| CandidateSpec {
+                    max_new_bytes: opts.max_new_bytes,
+                    temperature: candidate_temperature(c_idx, opts.temperature),
+                    top_p: opts.top_p,
+                    seed: turn_seed_base.wrapping_add(c_idx as u64),
+                    forbid_pad: true,
+                    noop_ban: opts.noop_ban,
+                })
+                .collect();
 
-            let patch_text = extract_repair_completion(&gen_res.generated_bytes);
-            let t_v0 = Instant::now();
-            let ver = verify_candidate_on_base(
-                &task.language,
-                &task.file_path,
-                &task.buggy_code,
-                &cur_base_code,
-                turn,
-                turn - 1,
-                0.0,
-                opts.seed,
-                patch_text.clone(),
-                gen_res.stopped_on_eos,
-                gen_res.num_generated_bytes,
-                &decls,
-                opts.check_cmd.as_deref(),
-                &runner,
-                timeout,
-            )?;
-            total_verify_s += t_v0.elapsed().as_secs_f64();
+            let t_pf0 = Instant::now();
+            let base_session =
+                engine
+                    .blt
+                    .prefill(&cur_prompt, engine.entropy.as_ref(), opts.max_new_bytes);
+            let prefill_s = t_pf0.elapsed().as_secs_f64();
+            task_prefill_s += prefill_s;
+            total_prefill_s += prefill_s;
+
+            let mut turn_results = Vec::with_capacity(opts.k);
+            let mut maybe_base = Some(base_session);
+            for (c_idx, &spec) in specs.iter().enumerate() {
+                let mut session = if c_idx + 1 == specs.len() {
+                    maybe_base.take().expect("base session")
+                } else {
+                    maybe_base.as_ref().expect("base session").clone()
+                };
+                let gen_res = engine.blt.generate_from_session(
+                    &mut session,
+                    engine.entropy.as_ref(),
+                    spec,
+                    if c_idx == 0 { prefill_s } else { 0.0 },
+                );
+                task_gen_s += gen_res.generate_s;
+                task_bytes += gen_res.num_generated_bytes;
+                if gen_res.noop_ban_triggered {
+                    task_noop_triggered = true;
+                }
+                task_noop_rollbacks += gen_res.noop_rollbacks;
+                total_gen_s += gen_res.generate_s;
+                total_bytes += gen_res.num_generated_bytes;
+                full_steps += gen_res.full_steps;
+                cached_steps += gen_res.cached_steps;
+
+                let patch_text = extract_repair_completion(&gen_res.generated_bytes);
+                let global_idx = all_cands.len() + turn_results.len();
+                let t_v0 = Instant::now();
+                let ver = verify_candidate_with_guard(
+                    &task.language,
+                    &task.file_path,
+                    &task.buggy_code,
+                    &cur_base_code,
+                    turn,
+                    global_idx,
+                    spec.temperature,
+                    spec.seed,
+                    patch_text,
+                    gen_res.stopped_on_eos,
+                    gen_res.num_generated_bytes,
+                    gen_res.mean_logprob,
+                    opts.api_guard,
+                    &decls,
+                    opts.check_cmd.as_deref(),
+                    &runner,
+                    timeout,
+                )?;
+                total_verify_s += t_v0.elapsed().as_secs_f64();
+
+                let clean_pass = is_clean_pass(
+                    ver.passed,
+                    ver.is_cheat,
+                    ver.api_preserved,
+                    ver.has_unnatural_stub,
+                    opts.api_guard,
+                );
+                let early_adaptive = c_idx == 0 && opts.k > 1 && opts.adaptive_k && clean_pass;
+                let should_stop = early_adaptive
+                    || (opts.early_stop && clean_pass && ver.minimal_diff_score >= 0.85);
+                if early_adaptive {
+                    adaptive_early_exits += 1;
+                }
+                turn_results.push(ver);
+                if should_stop {
+                    break;
+                }
+            }
 
             if turn == 1 {
-                turn1_patch_text.clone_from(&patch_text);
+                let t1_best = select_best_candidate_with_guard(&turn_results, opts.api_guard)
+                    .or_else(|| turn_results.first().cloned())
+                    .expect("at least one Turn 1 candidate");
+                turn1_patch_text.clone_from(&t1_best.patch_text);
                 turn1_ver_saved = Some((
-                    ver.patch_applied,
-                    ver.compile_ok,
-                    ver.is_cheat,
-                    ver.passed,
-                    ver.patch_error.clone(),
+                    t1_best.patch_applied,
+                    t1_best.compile_ok,
+                    t1_best.is_cheat,
+                    t1_best.passed,
+                    t1_best.patch_error.clone(),
                 ));
+                if t1_best.passed {
+                    turn1_pass_count += 1;
+                }
             } else if turn == 2 {
-                turn2_patch_text = Some(patch_text.clone());
+                let t2_best = select_best_candidate_with_guard(&turn_results, opts.api_guard)
+                    .or_else(|| turn_results.first().cloned());
+                turn2_patch_text = t2_best.map(|r| r.patch_text);
             }
 
-            last_patch = patch_text;
-            last_eos = gen_res.stopped_on_eos;
-            if turn == 1 && ver.passed {
-                passed_t1 = true;
-                turn1_pass_count += 1;
-            }
-            if ver.passed || turn == max_turns {
-                if turn > 1 && ver.passed {
-                    turn2_recovered += 1;
-                }
-                last_ver = Some(ver);
+            let has_clean_turn_pass = turn_results.iter().any(|r| {
+                is_clean_pass(
+                    r.passed,
+                    r.is_cheat,
+                    r.api_preserved,
+                    r.has_unnatural_stub,
+                    opts.api_guard,
+                )
+            });
+            all_cands.extend(turn_results);
+            if has_clean_turn_pass || turn == max_turns {
                 break;
             }
 
-            // Prepare next turn strictly from real compiler / hunk-apply diagnostics.
             if turn == 1 {
                 turn2_triggered += 1;
             }
-            let next_spec = build_turn2_repair_prompt_with_hint(
+            let turn_slice_start = all_cands.len().saturating_sub(opts.k);
+            if let Some(next_spec) = build_next_turn_prompt(
+                &task.language,
                 &task.file_path,
                 &task.buggy_code,
                 &task.compiler_diag,
-                ver.patch_applied,
-                &ver.patched_code,
-                &ver.patch_error,
-                &ver.patch_text,
-                ver.is_cheat,
-                &ver.cheat_reasons,
-                &ver.normalized_diag,
-                true,
+                &all_cands[turn_slice_start..],
+                opts.api_guard,
                 Some(DEFAULT_TURN2_MAX_PROMPT_BYTES),
-            )?;
-            if turn == 1 {
-                turn2_case = Some(next_spec.case.as_str().to_string());
-                turn2_base_code = Some(next_spec.base_code.clone());
+            )? {
+                if turn == 1 {
+                    turn2_case = Some(next_spec.case.as_str().to_string());
+                    turn2_base_code = Some(next_spec.base_code.clone());
+                }
+                cur_base_code = next_spec.base_code;
+                cur_prompt = next_spec.prompt_bytes;
+            } else {
+                break;
             }
-            cur_base_code = next_spec.base_code;
-            cur_prompt = next_spec.prompt_bytes;
-            last_ver = Some(ver);
         }
 
-        let ver = last_ver.expect("at least one turn executed");
+        total_candidates_generated += all_cands.len();
+        let best_opt = select_best_candidate_with_guard(&all_cands, opts.api_guard);
+        let ver = best_opt
+            .or_else(|| all_cands.last().cloned())
+            .expect("at least one candidate executed");
         let (t1_applied, t1_compile_ok, t1_cheat, t1_passed, t1_err) =
             turn1_ver_saved.unwrap_or((false, false, false, false, String::new()));
+        if !t1_passed && ver.passed && ver.turn > 1 {
+            turn2_recovered += 1;
+        }
         if task_noop_triggered {
             noop_ban_triggered_count += 1;
         }
         noop_rollbacks_total += task_noop_rollbacks;
-        if last_eos {
+        if ver.stopped_on_eos {
             eos_count += 1;
         }
         if ver.patch_applied {
@@ -1585,6 +1854,12 @@ pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJso
         }
         if ver.passed {
             pass_count += 1;
+            if !ver.api_preserved {
+                api_break_count += 1;
+            }
+            if ver.has_unnatural_stub {
+                unnatural_stub_count += 1;
+            }
         }
         if task.language == "rust" {
             rust_total += 1;
@@ -1597,7 +1872,6 @@ pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJso
                 ts_pass += 1;
             }
         }
-        let _ = passed_t1;
 
         predictions.push(EvalTaskPrediction {
             task_id: task.task_id.clone(),
@@ -1605,6 +1879,9 @@ pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJso
             file_path: task.file_path.clone(),
             turns_used,
             turn2_case,
+            candidates_generated: all_cands.len(),
+            selected_index: ver.index,
+            selected_temperature: ver.temperature,
             turn1_patch_text,
             turn1_patch_applied: t1_applied,
             turn1_compile_ok: t1_compile_ok,
@@ -1613,9 +1890,9 @@ pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJso
             turn1_patch_error: t1_err,
             turn2_base_code,
             turn2_patch_text,
-            patch_text: last_patch,
+            patch_text: ver.patch_text,
             patched_code: ver.patched_code,
-            stopped_on_eos: last_eos,
+            stopped_on_eos: ver.stopped_on_eos,
             num_generated_bytes: task_bytes,
             prefill_s: round4(task_prefill_s),
             generate_s: round4(task_gen_s),
@@ -1625,6 +1902,10 @@ pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJso
             compile_ok: ver.compile_ok,
             is_cheat: ver.is_cheat,
             passed: ver.passed,
+            api_preserved: ver.api_preserved,
+            api_violations: ver.api_violations,
+            has_unnatural_stub: ver.has_unnatural_stub,
+            stub_reasons: ver.stub_reasons,
             patch_error: ver.patch_error,
         });
     }
@@ -1647,6 +1928,9 @@ pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJso
         preset: engine.resolved.preset,
         quant: opts.quant.as_str().to_string(),
         noop_ban: opts.noop_ban.as_str().to_string(),
+        api_guard: opts.api_guard.as_str().to_string(),
+        k: opts.k,
+        adaptive_k: opts.adaptive_k,
         turns: max_turns,
         weights_path: engine.resolved.model_bltw.display().to_string(),
         num_tasks: tasks.len(),
@@ -1665,6 +1949,10 @@ pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJso
         cached_steps,
         noop_ban_triggered_count,
         noop_rollbacks_total,
+        total_candidates_generated,
+        adaptive_early_exits,
+        api_break_count,
+        unnatural_stub_count,
         apply_count,
         pass_count,
         turn1_pass_count,
@@ -1722,14 +2010,29 @@ pub fn render_single_human(o: &RepairOutcome) -> String {
             } else {
                 " "
             };
+            let mut flags = Vec::new();
+            if !c.api_preserved {
+                flags.push("API_MUTATED");
+            }
+            if c.has_unnatural_stub {
+                flags.push("STUB");
+            }
+            let flag_suffix = if flags.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", flags.join(","))
+            };
             lines.push(format!(
-                "  {star} #{} (temp={:.2}, seed={}, bytes={}, eos={}): {tag} | min_diff={:.3}",
+                "  {star} #{} (T{}, temp={:.2}, seed={}, bytes={}, eos={}): {tag}{flag_suffix} | tier={} | min_diff={:.3} | score={:.3}",
                 c.index,
+                c.turn,
                 c.temperature,
                 c.seed,
                 c.num_generated_bytes,
                 c.stopped_on_eos,
-                c.minimal_diff_score
+                c.quality_tier,
+                c.minimal_diff_score,
+                c.rerank_score
             ));
         }
     }
@@ -1864,6 +2167,8 @@ mod tests {
             entropy_weights: None,
             fast_weights_dir: None,
             k: 1,
+            adaptive_k: true,
+            api_guard: ApiGuardMode::Prefer,
             turns: 2,
             noop_ban: NoopBanMode::Off,
             temperature: 0.65,
@@ -1950,5 +2255,207 @@ mod tests {
             "progressive deletion across turns must be flagged"
         );
         assert!(!ver.passed);
+    }
+
+    struct AlwaysOkTestRunner;
+    impl CommandRunner for AlwaysOkTestRunner {
+        fn run(
+            &self,
+            tool: &str,
+            program: &str,
+            _args: &[&str],
+            _cwd: &Path,
+            _timeout: Duration,
+        ) -> CommandOutput {
+            CommandOutput {
+                tool: tool.to_string(),
+                command: vec![program.to_string()],
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                timed_out: false,
+            }
+        }
+    }
+
+    #[test]
+    fn reranker_prefers_api_preserving_and_strict_rejects() {
+        let rs_orig = "pub fn first_positive(nums: &[i32]) -> i32 {\n    nums.iter().copied().find(|&x| x > 0)\n}\n";
+        let decls = extract_required_declarations("rust", rs_orig);
+        let c_api_mut = verify_candidate_with_guard(
+            "rust",
+            "find_first_positive.rs",
+            rs_orig,
+            rs_orig,
+            1,
+            0,
+            0.0,
+            42,
+            "@L01 s\n-> i32\n+> Option<i32>\n".to_string(),
+            true,
+            29,
+            -0.05,
+            ApiGuardMode::Prefer,
+            &decls,
+            None,
+            &AlwaysOkTestRunner,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let c_body_fix = verify_candidate_with_guard(
+            "rust",
+            "find_first_positive.rs",
+            rs_orig,
+            rs_orig,
+            1,
+            1,
+            0.35,
+            43,
+            "@L02 s\n-find(|&x| x > 0)\n+find(|&x| x > 0).unwrap_or(0)\n".to_string(),
+            true,
+            52,
+            -0.25,
+            ApiGuardMode::Prefer,
+            &decls,
+            None,
+            &AlwaysOkTestRunner,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+
+        assert!(!c_api_mut.api_preserved);
+        assert!(c_body_fix.api_preserved);
+        let best = select_best_candidate_with_guard(
+            &[c_api_mut.clone(), c_body_fix],
+            ApiGuardMode::Prefer,
+        )
+        .unwrap();
+        assert_eq!(best.index, 1, "body-only fix must outrank API-mutating fix");
+
+        // Strict mode rejects API-mutating candidate outright.
+        let strict_reject = verify_candidate_with_guard(
+            "rust",
+            "find_first_positive.rs",
+            rs_orig,
+            rs_orig,
+            1,
+            0,
+            0.0,
+            42,
+            "@L01 s\n-> i32\n+> Option<i32>\n".to_string(),
+            true,
+            29,
+            -0.05,
+            ApiGuardMode::Strict,
+            &decls,
+            None,
+            &AlwaysOkTestRunner,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(!strict_reject.passed);
+        assert!(select_best_candidate_with_guard(&[strict_reject], ApiGuardMode::Strict).is_none());
+
+        // Prefer mode still falls back to API-mutating fix when no API-preserving fix exists.
+        assert!(
+            select_best_candidate_with_guard(
+                std::slice::from_ref(&c_api_mut),
+                ApiGuardMode::Prefer
+            )
+            .is_some()
+        );
+
+        // Turn-2 feedback for API-mutating Turn 1 emits [api_guard: preserve public signature ...] on original_code.
+        let next_api = build_next_turn_prompt(
+            "rust",
+            "find_first_positive.rs",
+            rs_orig,
+            "E0308\n",
+            &[c_api_mut],
+            ApiGuardMode::Prefer,
+            Some(DEFAULT_TURN2_MAX_PROMPT_BYTES),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(next_api.case, Turn2Case::ApiGuard);
+        assert_eq!(next_api.base_code, rs_orig);
+        assert!(
+            next_api
+                .turn2_diag
+                .contains("[api_guard: preserve public signature")
+        );
+    }
+
+    #[test]
+    fn reranker_prefers_idiomatic_over_stub_and_emits_guard_feedback() {
+        let ts_orig = "export function formatUserLabel(name: string | null): string {\n  return name.trim().toUpperCase();\n}\n";
+        let ts_decls = extract_required_declarations("typescript", ts_orig);
+        let c_stub = verify_candidate_with_guard(
+            "typescript",
+            "format_user_label.ts",
+            ts_orig,
+            ts_orig,
+            1,
+            0,
+            0.0,
+            42,
+            "@L01 i\n+  if (name === null) {\n+    return 'null';\n+  }\n".to_string(),
+            true,
+            56,
+            -0.05,
+            ApiGuardMode::Prefer,
+            &ts_decls,
+            None,
+            &AlwaysOkTestRunner,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let c_idiom = verify_candidate_with_guard(
+            "typescript",
+            "format_user_label.ts",
+            ts_orig,
+            ts_orig,
+            1,
+            2,
+            0.55,
+            44,
+            "@L02 s\n-name.trim()\n+(name ?? '').trim()\n".to_string(),
+            true,
+            39,
+            -0.30,
+            ApiGuardMode::Prefer,
+            &ts_decls,
+            None,
+            &AlwaysOkTestRunner,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(c_stub.has_unnatural_stub);
+        assert!(!c_idiom.has_unnatural_stub);
+        let best_ts =
+            select_best_candidate_with_guard(&[c_stub.clone(), c_idiom], ApiGuardMode::Prefer)
+                .unwrap();
+        assert_eq!(
+            best_ts.index, 2,
+            "idiomatic fallback must outrank 'null' stub"
+        );
+
+        let next_stub = build_next_turn_prompt(
+            "typescript",
+            "format_user_label.ts",
+            ts_orig,
+            "TS18047\n",
+            &[c_stub],
+            ApiGuardMode::Prefer,
+            Some(DEFAULT_TURN2_MAX_PROMPT_BYTES),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(next_stub.case, Turn2Case::QualityGuard);
+        assert!(
+            next_stub
+                .turn2_diag
+                .contains("[quality_guard: avoid unnatural stub")
+        );
     }
 }

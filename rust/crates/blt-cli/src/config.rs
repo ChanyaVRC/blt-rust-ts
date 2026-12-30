@@ -459,6 +459,8 @@ pub fn run_doctor(
         entropy_weights: explicit_entropy,
         fast_weights_dir: Some(cache_dir.path.clone()),
         k: 1,
+        adaptive_k: true,
+        api_guard: crate::api_guard::ApiGuardMode::Prefer,
         turns: default_turns,
         noop_ban: default_noop_ban,
         temperature: 0.65,

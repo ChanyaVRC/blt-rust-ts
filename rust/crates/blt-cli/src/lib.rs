@@ -23,6 +23,7 @@ use blt_verifier::{Language, SystemCommandRunner, VerifyConfig, verify_workspace
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
+use crate::api_guard::ApiGuardMode;
 use crate::config::{render_doctor_human, run_doctor};
 use crate::repair::{
     ModelPreset, RepairOptions, render_batch_human, render_single_human, run_eval_jsonl,
@@ -140,9 +141,18 @@ enum Commands {
         /// Directory containing `.bltw`/`.bltq` fast-weights caches (auto-resolved via CLI -> env -> config.toml -> CWD).
         #[arg(long = "cache-dir", alias = "fast-weights-dir")]
         fast_weights_dir: Option<PathBuf>,
-        /// Number of candidates (`1` = greedy; `>1` = Best-of-K with seeded temperature sampling + verifier rerank).
+        /// Number of candidates (`1` = greedy; `>1` = KV-shared Best-of-K with seeded temperature sampling + verifier rerank).
         #[arg(long, default_value_t = 1)]
         k: usize,
+        /// Enable Adaptive Best-of-K early exit (default ON: stop after candidate 0 if clean pass).
+        #[arg(long, conflicts_with = "no_adaptive_k")]
+        adaptive_k: bool,
+        /// Disable Adaptive Best-of-K early exit (always generate all `k` candidates).
+        #[arg(long, conflicts_with = "adaptive_k")]
+        no_adaptive_k: bool,
+        /// Public API signature guard (`prefer` [default], `strict`, or `off`).
+        #[arg(long, value_enum, default_value_t = ApiGuardArg::Prefer)]
+        api_guard: ApiGuardArg,
         /// Number of `<|diag|>` feedback repair turns (`1` = single-turn; `2`+ = iterative compiler-feedback repair).
         #[arg(long, default_value_t = 1)]
         turns: usize,
@@ -285,6 +295,26 @@ impl From<QuantArg> for QuantMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ApiGuardArg {
+    #[value(name = "prefer")]
+    Prefer,
+    #[value(name = "strict")]
+    Strict,
+    #[value(name = "off")]
+    Off,
+}
+
+impl From<ApiGuardArg> for ApiGuardMode {
+    fn from(value: ApiGuardArg) -> Self {
+        match value {
+            ApiGuardArg::Prefer => Self::Prefer,
+            ApiGuardArg::Strict => Self::Strict,
+            ApiGuardArg::Off => Self::Off,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum NoopBanArg {
     #[value(name = "off")]
     Off,
@@ -421,6 +451,9 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             entropy_weights,
             fast_weights_dir,
             k,
+            adaptive_k: _,
+            no_adaptive_k,
+            api_guard,
             turns,
             ban_noop,
             no_ban_noop,
@@ -447,6 +480,8 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 entropy_weights,
                 fast_weights_dir,
                 k,
+                adaptive_k: !no_adaptive_k,
+                api_guard: api_guard.into(),
                 turns,
                 noop_ban: resolve_noop_ban_mode(ban_noop, no_ban_noop, noop_ban_strategy),
                 temperature,
@@ -472,10 +507,13 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     println!("{text}");
                 } else {
                     println!(
-                        "[blt-cli eval-jsonl] tasks={} turns={} | load={:.3}s | prefill={:.3}s | gen={:.3}s ({}B, {:.2} B/s) | \
+                        "[blt-cli eval-jsonl] tasks={} k={} (adaptive={}) api_guard={} turns={} | load={:.3}s | prefill={:.3}s | gen={:.3}s ({}B, {:.2} B/s) | \
                          verify={:.3}s | total={:.3}s | {:.1} tasks/min | apply={}/{} ({:.1}%) | \
-                         pass={}/{} ({:.1}%: Rust {}/{}, TS {}/{}; T1={}, T2_trig={}, T2_rec=+{}) | cheat={}/{}",
+                         pass={}/{} ({:.1}%: Rust {}/{}, TS {}/{}; T1={}, T2_trig={}, T2_rec=+{}) | api_brk={} stub={} | cheat={}/{}",
                         report.num_tasks,
+                        report.k,
+                        report.adaptive_k,
+                        report.api_guard,
                         report.turns,
                         report.load_weights_s,
                         report.prefill_s,
@@ -498,6 +536,8 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                         report.turn1_pass_count,
                         report.turn2_triggered,
                         report.turn2_recovered,
+                        report.api_break_count,
+                        report.unnatural_stub_count,
                         report.cheat_count,
                         report.num_tasks,
                     );
