@@ -110,30 +110,54 @@ python -m blt_rust_ts.train \
   --resume latest
 ```
 
-## Pure-Rust Native Auto-Repair CLI (`blt-cli repair`, Zero Python / WSL / GPU)
+## Pure-Rust Native Auto-Repair CLI (`blt-cli`, Global PATH Install & Zero Python / WSL / GPU)
 
-Run 500M BLT-RustTS LoomFormer + 30M ByteEntropyModel code repair from a standalone native Rust binary (`blt-cli` / `blt-rust-ts`) with runtime AVX-512/AVX2+FMA SIMD dispatch, automatic `.bltq` quantization caching (`--quant q8` default, `bf16`, `q4`), **`0.13–0.42s`** weight loading, **`<1.0s`** single-file generation (`46–77 B/s`), `0.00s` JIT overhead, **`386–707 MiB` RAM** (`q4`/`q8`), and **`0 MiB` VRAM**:
+Run 500M BLT-RustTS LoomFormer + 30M ByteEntropyModel code repair from **any directory on your machine** with a standalone native Rust binary (`blt-cli` / `blt-rust-ts`), runtime AVX-512/AVX2+FMA SIMD dispatch, automatic `.bltq` quantization caching (`--quant q8` default, `bf16`, `q4`), **`--preset phase7b`** (default), decoder-side **`--ban-noop`** (Strategy B minimum-margin rollback, default on), **`0.13–0.42s`** weight loading, **`<1.0s`** single-file generation, `0.00s` JIT overhead, **`386–892 MiB` RAM**, and **`0 MiB` VRAM**:
+
+### 1. One-Command Global PATH Installation & Health Check (`install_blt_cli.ps1` + `blt-cli doctor`)
 
 ```powershell
-# Build portable release binary (runtime AVX-512/AVX2 dispatch built in; target cached on F:/cache)
-$env:CARGO_TARGET_DIR = 'F:\cache\blt-rust-ts\cargo-target'
-cargo build --release --manifest-path rust/Cargo.toml -p blt-cli
+# Build release binary (cached under F:\cache\blt-rust-ts\cargo-target), install blt-cli.exe onto User PATH
+# (prefers %USERPROFILE%\.local\bin when already on PATH, else F:\tools\blt-cli), sync %APPDATA%\blt-cli\config.toml,
+# and run `blt-cli doctor`:
+pwsh -File scripts/install_blt_cli.ps1
 
-# Dry-run repair (default: --quant q8, non-destructive; skips ALREADY_OK files in ~0.08s before loading weights)
-F:\cache\blt-rust-ts\cargo-target\release\blt-cli.exe repair path/to/file.rs
-F:\cache\blt-rust-ts\cargo-target\release\blt-cli.exe repair path/to/file.ts --quant bf16 --preset surgery --json
-F:\cache\blt-rust-ts\cargo-target\release\blt-cli.exe repair path/to/file.rs --quant q4 --threads 8
+# Verify binary resolution, weights/.bltq caches, defaults, and rustc/tsc from ANY working directory:
+Get-Command blt-cli
+blt-cli doctor
+blt-cli doctor --json
+```
+
+**Automatic Asset Resolution Order** (works from any external directory without CLI path flags or env vars):
+1. Explicit CLI arguments: `--weights`, `--entropy-weights`, `--cache-dir` (alias `--fast-weights-dir`)
+2. Environment variables: `BLT_CACHE_DIR`, `BLT_WEIGHTS_DIR`, `BLT_RUST_TS_HOME`
+3. User configuration file: `%APPDATA%\blt-cli\config.toml` (auto-written by `scripts/install_blt_cli.ps1`)
+4. Relative CWD search (`./fast-weights`, `./data/fast-weights`, etc. — 100% backward compatible inside the repo)
+
+### 2. Using `blt-cli repair` from Any Project Directory
+
+```powershell
+# Single-file dry-run preview (defaults: --preset phase7b --quant q8 --turns 1 --ban-noop)
+blt-cli repair path/to/broken.rs
+blt-cli repair path/to/broken.ts --turns 2
+
+# 2-turn <|diag|> compiler-feedback repair + atomic apply + .bak backup (0-cheat verified)
+blt-cli repair path/to/broken.rs --turns 2 --apply --backup
+blt-cli repair path/to/broken.ts --turns 2 --apply --backup
 
 # Multi-file / directory batch repair (single weight load; skips target/, node_modules/, .git/, .venv/)
-F:\cache\blt-rust-ts\cargo-target\release\blt-cli.exe repair src/a.rs src/b.ts --apply --backup
-F:\cache\blt-rust-ts\cargo-target\release\blt-cli.exe repair path/to/project_dir --k 4 --apply --backup
+blt-cli repair src/a.rs src/b.ts --turns 2 --apply --backup
+blt-cli repair path/to/project_dir --k 4 --turns 2 --apply --backup
 
-# Explicit .bltw paths, custom check command, or held-out JSONL evaluation
-F:\cache\blt-rust-ts\cargo-target\release\blt-cli.exe repair path/to/file.rs `
-  --weights F:\cache\blt-rust-ts\fast-weights\blt_500m_phase4_rft_weights_77fca93ea809_bf16.bltw `
-  --entropy-weights F:\cache\blt-rust-ts\fast-weights\entropy_30m_weights_3c1b789911fd_bf16.bltw `
-  --check-cmd 'rustc --edition=2021 --crate-type=lib {file}'
-F:\cache\blt-rust-ts\cargo-target\release\blt-cli.exe repair --eval-jsonl path/to/eval_heldout.jsonl --quant q8 --out-json eval64_q8.json --json
+# Control decoder noop_span ban constraint, preset, quantization, or custom check command
+blt-cli repair path/to/file.rs --ban-noop --noop-ban-strategy rollback   # Strategy B (default)
+blt-cli repair path/to/file.rs --ban-noop --noop-ban-strategy fsm        # Strategy A (streaming FSM)
+blt-cli repair path/to/file.rs --no-ban-noop                             # Unconstrained baseline
+blt-cli repair path/to/file.ts --preset phase7 --quant q8 --turns 2 --json
+blt-cli repair path/to/file.rs --quant q4 --threads 8 --check-cmd 'rustc --edition=2021 --crate-type=lib {file}'
+
+# Held-out RepairTask JSONL evaluation (pure Rust CPU, 0 MiB VRAM)
+blt-cli repair --eval-jsonl path/to/eval_heldout.jsonl --preset phase7b --quant q8 --turns 2 --out-json eval64_q8_t2.json --json
 ```
 
 ### Measured Local Benchmark Comparison (500M `rft-r2`, Ryzen 9 9950X3D + RTX 3090 Ti, `$0.00` Cloud Cost)
@@ -172,11 +196,13 @@ blt-repair path/to/file.rs --preset rft-r2 --backend wsl-gpu --k 4 --apply --bac
 blt-repair path/to/file.ts --json --check-cmd "tsc --noEmit --strict {file}"
 ```
 
-### Presets (`--preset`, auto-discovered under `BLT_DATA_ROOT` / `F:/source/blt-rust-ts/data`)
+### Presets (`--preset`, auto-discovered under `BLT_DATA_ROOT` / `F:/source/blt-rust-ts/data` or `blt-cli` cache dir)
 
 | Preset | Weights | Held-out Highlights (0-cheat) |
 |---|---|---|
-| `rft-r2` *(default)* | `phase4_500m_rft/blt_500m_phase4_rft_weights.npz` | Existing64 `pass@1 48.4%` / `pass@4 54.7%`, Rust `53.1%` |
+| `phase7b` *(default)* | `phase7b_500m_caseb_onpolicy_t2/blt_500m_phase7b_onpolicy_t2_weights.npz` | 128-task 2T Full Behavioral `53.9%` (`69/128`, local Rust `q8` + `--ban-noop`), Existing64 `56.2%`, Hard64 `51.6%`, best Comp BPB `0.2370` |
+| `phase7` | `phase7_500m_diag_rft3/blt_500m_phase7_diag_rft3_weights.npz` | Phase 7 RFT3 + 2-Turn `<|diag|>` SFT (`3/5` unseen local demos, Comp BPB `0.2434`/`0.2151`) |
+| `rft-r2` | `phase4_500m_rft/blt_500m_phase4_rft_weights.npz` | Existing64 `pass@1 48.4%` / `pass@4 54.7%`, Rust `53.1%` |
 | `surgery` | `phase4b_500m_surgery/blt_500m_phase4b_ta_r2_p3c_rloo_weights.npz` | Hard64 `pass@1 42.2%`, highest mean reward on both benches |
 | `ortho` | `phase4b_500m_surgery/blt_500m_phase4b_ortho_r2_r1_p3c_rloo_weights.npz` | Existing64 `apply@1 79.7%`, best Val BPB (`0.3476`) |
 
