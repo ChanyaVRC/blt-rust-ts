@@ -77,7 +77,11 @@ _SEQ_LEN_BUCKETS: tuple[int, ...] = (
 MODEL_PRESETS: dict[str, dict[str, str]] = {
     "phase7b": {
         "rel_path": "phase7b_500m_caseb_onpolicy_t2/blt_500m_phase7b_onpolicy_t2_weights.npz",
-        "description": "Phase 7B KL-SFT Case B + TS-Balanced On-Policy Turn-2 [default] (128-task 2T 53.1% strict / 53.9% unique-offset, Existing64 56.2%, Hard64 50.0%/51.6%, best Comp BPB 0.2370, 0-cheat)",
+        "description": "Phase 7B KL-SFT Case B + TS-Balanced On-Policy Turn-2 [default] (128-task 2T 53.1% strict / 53.9% unique-offset, Existing64 56.2%, Hard64 50.0%/51.6%, Comp BPB 0.2370/0.2177, 0-cheat)",
+    },
+    "phase9": {
+        "rel_path": "phase9_500m_dpo_multiline/blt_500m_phase9_dpo_multiline_weights.npz",
+        "description": "Phase 9 Multiline SFT + RPO-style DPO+NLL+KL (best Comp BPB 0.2289/0.2092, Existing64 pass@4 57.8%, -20% T1 noop_span, 128-task 2T 52.3% strict / 53.1% uoff, 0-cheat)",
     },
     "rft-r2": {
         "rel_path": "phase4_500m_rft/blt_500m_phase4_rft_weights.npz",
