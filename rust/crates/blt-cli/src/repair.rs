@@ -47,6 +47,7 @@ const SUPPORTED_EXTS: &[&str] = &["rs", "ts", "tsx", "mts", "cts"];
 /// Supported built-in 500M model presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelPreset {
+    Phase10,
     Phase7b,
     Phase9,
     RftR2,
@@ -58,6 +59,7 @@ pub enum ModelPreset {
 impl ModelPreset {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Phase10 => "phase10",
             Self::Phase7b => "phase7b",
             Self::Phase9 => "phase9",
             Self::RftR2 => "rft-r2",
@@ -69,6 +71,7 @@ impl ModelPreset {
 
     pub const fn file_stem(self) -> &'static str {
         match self {
+            Self::Phase10 => "blt_500m_phase10_idiomatic_weights",
             Self::Phase7b => "blt_500m_phase7b_onpolicy_t2_weights",
             Self::Phase9 => "blt_500m_phase9_dpo_multiline_weights",
             Self::RftR2 => "blt_500m_phase4_rft_weights",

@@ -88,6 +88,10 @@ _SEQ_LEN_BUCKETS: tuple[int, ...] = (
 )
 
 MODEL_PRESETS: dict[str, dict[str, str]] = {
+    "phase10": {
+        "rel_path": "phase10_idiomatic_api_rerank/blt_500m_phase10_idiomatic_weights.npz",
+        "description": "Phase 10 Idiomatic Body-Repair + Public API Preservation SFT & RPO-style DPO+NLL+KL (paired with Adaptive Best-of-K & --api-guard prefer, 0-cheat)",
+    },
     "phase7b": {
         "rel_path": "phase7b_500m_caseb_onpolicy_t2/blt_500m_phase7b_onpolicy_t2_weights.npz",
         "description": "Phase 7B KL-SFT Case B + TS-Balanced On-Policy Turn-2 [default] (128-task 2T 53.1% strict / 53.9% unique-offset, Existing64 56.2%, Hard64 50.0%/51.6%, Comp BPB 0.2370/0.2177, 0-cheat)",
