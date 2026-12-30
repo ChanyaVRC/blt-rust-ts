@@ -17,7 +17,7 @@ param(
     [string]$DataDir = "",
     [string]$CacheDir = "F:\cache\blt-rust-ts\fast-weights",
     [string]$TargetDir = "F:\cache\blt-rust-ts\cargo-target",
-    [string]$DefaultPreset = "phase7b",
+    [string]$DefaultPreset = "phase10",
     [string]$DefaultQuant = "q8",
     [int]$DefaultTurns = 1,
     [string]$DefaultNoopBan = "rollback",

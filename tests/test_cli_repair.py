@@ -30,7 +30,7 @@ def test_cli_parser_defaults_and_flags() -> None:
     parser = build_parser()
     args = parser.parse_args(["demo.rs"])
     assert args.files == ["demo.rs"]
-    assert args.preset == "phase7b"
+    assert args.preset == "phase10"
     args_p9 = parser.parse_args(["demo.rs", "--preset", "phase9"])
     assert args_p9.preset == "phase9"
     args_p10 = parser.parse_args(["demo.rs", "--preset", "phase10"])

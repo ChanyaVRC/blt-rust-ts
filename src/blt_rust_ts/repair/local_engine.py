@@ -90,11 +90,11 @@ _SEQ_LEN_BUCKETS: tuple[int, ...] = (
 MODEL_PRESETS: dict[str, dict[str, str]] = {
     "phase10": {
         "rel_path": "phase10_idiomatic_api_rerank/blt_500m_phase10_idiomatic_weights.npz",
-        "description": "Phase 10 Idiomatic Body-Repair + Public API Preservation SFT & RPO-style DPO+NLL+KL (paired with Adaptive Best-of-K & --api-guard prefer, 0-cheat)",
+        "description": "Phase 10 Idiomatic Body-Repair + Public API Preservation [default] (128-task local q8 2T 59.4% Adaptive k=4 / 54.7% k=1, best Comp BPB 0.2105/0.2209, 10x idiomatic_val 31.2%, 0-cheat)",
     },
     "phase7b": {
         "rel_path": "phase7b_500m_caseb_onpolicy_t2/blt_500m_phase7b_onpolicy_t2_weights.npz",
-        "description": "Phase 7B KL-SFT Case B + TS-Balanced On-Policy Turn-2 [default] (128-task 2T 53.1% strict / 53.9% unique-offset, Existing64 56.2%, Hard64 50.0%/51.6%, Comp BPB 0.2370/0.2177, 0-cheat)",
+        "description": "Phase 7B KL-SFT Case B + TS-Balanced On-Policy Turn-2 (128-task local q8 2T 57.8% Adaptive k=4 / 53.9% k=1, Comp BPB 0.2371/0.2354, 0-cheat)",
     },
     "phase9": {
         "rel_path": "phase9_500m_dpo_multiline/blt_500m_phase9_dpo_multiline_weights.npz",
@@ -398,7 +398,7 @@ def _query_peak_vram_mib() -> float | None:
 
 def resolve_model_paths(
     *,
-    preset: str = "phase7b",
+    preset: str = "phase10",
     weights: str | Path | None = None,
     entropy_weights: str | Path | None = None,
     config: str | Path | None = None,

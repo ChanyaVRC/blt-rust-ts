@@ -123,8 +123,8 @@ enum Commands {
         /// Path(s) to `.rs`/`.ts` file(s) or directory(ies) to diagnose and repair.
         #[arg(required_unless_present = "eval_jsonl")]
         files: Vec<PathBuf>,
-        /// Built-in 500M model preset (`phase7b` [default], `phase10`, `phase9`, `rft-r2`, `surgery`, `ortho`, or `phase7`).
-        #[arg(long, value_enum, default_value_t = PresetArg::Phase7b)]
+        /// Built-in 500M model preset (`phase10` [default], `phase7b`, `phase9`, `rft-r2`, `surgery`, `ortho`, or `phase7`).
+        #[arg(long, value_enum, default_value_t = PresetArg::Phase10)]
         preset: PresetArg,
         /// Weight quantization mode (`q8` [default], `bf16`, or `q4`; auto-caches `.bltq` alongside `.bltw`).
         #[arg(long, value_enum, default_value_t = QuantArg::Q8)]
@@ -207,8 +207,8 @@ enum Commands {
     },
     /// Inspect `blt-cli` version, defaults, resolved weights/.bltq caches, and `rustc`/`tsc` availability.
     Doctor {
-        /// Built-in 500M model preset to check (`phase7b` [default], `phase10`, `phase9`, `rft-r2`, `surgery`, `ortho`, or `phase7`).
-        #[arg(long, value_enum, default_value_t = PresetArg::Phase7b)]
+        /// Built-in 500M model preset to check (`phase10` [default], `phase7b`, `phase9`, `rft-r2`, `surgery`, `ortho`, or `phase7`).
+        #[arg(long, value_enum, default_value_t = PresetArg::Phase10)]
         preset: PresetArg,
         /// Weight quantization mode to check (`q8` [default], `bf16`, or `q4`).
         #[arg(long, value_enum, default_value_t = QuantArg::Q8)]
@@ -963,7 +963,7 @@ mod tests {
         assert!(matches!(
             repair_default.command,
             Commands::Repair {
-                preset: PresetArg::Phase7b,
+                preset: PresetArg::Phase10,
                 quant: QuantArg::Q8,
                 k: 4,
                 turns: 1,
@@ -1137,7 +1137,7 @@ mod tests {
         assert!(matches!(
             doc.command,
             Commands::Doctor {
-                preset: PresetArg::Phase7b,
+                preset: PresetArg::Phase10,
                 quant: QuantArg::Q8,
                 json: true,
                 ..
