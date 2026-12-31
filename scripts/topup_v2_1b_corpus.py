@@ -49,7 +49,7 @@ from build_v2_1b_corpus import (  # noqa: E402
     extract_git_hunk_diffs_v2,
 )
 
-from blt_rust_ts.data_pipeline import read_bltshard_arrays  # noqa: E402
+from blt_rust_ts.data_pipeline import BltShardReader  # noqa: E402
 from blt_rust_ts.repair.dataset import _extract_symbols, _norm_code_hash  # noqa: E402
 
 MEGA_TOPUP_CATALOG: tuple[CorpusRepoSpec, ...] = (
@@ -116,12 +116,15 @@ MEGA_TOPUP_CATALOG: tuple[CorpusRepoSpec, ...] = (
 def _load_shard_row_hashes(split_dir: Path) -> set[str]:
     hashes: set[str] = set()
     for p in sorted(split_dir.glob("shard_*.bltshard")):
-        byte_arr, _, _ = read_bltshard_arrays(p)
-        for row in byte_arr:
-            # Trim right padding 0xF7
-            raw = bytes(row).rstrip(b"\xf7")
-            if raw:
-                hashes.add(hashlib.sha256(raw).hexdigest())
+        reader = BltShardReader(p)
+        try:
+            for row in reader.byte_ids:
+                # Trim right padding 0xF7
+                raw = row.tobytes().rstrip(b"\xf7")
+                if raw:
+                    hashes.add(hashlib.sha256(raw).hexdigest())
+        finally:
+            reader.close()
     return hashes
 
 
