@@ -24,10 +24,29 @@ pub struct HunkEdit {
     pub new_lines: Vec<String>,
 }
 
+/// Policy for safe unique intra-line span snapping when an `s` hunk has 0 exact hits on its target line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpanSnapMode {
+    Off,
+    Edge,
+    Auto,
+}
+
+impl SpanSnapMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Edge => "edge",
+            Self::Auto => "auto",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HunkApplyOptions {
     pub allow_unique_offset: bool,
     pub max_line_offset: usize,
+    pub span_snap: SpanSnapMode,
 }
 
 impl HunkApplyOptions {
@@ -35,6 +54,7 @@ impl HunkApplyOptions {
         Self {
             allow_unique_offset: false,
             max_line_offset: 3,
+            span_snap: SpanSnapMode::Off,
         }
     }
 
@@ -42,7 +62,14 @@ impl HunkApplyOptions {
         Self {
             allow_unique_offset: true,
             max_line_offset,
+            span_snap: SpanSnapMode::Off,
         }
+    }
+
+    #[must_use]
+    pub const fn with_span_snap(mut self, span_snap: SpanSnapMode) -> Self {
+        self.span_snap = span_snap;
+        self
     }
 }
 
@@ -54,6 +81,7 @@ pub struct HunkApplyResult {
     pub num_hunks: usize,
     pub patch_bytes: usize,
     pub unique_offset_resolutions: usize,
+    pub span_snap_resolutions: usize,
 }
 
 /// Prefix every line of `code` with 1-based zero-padded line numbers (`01| ...`).
@@ -748,12 +776,196 @@ pub fn parse_hunk_patch(patch_text: &str) -> Result<Vec<HunkEdit>, String> {
     Ok(edits)
 }
 
+fn is_hws(c: char) -> bool {
+    matches!(c, ' ' | '\t')
+}
+
+fn split_ws_runs(s: &str) -> Vec<(bool, usize, usize)> {
+    let mut runs = Vec::new();
+    let mut chars = s.char_indices();
+    let Some((mut run_start, first_ch)) = chars.next() else {
+        return runs;
+    };
+    let mut run_ws = is_hws(first_ch);
+    for (idx, ch) in chars {
+        let ch_ws = is_hws(ch);
+        if ch_ws != run_ws {
+            runs.push((run_ws, run_start, idx));
+            run_start = idx;
+            run_ws = ch_ws;
+        }
+    }
+    runs.push((run_ws, run_start, s.len()));
+    runs
+}
+
+fn ws_run_diff(a: &str, b: &str) -> usize {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let common = ab.len().min(bb.len());
+    let subs = (0..common).filter(|&i| ab[i] != bb[i]).count();
+    ab.len().abs_diff(bb.len()) + subs
+}
+
+fn try_common_edge_trim_snap(
+    line: &str,
+    old_span: &str,
+    new_span: &str,
+) -> Option<(String, String)> {
+    let old_chars: Vec<char> = old_span.chars().collect();
+    let new_chars: Vec<char> = new_span.chars().collect();
+    let old_len = old_chars.len();
+    let new_len = new_chars.len();
+
+    for total_trim in 1..=2 {
+        if old_len < total_trim + 2 || new_len < total_trim {
+            continue;
+        }
+        let mut best: Option<(String, String, String)> = None;
+        for lead in (0..=total_trim).rev() {
+            let trail = total_trim - lead;
+            if old_chars[..lead] != new_chars[..lead]
+                || old_chars[old_len - trail..] != new_chars[new_len - trail..]
+            {
+                continue;
+            }
+            let trimmed_old: String = old_chars[lead..old_len - trail].iter().collect();
+            if trimmed_old.trim().is_empty() {
+                continue;
+            }
+            let trimmed_new: String = new_chars[lead..new_len - trail].iter().collect();
+            // Do not expose a dangling whitespace boundary after stripping non-whitespace
+            // characters or when the replacement drops the whitespace separator.
+            if lead > 0
+                && trimmed_old.starts_with(is_hws)
+                && !(old_chars[..lead].iter().all(|&c| is_hws(c))
+                    && trimmed_new.starts_with(is_hws))
+            {
+                continue;
+            }
+            if trail > 0
+                && trimmed_old.ends_with(is_hws)
+                && !(old_chars[old_len - trail..].iter().all(|&c| is_hws(c))
+                    && trimmed_new.ends_with(is_hws))
+            {
+                continue;
+            }
+            if line.matches(&trimmed_old).count() != 1 {
+                continue;
+            }
+            let result_line = line.replacen(&trimmed_old, &trimmed_new, 1);
+            if let Some((_, _, ref prev_line)) = best {
+                if *prev_line != result_line {
+                    return None;
+                }
+            } else {
+                best = Some((trimmed_old, trimmed_new, result_line));
+            }
+        }
+        if let Some((trimmed_old, trimmed_new, _)) = best {
+            return Some((trimmed_old, trimmed_new));
+        }
+    }
+    None
+}
+
+fn try_whitespace_normalized_snap(
+    line: &str,
+    old_span: &str,
+    new_span: &str,
+) -> Option<(String, String)> {
+    let old_runs = split_ws_runs(old_span);
+    let m = old_runs.len();
+    if m < 3 || old_runs[0].0 || old_runs[m - 1].0 {
+        return None;
+    }
+    let line_runs = split_ws_runs(line);
+    if line_runs.len() < m {
+        return None;
+    }
+
+    let o_first = &old_span[old_runs[0].1..old_runs[0].2];
+    let o_last = &old_span[old_runs[m - 1].1..old_runs[m - 1].2];
+    let mut sole_match: Option<(usize, usize, usize)> = None;
+
+    for k in 0..=line_runs.len() - m {
+        if line_runs[k].0 {
+            continue;
+        }
+        let l_first = &line[line_runs[k].1..line_runs[k].2];
+        if !l_first.ends_with(o_first) {
+            continue;
+        }
+        let l_last = &line[line_runs[k + m - 1].1..line_runs[k + m - 1].2];
+        if !l_last.starts_with(o_last) {
+            continue;
+        }
+
+        let mut total_ws_diff = 0usize;
+        let mut matched = true;
+        for j in 1..m - 1 {
+            let (is_ws, os, oe) = old_runs[j];
+            let (_, ls, le) = line_runs[k + j];
+            let o_seg = &old_span[os..oe];
+            let l_seg = &line[ls..le];
+            if is_ws {
+                total_ws_diff += ws_run_diff(o_seg, l_seg);
+            } else if o_seg != l_seg {
+                matched = false;
+                break;
+            }
+        }
+        if !matched {
+            continue;
+        }
+        if sole_match.is_some() {
+            return None;
+        }
+        let start = line_runs[k].2 - o_first.len();
+        let end = line_runs[k + m - 1].1 + o_last.len();
+        sole_match = Some((start, end, total_ws_diff));
+    }
+
+    let (start, end, diff) = sole_match?;
+    if !(1..=2).contains(&diff) {
+        return None;
+    }
+    let matched_slice = &line[start..end];
+    if matched_slice == new_span || line.matches(matched_slice).count() != 1 {
+        return None;
+    }
+    Some((matched_slice.to_string(), new_span.to_string()))
+}
+
+/// Deterministically snap an unmatched `s` span `(old_span, new_span)` on `line`
+/// via 1-2 char common-edge trim (`Edge`/`Auto`) or 1-2 char internal whitespace run
+/// normalization (`Auto`). Returns `None` on any ambiguity, noop, or unsafe match.
+///
+/// Exact specification parity with Python `hunk.try_safe_span_snap`.
+pub fn try_safe_span_snap(
+    line: &str,
+    old_span: &str,
+    new_span: &str,
+    mode: SpanSnapMode,
+) -> Option<(String, String)> {
+    if mode == SpanSnapMode::Off || old_span.is_empty() || old_span == new_span {
+        return None;
+    }
+    if let Some(snapped) = try_common_edge_trim_snap(line, old_span, new_span) {
+        return Some(snapped);
+    }
+    if mode == SpanSnapMode::Auto {
+        return try_whitespace_normalized_snap(line, old_span, new_span);
+    }
+    None
+}
+
 /// Strictly validate and deterministically apply `patch_text` to `buggy_code`.
 pub fn apply_hunk_patch(buggy_code: &str, patch_text: &str) -> HunkApplyResult {
     apply_hunk_patch_with_options(buggy_code, patch_text, HunkApplyOptions::strict())
 }
 
-/// Validate and apply `patch_text` to `buggy_code` with configurable safe unique-offset resolution.
+/// Validate and apply `patch_text` to `buggy_code` with configurable safe unique-offset and span-snap resolution.
 ///
 /// Exact specification parity with Python `hunk.apply_hunk_patch`.
 #[allow(clippy::too_many_lines)]
@@ -773,6 +985,7 @@ pub fn apply_hunk_patch_with_options(
                 num_hunks: 0,
                 patch_bytes,
                 unique_offset_resolutions: 0,
+                span_snap_resolutions: 0,
             };
         }
     };
@@ -789,6 +1002,7 @@ pub fn apply_hunk_patch_with_options(
         num_hunks,
         patch_bytes,
         unique_offset_resolutions: 0,
+        span_snap_resolutions: 0,
     };
 
     let mut span_by_line: BTreeMap<usize, Vec<&HunkEdit>> = BTreeMap::new();
@@ -850,23 +1064,28 @@ pub fn apply_hunk_patch_with_options(
         }
     }
 
-    // Pre-resolve span edits (strict exact line match, or optional unique-only nearby offset).
+    // Pre-resolve span edits (strict exact line match, optional unique-only nearby offset,
+    // and optional safe unique intra-line span snap).
     let original_span_lines: HashSet<usize> = span_by_line.keys().copied().collect();
-    let mut resolved_span_by_line: BTreeMap<usize, Vec<&HunkEdit>> = BTreeMap::new();
+    let mut resolved_span_by_line: BTreeMap<usize, Vec<(String, String)>> = BTreeMap::new();
     let mut unique_offset_resolutions = 0usize;
+    let mut span_snap_resolutions = 0usize;
 
     for (&orig_ln, spans) in &span_by_line {
         let orig_line_text = orig_lines[orig_ln - 1];
         for &ed in spans {
             let hits = orig_line_text.matches(&ed.old_span).count();
             if hits == 1 {
-                resolved_span_by_line.entry(orig_ln).or_default().push(ed);
+                resolved_span_by_line
+                    .entry(orig_ln)
+                    .or_default()
+                    .push((ed.old_span.clone(), ed.new_lines[0].clone()));
                 continue;
             }
             if hits > 1 {
                 return fail(format!("span_not_unique(L{orig_ln}, count={hits})"));
             }
-            // hits == 0: try safe unique-only nearby offset resolution if enabled.
+            // hits == 0: first try safe unique-only nearby offset resolution if enabled.
             let mut relocated_ln: Option<usize> = None;
             if opts.allow_unique_offset
                 && opts.max_line_offset > 0
@@ -893,11 +1112,29 @@ pub fn apply_hunk_patch_with_options(
                     relocated_ln = Some(sole_line);
                 }
             }
-            let Some(dest_ln) = relocated_ln else {
-                return fail(format!("span_not_found(L{orig_ln})"));
-            };
-            resolved_span_by_line.entry(dest_ln).or_default().push(ed);
-            unique_offset_resolutions += 1;
+            if let Some(dest_ln) = relocated_ln {
+                resolved_span_by_line
+                    .entry(dest_ln)
+                    .or_default()
+                    .push((ed.old_span.clone(), ed.new_lines[0].clone()));
+                unique_offset_resolutions += 1;
+                continue;
+            }
+            // Next try safe unique intra-line span snap on the target line.
+            if let Some((snapped_old, snapped_new)) = try_safe_span_snap(
+                orig_line_text,
+                &ed.old_span,
+                &ed.new_lines[0],
+                opts.span_snap,
+            ) {
+                resolved_span_by_line
+                    .entry(orig_ln)
+                    .or_default()
+                    .push((snapped_old, snapped_new));
+                span_snap_resolutions += 1;
+                continue;
+            }
+            return fail(format!("span_not_found(L{orig_ln})"));
         }
     }
 
@@ -921,15 +1158,15 @@ pub fn apply_hunk_patch_with_options(
 
         let mut line_text = orig_lines[cur_line_no - 1].to_string();
         if let Some(spans) = resolved_span_by_line.get(&cur_line_no) {
-            for ed in spans {
-                let hits = line_text.matches(&ed.old_span).count();
+            for (old_span, new_span) in spans {
+                let hits = line_text.matches(old_span.as_str()).count();
                 if hits == 0 {
                     return fail(format!("span_not_found(L{cur_line_no})"));
                 }
                 if hits > 1 {
                     return fail(format!("span_not_unique(L{cur_line_no}, count={hits})"));
                 }
-                line_text = line_text.replacen(&ed.old_span, &ed.new_lines[0], 1);
+                line_text = line_text.replacen(old_span.as_str(), new_span.as_str(), 1);
             }
         }
         out_lines.push(line_text);
@@ -954,6 +1191,7 @@ pub fn apply_hunk_patch_with_options(
         num_hunks,
         patch_bytes,
         unique_offset_resolutions,
+        span_snap_resolutions,
     }
 }
 
@@ -1293,5 +1531,241 @@ mod tests {
         // Should keep line 1 of orig_diag and clip line 2 rather than dropping everything
         assert!(spec.turn2_diag.contains("line one"));
         assert!(!spec.turn2_diag.contains("line two"));
+    }
+
+    #[test]
+    fn safe_span_snap_edge_mode_accepts_1_and_2_char_common_edge_trims() {
+        // Real Phase 10 failure: find_first_positive.rs (@L02 -(0) +(0).unwrap_or(0))
+        let ffp = concat!(
+            "pub fn first_positive(nums: &[i32]) -> i32 {\n",
+            "    nums.iter().copied().find(|&x| x > 0)\n",
+            "}\n",
+        );
+        let ffp_patch = "@L02 s\n-(0)\n+(0).unwrap_or(0)\n";
+        assert!(!apply_hunk_patch(ffp, ffp_patch).ok);
+        let off_res = apply_hunk_patch_with_options(
+            ffp,
+            ffp_patch,
+            HunkApplyOptions::unique_offset(3).with_span_snap(SpanSnapMode::Off),
+        );
+        assert!(!off_res.ok);
+        assert_eq!(off_res.error, "span_not_found(L2)");
+        assert_eq!(off_res.span_snap_resolutions, 0);
+
+        let edge_opts = HunkApplyOptions::unique_offset(3).with_span_snap(SpanSnapMode::Edge);
+        let edge_res = apply_hunk_patch_with_options(ffp, ffp_patch, edge_opts);
+        assert!(edge_res.ok, "err={}", edge_res.error);
+        assert_eq!(edge_res.span_snap_resolutions, 1);
+        assert_eq!(edge_res.unique_offset_resolutions, 0);
+        assert_eq!(
+            edge_res.patched_code,
+            concat!(
+                "pub fn first_positive(nums: &[i32]) -> i32 {\n",
+                "    nums.iter().copied().find(|&x| x > 0).unwrap_or(0)\n",
+                "}\n",
+            )
+        );
+
+        // Trailing 1-char common trim (`;`)
+        let trail1 = apply_hunk_patch_with_options(
+            "    let x = 1\n",
+            "@L01 s\n-let x = 1;\n+let mut x = 1;\n",
+            edge_opts,
+        );
+        assert!(trail1.ok, "err={}", trail1.error);
+        assert_eq!(trail1.patched_code, "    let mut x = 1\n");
+        assert_eq!(trail1.span_snap_resolutions, 1);
+
+        // Leading 2-char common trim (`((`)
+        let lead2 =
+            apply_hunk_patch_with_options(ffp, "@L02 s\n-((0)\n+((0).unwrap_or(0)\n", edge_opts);
+        assert!(lead2.ok, "err={}", lead2.error);
+        assert!(lead2.patched_code.contains("find(|&x| x > 0).unwrap_or(0)"));
+        assert_eq!(lead2.span_snap_resolutions, 1);
+
+        // Trailing 2-char common trim (`;;`)
+        let trail2 =
+            apply_hunk_patch_with_options("    foo()\n", "@L01 s\n-foo();;\n+bar();;\n", edge_opts);
+        assert!(trail2.ok, "err={}", trail2.error);
+        assert_eq!(trail2.patched_code, "    bar()\n");
+
+        // Leading 1 + Trailing 1 common trim (`(` and `)`)
+        let both11 = apply_hunk_patch_with_options(
+            "    let y = foo + 1;\n",
+            "@L01 s\n-(foo)\n+(foo_bar)\n",
+            edge_opts,
+        );
+        assert!(both11.ok, "err={}", both11.error);
+        assert_eq!(both11.patched_code, "    let y = foo_bar + 1;\n");
+
+        // Token reduction via common-edge trim (`(` and `)`)
+        let del_mid = apply_hunk_patch_with_options(
+            "    let mut x = 1;\n",
+            "@L01 s\n-(mut x)\n+(x)\n",
+            edge_opts,
+        );
+        assert!(del_mid.ok, "err={}", del_mid.error);
+        assert_eq!(del_mid.patched_code, "    let x = 1;\n");
+
+        // Extra indentation spaces (all-whitespace edge trim preserving leading space)
+        let indent_trim = apply_hunk_patch_with_options(
+            " let x = 1;\n",
+            "@L01 s\n-   let x = 1;\n+   let mut x = 1;\n",
+            edge_opts,
+        );
+        assert!(indent_trim.ok, "err={}", indent_trim.error);
+        assert_eq!(indent_trim.patched_code, " let mut x = 1;\n");
+
+        // UTF-8 multi-byte boundary safety (1 char trim on Japanese bracket)
+        let utf8_res = apply_hunk_patch_with_options(
+            "let msg = \"abc\";\n",
+            "@L01 s\n-「abc\n+「xyz\n",
+            edge_opts,
+        );
+        assert!(utf8_res.ok, "err={}", utf8_res.error);
+        assert_eq!(utf8_res.patched_code, "let msg = \"xyz\";\n");
+    }
+
+    #[test]
+    fn safe_span_snap_edge_mode_rejects_ambiguous_short_whitespace_noncommon_and_3char() {
+        let edge_opts = HunkApplyOptions::unique_offset(3).with_span_snap(SpanSnapMode::Edge);
+
+        // Multiple occurrences of trimmed span on target line -> MUST reject
+        let dup_res = apply_hunk_patch_with_options(
+            "    f(x > 0) + g(y > 0)\n",
+            "@L01 s\n-(0)\n+(0).unwrap_or(0)\n",
+            edge_opts,
+        );
+        assert!(!dup_res.ok);
+        assert_eq!(dup_res.error, "span_not_found(L1)");
+
+        // Ambiguous same-budget candidates `(1, 0)` vs `(0, 1)` producing different lines -> MUST reject
+        let ambig_budget =
+            apply_hunk_patch_with_options("x(foo + foo)y\n", "@L01 s\n-(foo)\n+(bar)\n", edge_opts);
+        assert!(!ambig_budget.ok);
+        assert_eq!(ambig_budget.error, "span_not_found(L1)");
+
+        // Remaining trimmed_old has length 1 (< 2) -> MUST reject
+        let short_rem =
+            apply_hunk_patch_with_options("let b = 1;\n", "@L01 s\n-ab\n+ac\n", edge_opts);
+        assert!(!short_rem.ok);
+
+        // Remaining trimmed_old is whitespace-only -> MUST reject
+        let ws_only = apply_hunk_patch_with_options("a  b\n", "@L01 s\n-x  \n+x   \n", edge_opts);
+        assert!(!ws_only.ok);
+
+        // Non-common leading edge (`(` vs `[`) -> MUST reject
+        let non_common_lead = apply_hunk_patch_with_options(
+            "    find(|&x| x > 0)\n",
+            "@L01 s\n-(0)\n+[0).unwrap_or(0)\n",
+            edge_opts,
+        );
+        assert!(!non_common_lead.ok);
+
+        // Non-common trailing edge (`;` vs `,`) -> MUST reject
+        let non_common_trail = apply_hunk_patch_with_options(
+            "    let x = 1\n",
+            "@L01 s\n-let x = 1;\n+let mut x = 1,\n",
+            edge_opts,
+        );
+        assert!(!non_common_trail.ok);
+
+        // 3-char edge mismatch -> MUST reject (cap is strictly 1..=2)
+        let three_char = apply_hunk_patch_with_options(
+            "    nums.iter().copied().find(|&x| x > 0)\n",
+            "@L01 s\n-(((0)\n+(((0).unwrap_or(0)\n",
+            edge_opts,
+        );
+        assert!(!three_char.ok);
+
+        // Exact span_not_unique (hits > 1) must still fail with span_not_unique, never snap
+        let exact_dup = apply_hunk_patch_with_options(
+            "let a = foo + foo;\n",
+            "@L01 s\n-foo\n+bar\n",
+            edge_opts,
+        );
+        assert!(!exact_dup.ok);
+        assert_eq!(exact_dup.error, "span_not_unique(L1, count=2)");
+
+        // Direct noop guard on try_safe_span_snap
+        assert!(try_safe_span_snap("abc", "(bc", "(bc", SpanSnapMode::Edge).is_none());
+        assert!(try_safe_span_snap("abc", "(bc", "(xy", SpanSnapMode::Off).is_none());
+
+        // Edge trim must never drop a word-separating space and merge tokens (`a b` -> `ac`).
+        assert!(!apply_hunk_patch_with_options("a b\n", "@L01 s\n-a  b\n+a c\n", edge_opts).ok);
+        assert!(!apply_hunk_patch_with_options("b a\n", "@L01 s\n-b  a\n+c a\n", edge_opts).ok);
+    }
+
+    #[test]
+    fn safe_span_snap_auto_mode_whitespace_normalization_and_strict_rejections() {
+        let edge_opts = HunkApplyOptions::unique_offset(3).with_span_snap(SpanSnapMode::Edge);
+        let auto_opts = HunkApplyOptions::unique_offset(3).with_span_snap(SpanSnapMode::Auto);
+
+        // 1-space extra inside span: rejected by Edge, accepted by Auto
+        let code = "    if x > 0 {\n";
+        let patch_ws1 = "@L01 s\n-x  > 0\n+x >= 0\n";
+        assert!(!apply_hunk_patch_with_options(code, patch_ws1, edge_opts).ok);
+        let res_ws1 = apply_hunk_patch_with_options(code, patch_ws1, auto_opts);
+        assert!(res_ws1.ok, "err={}", res_ws1.error);
+        assert_eq!(res_ws1.patched_code, "    if x >= 0 {\n");
+        assert_eq!(res_ws1.span_snap_resolutions, 1);
+
+        // 2-space total diff across two internal gaps (`1 + 1 = 2`)
+        let res_ws2 = apply_hunk_patch_with_options(
+            "    let a = 1;\n",
+            "@L01 s\n-a  =  1\n+a = 2\n",
+            auto_opts,
+        );
+        assert!(res_ws2.ok, "err={}", res_ws2.error);
+        assert_eq!(res_ws2.patched_code, "    let a = 2;\n");
+
+        // 3-space diff -> MUST reject
+        assert!(
+            !apply_hunk_patch_with_options(
+                "    let a = 1;\n",
+                "@L01 s\n-a    = 1\n+a = 2\n",
+                auto_opts,
+            )
+            .ok
+        );
+
+        // Multiple whitespace-normalized matches on line (even if second has large ws diff) -> MUST reject
+        assert!(
+            !apply_hunk_patch_with_options(
+                "    if x > 0 && x     > 0 {\n",
+                "@L01 s\n-x  > 0\n+x >= 0\n",
+                auto_opts,
+            )
+            .ok
+        );
+
+        // Noop after whitespace snap (`x  > 0` -> `x > 0` on line with `x > 0`) -> MUST reject
+        assert!(
+            !apply_hunk_patch_with_options(
+                "    if x > 0 {\n",
+                "@L01 s\n-x  > 0\n+x > 0\n",
+                auto_opts,
+            )
+            .ok
+        );
+
+        // Exact nearby unique-offset takes precedence over same-line snap
+        let multi = "pub fn f() -> i32 {\n    let target_v = 1;\n    let other = 1;\n    target_v + other\n}\n";
+        let res_uoff = apply_hunk_patch_with_options(
+            multi,
+            "@L03 s\n-let target_v = 1;\n+let mut target_v = 1;\n",
+            auto_opts,
+        );
+        assert!(res_uoff.ok, "err={}", res_uoff.error);
+        assert_eq!(res_uoff.unique_offset_resolutions, 1);
+        assert_eq!(res_uoff.span_snap_resolutions, 0);
+        assert!(
+            res_uoff
+                .patched_code
+                .contains("    let mut target_v = 1;\n")
+        );
+        assert_eq!(SpanSnapMode::Off.as_str(), "off");
+        assert_eq!(SpanSnapMode::Edge.as_str(), "edge");
+        assert_eq!(SpanSnapMode::Auto.as_str(), "auto");
     }
 }
