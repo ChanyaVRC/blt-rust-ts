@@ -150,6 +150,27 @@ MEGA_TOPUP_CATALOG: tuple[CorpusRepoSpec, ...] = (
     CorpusRepoSpec("tanstack-router-docs", "https://github.com/TanStack/router.git", "train_docs", "MIT", subdir="docs"),
     CorpusRepoSpec("effect-docs-extra", "https://github.com/Effect-TS/effect.git", "train_docs", "MIT", subdir="packages"),
     CorpusRepoSpec("deno-manual-extra", "https://github.com/denoland/docs.git", "train_docs", "MIT", subdir="runtime"),
+    # --- Wave 3 High-Volume Hand-Written Permissive Repos (cross 4.6+ GB cleanly) ---
+    CorpusRepoSpec("zksync-era", "https://github.com/matter-labs/zksync-era.git", "train_rust", "MIT OR Apache-2.0", subdir="core"),
+    CorpusRepoSpec("snarkvm", "https://github.com/ProvableHQ/snarkVM.git", "train_rust", "Apache-2.0"),
+    CorpusRepoSpec("fuel-core", "https://github.com/FuelLabs/fuel-core.git", "train_rust", "Apache-2.0", subdir="crates"),
+    CorpusRepoSpec("anchor-rs", "https://github.com/coral-xyz/anchor.git", "train_rust", "Apache-2.0", subdir="lang"),
+    CorpusRepoSpec("ink-rs", "https://github.com/use-ink/ink.git", "train_rust", "Apache-2.0", subdir="crates"),
+    CorpusRepoSpec("raft-rs", "https://github.com/tikv/raft-rs.git", "train_rust", "Apache-2.0"),
+    CorpusRepoSpec("chalk-rs", "https://github.com/rust-lang/chalk.git", "train_rust", "MIT OR Apache-2.0"),
+    CorpusRepoSpec("backstage-community-plugins", "https://github.com/backstage/community-plugins.git", "train_ts", "Apache-2.0", subdir="workspaces"),
+    CorpusRepoSpec("roo-code", "https://github.com/RooCodeInc/Roo-Code.git", "train_ts", "Apache-2.0", subdir="src"),
+    CorpusRepoSpec("quasar", "https://github.com/quasarframework/quasar.git", "train_ts", "MIT", subdir="ui/src"),
+    CorpusRepoSpec("ark-ui", "https://github.com/chakra-ui/ark.git", "train_ts", "MIT", subdir="packages"),
+    CorpusRepoSpec("parcel", "https://github.com/parcel-bundler/parcel.git", "train_ts", "MIT", subdir="packages"),
+    CorpusRepoSpec("electron-ts", "https://github.com/electron/electron.git", "train_ts", "MIT", subdir="lib"),
+    CorpusRepoSpec("appinsights-js", "https://github.com/microsoft/ApplicationInsights-JS.git", "train_ts", "MIT", subdir="shared"),
+    CorpusRepoSpec("botbuilder-js", "https://github.com/microsoft/botbuilder-js.git", "train_ts", "MIT", subdir="libraries"),
+    CorpusRepoSpec("react-ts", "https://github.com/facebook/react.git", "train_ts", "MIT", subdir="packages"),
+    CorpusRepoSpec("redux-docs", "https://github.com/reduxjs/redux.git", "train_docs", "MIT", subdir="docs"),
+    CorpusRepoSpec("strapi-docs", "https://github.com/strapi/documentation.git", "train_docs", "MIT", subdir="docusaurus/docs"),
+    CorpusRepoSpec("mui-docs", "https://github.com/mui/material-ui.git", "train_docs", "MIT", subdir="docs/data"),
+    CorpusRepoSpec("rust-std-docs", "https://github.com/rust-lang/rust.git", "train_docs", "MIT OR Apache-2.0", subdir="src/doc"),
 )
 
 
