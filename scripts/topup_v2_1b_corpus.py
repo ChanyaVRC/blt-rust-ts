@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import struct
 import sys
 import time
@@ -110,8 +111,14 @@ MEGA_TOPUP_CATALOG: tuple[CorpusRepoSpec, ...] = (
     CorpusRepoSpec("nestjs-docs", "https://github.com/nestjs/docs.nestjs.com.git", "train_docs", "MIT", subdir="content"),
     CorpusRepoSpec("trpc-docs", "https://github.com/trpc/trpc.git", "train_docs", "MIT", subdir="www/docs"),
     CorpusRepoSpec("zod-docs", "https://github.com/colinhacks/zod.git", "train_docs", "MIT", subdir="packages/docs"),
-    # --- Wave 2 Mega Permissive Repos (to cross 4.5-5.0 GB cleanly) ---
-    CorpusRepoSpec("aws-sdk-rust", "https://github.com/awslabs/aws-sdk-rust.git", "train_rust", "Apache-2.0", subdir="sdk"),
+    # --- Wave 2 Hand-Written Mega Permissive Repos (strictly MIT / Apache-2.0 / BSD-2/3) ---
+    CorpusRepoSpec("codex-rs", "https://github.com/openai/codex.git", "train_rust", "Apache-2.0", subdir="codex-rs", git_depth=300, extract_diffs=True, diff_max_commits=280),
+    CorpusRepoSpec("cairo-rs", "https://github.com/starkware-libs/cairo.git", "train_rust", "Apache-2.0", subdir="crates", git_depth=250, extract_diffs=True, diff_max_commits=240),
+    CorpusRepoSpec("risc0", "https://github.com/risc0/risc0.git", "train_rust", "Apache-2.0", subdir="risc0", git_depth=250, extract_diffs=True, diff_max_commits=240),
+    CorpusRepoSpec("sp1-rs", "https://github.com/succinctlabs/sp1.git", "train_rust", "MIT OR Apache-2.0", subdir="crates"),
+    CorpusRepoSpec("linera-protocol", "https://github.com/linera-io/linera-protocol.git", "train_rust", "Apache-2.0"),
+    CorpusRepoSpec("graph-node", "https://github.com/graphprotocol/graph-node.git", "train_rust", "MIT OR Apache-2.0"),
+    CorpusRepoSpec("goose-rs", "https://github.com/block/goose.git", "train_rust", "Apache-2.0", subdir="crates", git_depth=250, extract_diffs=True, diff_max_commits=240),
     CorpusRepoSpec("solana-program-library", "https://github.com/solana-labs/solana-program-library.git", "train_rust", "Apache-2.0", git_depth=200, extract_diffs=True, diff_max_commits=180),
     CorpusRepoSpec("wasm-tools", "https://github.com/bytecodealliance/wasm-tools.git", "train_rust", "Apache-2.0", subdir="crates", git_depth=300, extract_diffs=True, diff_max_commits=280),
     CorpusRepoSpec("mountpoint-s3", "https://github.com/awslabs/mountpoint-s3.git", "train_rust", "Apache-2.0"),
@@ -119,23 +126,43 @@ MEGA_TOPUP_CATALOG: tuple[CorpusRepoSpec, ...] = (
     CorpusRepoSpec("deno-core", "https://github.com/denoland/deno_core.git", "train_rust", "MIT"),
     CorpusRepoSpec("arrow-ballista", "https://github.com/apache/datafusion-ballista.git", "train_rust", "Apache-2.0"),
     CorpusRepoSpec("foundations-cf", "https://github.com/cloudflare/foundations.git", "train_rust", "BSD-3-Clause"),
-    CorpusRepoSpec("aws-sdk-js-v3", "https://github.com/aws/aws-sdk-js-v3.git", "train_ts", "Apache-2.0", subdir="clients"),
+    CorpusRepoSpec("opensearch-dashboards", "https://github.com/opensearch-project/OpenSearch-Dashboards.git", "train_ts", "Apache-2.0", subdir="src", git_depth=250, extract_diffs=True, diff_max_commits=240),
+    CorpusRepoSpec("continue-ts", "https://github.com/continuedev/continue.git", "train_ts", "Apache-2.0", subdir="core", git_depth=250, extract_diffs=True, diff_max_commits=240),
+    CorpusRepoSpec("cline-ts", "https://github.com/cline/cline.git", "train_ts", "Apache-2.0", subdir="src", git_depth=250, extract_diffs=True, diff_max_commits=240),
     CorpusRepoSpec("vuetify", "https://github.com/vuetifyjs/vuetify.git", "train_ts", "MIT", subdir="packages", git_depth=300, extract_diffs=True, diff_max_commits=280),
     CorpusRepoSpec("element-plus", "https://github.com/element-plus/element-plus.git", "train_ts", "MIT", subdir="packages", git_depth=300, extract_diffs=True, diff_max_commits=280),
     CorpusRepoSpec("naive-ui", "https://github.com/tusen-ai/naive-ui.git", "train_ts", "MIT", subdir="src"),
     CorpusRepoSpec("ionic-framework", "https://github.com/ionic-team/ionic-framework.git", "train_ts", "MIT", subdir="core/src"),
     CorpusRepoSpec("primeng", "https://github.com/primefaces/primeng.git", "train_ts", "MIT", subdir="packages"),
+    CorpusRepoSpec("primereact", "https://github.com/primefaces/primereact.git", "train_ts", "MIT", subdir="components/lib"),
     CorpusRepoSpec("angular-cli", "https://github.com/angular/angular-cli.git", "train_ts", "MIT", subdir="packages", git_depth=300, extract_diffs=True, diff_max_commits=280),
     CorpusRepoSpec("deno-std", "https://github.com/denoland/std.git", "train_ts", "MIT"),
     CorpusRepoSpec("keycloak-ui", "https://github.com/keycloak/keycloak.git", "train_ts", "Apache-2.0", subdir="js/apps"),
-    CorpusRepoSpec("aws-sdk-rust-docs", "https://github.com/awslabs/aws-sdk-rust.git", "train_docs", "Apache-2.0", subdir="examples"),
+    CorpusRepoSpec("grafana-scenes", "https://github.com/grafana/scenes.git", "train_ts", "Apache-2.0", subdir="packages"),
+    CorpusRepoSpec("aws-jsii", "https://github.com/aws/jsii.git", "train_ts", "Apache-2.0", subdir="packages"),
     CorpusRepoSpec("rustup-docs", "https://github.com/rust-lang/rustup.git", "train_docs", "MIT OR Apache-2.0", subdir="doc/src"),
     CorpusRepoSpec("clippy-docs", "https://github.com/rust-lang/rust-clippy.git", "train_docs", "MIT OR Apache-2.0", subdir="book/src"),
     CorpusRepoSpec("typescript-eslint-docs", "https://github.com/typescript-eslint/typescript-eslint.git", "train_docs", "MIT", subdir="docs"),
     CorpusRepoSpec("pnpm-docs", "https://github.com/pnpm/pnpm.io.git", "train_docs", "MIT", subdir="docs"),
     CorpusRepoSpec("docusaurus-docs", "https://github.com/facebook/docusaurus.git", "train_docs", "MIT", subdir="website/docs"),
     CorpusRepoSpec("turborepo-docs", "https://github.com/vercel/turborepo.git", "train_docs", "MIT", subdir="docs"),
+    CorpusRepoSpec("tanstack-table-docs", "https://github.com/TanStack/table.git", "train_docs", "MIT", subdir="docs"),
+    CorpusRepoSpec("tanstack-router-docs", "https://github.com/TanStack/router.git", "train_docs", "MIT", subdir="docs"),
+    CorpusRepoSpec("effect-docs-extra", "https://github.com/Effect-TS/effect.git", "train_docs", "MIT", subdir="packages"),
+    CorpusRepoSpec("deno-manual-extra", "https://github.com/denoland/docs.git", "train_docs", "MIT", subdir="runtime"),
 )
+
+
+def _force_rmtree(path: Path) -> None:
+    def _on_err(func: Any, fpath: str, _exc: Any) -> None:
+        try:
+            os.chmod(fpath, stat.S_IWRITE)
+            func(fpath)
+        except Exception:
+            pass
+
+    if path.exists():
+        shutil.rmtree(path, onerror=_on_err)
 
 
 def _load_shard_row_hashes(split_dir: Path) -> set[str]:
@@ -222,7 +249,7 @@ def main() -> int:
     tmp_root: Path = args.tmp_root
     repos_dir = tmp_root / "repos"
     buckets_dir = tmp_root / "buckets"
-    shutil.rmtree(tmp_root, ignore_errors=True)
+    _force_rmtree(tmp_root)
     repos_dir.mkdir(parents=True, exist_ok=True)
     buckets_dir.mkdir(parents=True, exist_ok=True)
 
@@ -465,7 +492,7 @@ def main() -> int:
                         }
                     )
                 if rpath.parent == repos_dir:
-                    shutil.rmtree(rpath, ignore_errors=True)
+                    _force_rmtree(rpath)
 
             tot_mb = (acc_rust_b + acc_ts_b + acc_diff_b + acc_docs_b) / 1e6
             print(
@@ -478,7 +505,7 @@ def main() -> int:
         for fp in bucket_fps:
             fp.close()
 
-    shutil.rmtree(repos_dir, ignore_errors=True)
+    _force_rmtree(repos_dir)
 
     # Pack new buckets as shard_{next_idx:05d}.bltshard
     start_idx = len(train_man["shards"])
@@ -503,7 +530,7 @@ def main() -> int:
                 if res.get("num_samples", 0) > 0:
                     new_details.append(res)
 
-    shutil.rmtree(tmp_root, ignore_errors=True)
+    _force_rmtree(tmp_root)
 
     all_details = sorted([*train_man["shard_details"], *new_details], key=lambda d: d["filename"])
     tot_samples = sum(d["num_samples"] for d in all_details)
