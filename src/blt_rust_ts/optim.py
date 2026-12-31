@@ -23,6 +23,7 @@ NO_DECAY_LEAF_NAMES: frozenset[str] = frozenset(
         "b_sg",
         "c_qk",
         "c_vo",
+        "resink_logits",
     }
 )
 

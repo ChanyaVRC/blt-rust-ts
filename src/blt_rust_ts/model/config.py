@@ -115,6 +115,8 @@ class GlobalTrunkConfig:
     d_model: int = 768
     num_layers: int = 16
     num_heads: int = 12
+    n_kv_heads: int | None = None
+    use_resink: bool = False
     mlp_dim: int = 1664
     rope_base: float = 10000.0
     rope_mode: Literal["rope", "rirope"] = "rope"
@@ -130,6 +132,22 @@ class GlobalTrunkConfig:
     def __post_init__(self) -> None:
         if self.remat_global is not None:
             self.use_remat = bool(self.remat_global)
+        if self.n_kv_heads is not None:
+            kv = int(self.n_kv_heads)
+            if kv < 1 or kv > self.num_heads:
+                raise ValueError(
+                    f"n_kv_heads ({kv}) must be in [1, num_heads={self.num_heads}]"
+                )
+            if self.num_heads % kv != 0:
+                raise ValueError(
+                    f"num_heads ({self.num_heads}) must be divisible by n_kv_heads ({kv})"
+                )
+            self.n_kv_heads = kv
+
+    @property
+    def effective_n_kv_heads(self) -> int:
+        """Resolved KV head count (defaults to `num_heads` for standard MHA)."""
+        return self.num_heads if self.n_kv_heads is None else int(self.n_kv_heads)
 
     @property
     def effective_use_remat(self) -> bool:

@@ -317,6 +317,30 @@ def detect_attention_impl(devices: Sequence[Any] | None = None) -> str:
     return "cudnn"
 
 
+def _softmax_with_optional_resink(
+    logits: Array,
+    valid_mask_expanded: Array,
+    sink_logits_expanded: Array | None,
+) -> Array:
+    """Numerically stable FP32 attention probabilities with optional ReSink virtual sink logit."""
+    neg_inf = jnp.asarray(NEG_INF, jnp.float32)
+    zero_f32 = jnp.asarray(0.0, jnp.float32)
+    masked_logits = jnp.where(valid_mask_expanded, logits, neg_inf)
+
+    if sink_logits_expanded is None:
+        probs = jax.nn.softmax(masked_logits, axis=-1)
+        has_valid = jnp.any(valid_mask_expanded, axis=-1, keepdims=True)
+        return jnp.where(has_valid, probs, zero_f32)
+
+    # ReSink: probs_j = exp(l_j) / (exp(s_h) + sum_k exp(l_k)), stable even when all keys are masked.
+    max_key = jnp.max(masked_logits, axis=-1, keepdims=True)
+    m = jnp.maximum(max_key, sink_logits_expanded)
+    exp_logits = jnp.where(valid_mask_expanded, jnp.exp(masked_logits - m), zero_f32)
+    exp_sink = jnp.exp(sink_logits_expanded - m)
+    denom = jnp.sum(exp_logits, axis=-1, keepdims=True) + exp_sink
+    return exp_logits / denom
+
+
 def chunked_causal_attention(
     query: Array,
     key: Array,
@@ -331,19 +355,25 @@ def chunked_causal_attention(
     use_remat: bool = False,
     attention_impl: str = "auto",
     assume_right_padded: bool = False,
+    sink_logits: Array | None = None,
 ) -> Array:
-    """Causal (or strictly causal) attention with device-aware dispatch and fixed-shape `lax.scan`.
+    """Causal (or strictly causal) attention with GQA, optional ReSink, and fixed-shape `lax.scan`.
+
+    Supports both MHA (`H_q == H_kv`) and Grouped-Query Attention (`H_q % H_kv == 0`) without
+    materializing full-sequence repeated K/V tensors. Optional `sink_logits` (`[H_q]`) enables
+    ReSink attention-sink stabilization by adding a learnable per-head zero-value sink logit
+    to the softmax denominator.
 
     On SM80+ NVIDIA GPUs (A100/L4/H100/etc.), `"auto"` (or explicit `"cudnn"`) dispatches
     standard causal / sliding-window attention to fused `jax.nn.dot_product_attention(..., implementation="cudnn")`
     when all safety preconditions are met, falling back cleanly to the pure-JAX `lax.scan`
     implementation otherwise (including Tesla T4 SM75, TPU, CPU, strict causal, uneven QK/V dims,
-    or segment-masked inputs).
+    ReSink, or segment-masked inputs).
 
     Args:
-        query: `[B, T, H, D_qk]`
-        key: `[B, T, H, D_qk]`
-        value: `[B, T, H, D_v]`
+        query: `[B, T, H_q, D_qk]`
+        key: `[B, T, H_kv, D_qk]` (`H_q % H_kv == 0`)
+        value: `[B, T, H_kv, D_v]`
         window_size: Optional sliding attention window length (`src > tgt - win`).
         strict_causal: If True, attend only to `s < t` (row `t = 0` outputs zeros,
             matching LoomFormer Eq. 8). Otherwise attend to `s <= t`.
@@ -357,11 +387,20 @@ def chunked_causal_attention(
         assume_right_padded: If True, `valid_mask` is guaranteed to be contiguous right-padding,
             allowing causal `dot_product_attention` without key masking (valid queries only see
             `s <= t`; padded query outputs are zeroed after attention).
+        sink_logits: Optional ReSink per-head learnable sink logits `[H_q]`.
     """
-    b, seq_len, h, d_qk = query.shape
+    b, seq_len, h_q, d_qk = query.shape
+    h_kv = key.shape[2]
     d_v = value.shape[-1]
+    if value.shape[2] != h_kv:
+        raise ValueError(f"key heads ({h_kv}) must equal value heads ({value.shape[2]})")
+    if h_q % h_kv != 0:
+        raise ValueError(f"query heads ({h_q}) must be divisible by kv heads ({h_kv})")
+    group_size = h_q // h_kv
+    if sink_logits is not None and sink_logits.shape != (h_q,):
+        raise ValueError(f"sink_logits must have shape ({h_q},), got {sink_logits.shape}")
     if seq_len == 0:
-        return jnp.zeros((b, 0, h, d_v), dtype=value.dtype)
+        return jnp.zeros((b, 0, h_q, d_v), dtype=value.dtype)
 
     impl = attention_impl.strip().lower()
     if impl not in ("auto", "scan", "cudnn", "xla"):
@@ -375,6 +414,7 @@ def chunked_causal_attention(
 
     can_use_dpa_common = (
         not strict_causal
+        and sink_logits is None
         and d_qk == d_v
         and segment_ids is None
         and (valid_mask is None or assume_right_padded)
@@ -418,7 +458,7 @@ def chunked_causal_attention(
         q_padded = jnp.pad(q_scaled, ((0, 0), (0, pad_right), (0, 0), (0, 0)))
     else:
         q_padded = q_scaled
-    q_chunks = jnp.swapaxes(q_padded.reshape(b, num_chunks, cs, h, d_qk), 0, 1)
+    q_chunks = jnp.swapaxes(q_padded.reshape(b, num_chunks, cs, h_q, d_qk), 0, 1)
 
     if segment_ids is not None:
         sq_padded = (
@@ -429,8 +469,38 @@ def chunked_causal_attention(
         sq_chunks = None
 
     chunk_indices = jnp.arange(num_chunks, dtype=jnp.int32)
-    neg_inf = jnp.asarray(NEG_INF, jnp.float32)
-    zero_f32 = jnp.asarray(0.0, jnp.float32)
+    is_gqa = group_size > 1
+    if sink_logits is not None:
+        sink_f32 = sink_logits.astype(jnp.float32)
+        sink_exp: Array | None = (
+            sink_f32.reshape(1, h_kv, group_size, 1, 1)
+            if is_gqa
+            else sink_f32.reshape(1, h_q, 1, 1)
+        )
+    else:
+        sink_exp = None
+
+    def _attend_chunk(q_c: Array, k_c: Array, v_c: Array, valid: Array) -> Array:
+        if is_gqa:
+            q_g = q_c.reshape(b, cs, h_kv, group_size, d_qk)
+            logits = jnp.einsum("bqkgd,bskd->bkgqs", q_g, k_c, preferred_element_type=jnp.float32)
+            probs = _softmax_with_optional_resink(logits, valid[:, None, None, :, :], sink_exp)
+            out_g = jnp.einsum(
+                "bkgqs,bskd->bqkgd",
+                probs.astype(value.dtype),
+                v_c,
+                preferred_element_type=jnp.float32,
+            )
+            return out_g.reshape(b, cs, h_q, d_v).astype(value.dtype)
+
+        logits = jnp.einsum("bqhd,bshd->bhqs", q_c, k_c, preferred_element_type=jnp.float32)
+        probs = _softmax_with_optional_resink(logits, valid[:, None, :, :], sink_exp)
+        return jnp.einsum(
+            "bhqs,bshd->bqhd",
+            probs.astype(value.dtype),
+            v_c,
+            preferred_element_type=jnp.float32,
+        ).astype(value.dtype)
 
     if window_size is not None and window_size < seq_len:
         win = max(0, int(window_size))
@@ -487,17 +557,7 @@ def chunked_causal_attention(
             if sq_c is not None and sk_c is not None:
                 valid = valid & (sq_c[:, :, None] == sk_c[:, None, :])
 
-            logits = jnp.einsum("bqhd,bshd->bhqs", q_c, k_c, preferred_element_type=jnp.float32)
-            logits = jnp.where(valid[:, None, :, :], logits, neg_inf)
-            probs = jax.nn.softmax(logits, axis=-1)
-            has_valid = jnp.any(valid[:, None, :, :], axis=-1, keepdims=True)
-            probs = jnp.where(has_valid, probs, zero_f32)
-            out_c = jnp.einsum(
-                "bhqs,bshd->bqhd",
-                probs.astype(value.dtype),
-                v_c,
-                preferred_element_type=jnp.float32,
-            ).astype(value.dtype)
+            out_c = _attend_chunk(q_c, k_c, v_c, valid)
             return carry, out_c
 
         body_fn = jax.checkpoint(_window_scan_body) if use_remat else _window_scan_body
@@ -522,23 +582,13 @@ def chunked_causal_attention(
             if sq_c is not None and segment_ids is not None:
                 valid = valid & (sq_c[:, :, None] == segment_ids[:, None, :])
 
-            logits = jnp.einsum("bqhd,bshd->bhqs", q_c, key, preferred_element_type=jnp.float32)
-            logits = jnp.where(valid[:, None, :, :], logits, neg_inf)
-            probs = jax.nn.softmax(logits, axis=-1)
-            has_valid = jnp.any(valid[:, None, :, :], axis=-1, keepdims=True)
-            probs = jnp.where(has_valid, probs, zero_f32)
-            out_c = jnp.einsum(
-                "bhqs,bshd->bqhd",
-                probs.astype(value.dtype),
-                value,
-                preferred_element_type=jnp.float32,
-            ).astype(value.dtype)
+            out_c = _attend_chunk(q_c, key, value, valid)
             return carry, out_c
 
         body_fn = jax.checkpoint(_full_scan_body) if use_remat else _full_scan_body
         _, out_chunks = lax.scan(body_fn, None, (q_chunks, chunk_indices, sq_chunks))
 
-    out = jnp.swapaxes(out_chunks, 0, 1).reshape(b, t_pad, h, d_v)
+    out = jnp.swapaxes(out_chunks, 0, 1).reshape(b, t_pad, h_q, d_v)
     if pad_right > 0:
         out = out[:, :seq_len]
     return out

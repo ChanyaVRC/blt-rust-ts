@@ -345,6 +345,7 @@ class LoomMHA(nnx.Module):
     ):
         lc = cfg.loom
         n = cfg.num_heads
+        n_kv = cfg.effective_n_kv_heads
         d = cfg.head_dim
         r_dim = lc.rope_dim
         if r_dim % 2 != 0:
@@ -353,6 +354,7 @@ class LoomMHA(nnx.Module):
         self.cfg = cfg
         self.lc = lc
         self.num_heads = n
+        self.n_kv_heads = n_kv
         self.head_dim = d
         self.rope_dim = r_dim
         self.write_M = write_M
@@ -380,15 +382,32 @@ class LoomMHA(nnx.Module):
             cfg.d_model, n, lc, is_value_arm=False, dtype=dtype, param_dtype=param_dtype, rngs=rngs
         )
         self.read_k = MRead(
-            cfg.d_model, n, lc, is_value_arm=False, dtype=dtype, param_dtype=param_dtype, rngs=rngs
+            cfg.d_model,
+            n_kv,
+            lc,
+            is_value_arm=False,
+            dtype=dtype,
+            param_dtype=param_dtype,
+            rngs=rngs,
         )
         self.read_o = MRead(
             cfg.d_model, n, lc, is_value_arm=False, dtype=dtype, param_dtype=param_dtype, rngs=rngs
         )
-        clone_src = self.read_o.W_r2.kernel[...] if lc.clone_vo_init else None
+        if lc.clone_vo_init:
+            if n_kv == n:
+                clone_src: Array | None = self.read_o.W_r2.kernel[...]
+            else:
+                group_size = n // n_kv
+                clone_src = (
+                    self.read_o.W_r2.kernel[...]
+                    .reshape(lc.d_r, n_kv, group_size, lc.d_k)[:, :, 0, :]
+                    .reshape(lc.d_r, n_kv * lc.d_k)
+                )
+        else:
+            clone_src = None
         self.read_v = MRead(
             cfg.d_model,
-            n,
+            n_kv,
             lc,
             is_value_arm=True,
             clone_kernel_from=clone_src,
@@ -398,6 +417,9 @@ class LoomMHA(nnx.Module):
         )
         self.c_qk = nnx.Param(jnp.ones((1,), dtype=param_dtype))
         self.c_vo = nnx.Param(jnp.ones((1,), dtype=param_dtype))
+        self.resink_logits = (
+            nnx.Param(jnp.zeros((n,), dtype=param_dtype)) if cfg.use_resink else None
+        )
 
         self.W_q = nnx.Linear(
             cfg.d_model,
@@ -410,7 +432,7 @@ class LoomMHA(nnx.Module):
         )
         self.W_k = nnx.Linear(
             cfg.d_model,
-            n * r_dim,
+            n_kv * r_dim,
             use_bias=False,
             dtype=dtype,
             param_dtype=param_dtype,
@@ -486,7 +508,7 @@ class LoomMHA(nnx.Module):
             rope_scale=self.cfg.rope_scale,
         )
         kr = apply_rotary_embedding(
-            self.W_k(x).reshape(b, t, self.num_heads, self.rope_dim),
+            self.W_k(x).reshape(b, t, self.n_kv_heads, self.rope_dim),
             positions,
             base=self.cfg.rope_base,
             mode=self.cfg.rope_mode,
@@ -496,6 +518,7 @@ class LoomMHA(nnx.Module):
         k = jnp.concatenate([k_tilde, kr], axis=-1)
 
         # 3. Strictly causal horizontal attention (s < t) + local bypass o_m
+        sink_logits = self.resink_logits[...] if self.resink_logits is not None else None
         horiz = chunked_causal_attention(
             q,
             k,
@@ -506,6 +529,7 @@ class LoomMHA(nnx.Module):
             scale=self.attn_scale,
             use_remat=self.cfg.effective_use_remat,
             attention_impl=self.cfg.attention_impl,
+            sink_logits=sink_logits,
         )
         o = (o_m.astype(jnp.float32) + horiz.astype(jnp.float32)).astype(self.dtype)  # [B, T, n, d]
         dx = self.W_o(o.reshape(b, t, d_model))
@@ -728,20 +752,25 @@ class StandardTransformerLayer(nnx.Module):
     ):
         self.cfg = cfg
         self.num_heads = cfg.num_heads
+        self.n_kv_heads = cfg.effective_n_kv_heads
         self.head_dim = cfg.head_dim
+        kv_dim = self.n_kv_heads * self.head_dim
 
         self.ln_1 = RMSNorm(cfg.d_model, eps=cfg.norm_eps, dtype=dtype, param_dtype=param_dtype)
         self.q_proj = nnx.Linear(
             cfg.d_model, cfg.d_model, use_bias=False, dtype=dtype, param_dtype=param_dtype, rngs=rngs
         )
         self.k_proj = nnx.Linear(
-            cfg.d_model, cfg.d_model, use_bias=False, dtype=dtype, param_dtype=param_dtype, rngs=rngs
+            cfg.d_model, kv_dim, use_bias=False, dtype=dtype, param_dtype=param_dtype, rngs=rngs
         )
         self.v_proj = nnx.Linear(
-            cfg.d_model, cfg.d_model, use_bias=False, dtype=dtype, param_dtype=param_dtype, rngs=rngs
+            cfg.d_model, kv_dim, use_bias=False, dtype=dtype, param_dtype=param_dtype, rngs=rngs
         )
         self.o_proj = nnx.Linear(
             cfg.d_model, cfg.d_model, use_bias=False, dtype=dtype, param_dtype=param_dtype, rngs=rngs
+        )
+        self.resink_logits = (
+            nnx.Param(jnp.zeros((self.num_heads,), dtype=param_dtype)) if cfg.use_resink else None
         )
         self.ln_2 = RMSNorm(cfg.d_model, eps=cfg.norm_eps, dtype=dtype, param_dtype=param_dtype)
         self.mlp = SwiGLU(
@@ -759,14 +788,15 @@ class StandardTransformerLayer(nnx.Module):
         b, t, d = x.shape
         h = self.ln_1(x)
         q = self.q_proj(h).reshape(b, t, self.num_heads, self.head_dim)
-        k = self.k_proj(h).reshape(b, t, self.num_heads, self.head_dim)
-        v = self.v_proj(h).reshape(b, t, self.num_heads, self.head_dim)
+        k = self.k_proj(h).reshape(b, t, self.n_kv_heads, self.head_dim)
+        v = self.v_proj(h).reshape(b, t, self.n_kv_heads, self.head_dim)
         q = apply_rotary_embedding(
             q, positions, base=self.cfg.rope_base, mode=self.cfg.rope_mode, rope_scale=self.cfg.rope_scale
         )
         k = apply_rotary_embedding(
             k, positions, base=self.cfg.rope_base, mode=self.cfg.rope_mode, rope_scale=self.cfg.rope_scale
         )
+        sink_logits = self.resink_logits[...] if self.resink_logits is not None else None
         attn = chunked_causal_attention(
             q,
             k,
@@ -777,6 +807,7 @@ class StandardTransformerLayer(nnx.Module):
             use_remat=self.cfg.effective_use_remat,
             attention_impl=self.cfg.attention_impl,
             assume_right_padded=True,
+            sink_logits=sink_logits,
         )
         x = x + self.o_proj(attn.reshape(b, t, d))
         x = x + self.mlp(self.ln_2(x))
