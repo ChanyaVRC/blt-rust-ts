@@ -25,6 +25,7 @@ use serde::Serialize;
 
 use crate::api_guard::ApiGuardMode;
 use crate::config::{render_doctor_human, run_doctor};
+use crate::hunk::SpanSnapMode;
 use crate::repair::{
     ModelPreset, RepairOptions, render_batch_human, render_single_human, run_eval_jsonl,
     run_repair_targets,
@@ -153,6 +154,12 @@ enum Commands {
         /// Public API signature guard (`prefer` [default], `strict`, or `off`).
         #[arg(long, value_enum, default_value_t = ApiGuardArg::Prefer)]
         api_guard: ApiGuardArg,
+        /// Safe unique intra-line span snap mode (`edge` [default], `auto`, or `off`).
+        #[arg(long, value_enum, conflicts_with = "no_span_snap")]
+        span_snap: Option<SpanSnapArg>,
+        /// Disable safe unique intra-line span snapping (equivalent to `--span-snap off`).
+        #[arg(long, conflicts_with = "span_snap")]
+        no_span_snap: bool,
         /// Number of `<|diag|>` feedback repair turns (`1` = single-turn; `2`+ = iterative compiler-feedback repair).
         #[arg(long, default_value_t = 1)]
         turns: usize,
@@ -318,6 +325,36 @@ impl From<ApiGuardArg> for ApiGuardMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum SpanSnapArg {
+    #[value(name = "off")]
+    Off,
+    #[value(name = "edge")]
+    Edge,
+    #[value(name = "auto")]
+    Auto,
+}
+
+impl From<SpanSnapArg> for SpanSnapMode {
+    fn from(value: SpanSnapArg) -> Self {
+        match value {
+            SpanSnapArg::Off => Self::Off,
+            SpanSnapArg::Edge => Self::Edge,
+            SpanSnapArg::Auto => Self::Auto,
+        }
+    }
+}
+
+/// Default safe unique intra-line span snap mode when neither `--span-snap` nor `--no-span-snap` is passed.
+pub const DEFAULT_SPAN_SNAP_MODE: SpanSnapMode = SpanSnapMode::Edge;
+
+fn resolve_span_snap_mode(no_span_snap: bool, span_snap: Option<SpanSnapArg>) -> SpanSnapMode {
+    if no_span_snap {
+        return SpanSnapMode::Off;
+    }
+    span_snap.map_or(DEFAULT_SPAN_SNAP_MODE, SpanSnapMode::from)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum NoopBanArg {
     #[value(name = "off")]
     Off,
@@ -457,6 +494,8 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             adaptive_k: _,
             no_adaptive_k,
             api_guard,
+            span_snap,
+            no_span_snap,
             turns,
             ban_noop,
             no_ban_noop,
@@ -485,6 +524,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 k,
                 adaptive_k: !no_adaptive_k,
                 api_guard: api_guard.into(),
+                span_snap: resolve_span_snap_mode(no_span_snap, span_snap),
                 turns,
                 noop_ban: resolve_noop_ban_mode(ban_noop, no_ban_noop, noop_ban_strategy),
                 temperature,
@@ -510,13 +550,16 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     println!("{text}");
                 } else {
                     println!(
-                        "[blt-cli eval-jsonl] tasks={} k={} (adaptive={}) api_guard={} turns={} | load={:.3}s | prefill={:.3}s | gen={:.3}s ({}B, {:.2} B/s) | \
+                        "[blt-cli eval-jsonl] tasks={} k={} (adaptive={}) api_guard={} span_snap={} (sel={}, cands={}) turns={} | load={:.3}s | prefill={:.3}s | gen={:.3}s ({}B, {:.2} B/s) | \
                          verify={:.3}s | total={:.3}s | {:.1} tasks/min | apply={}/{} ({:.1}%) | \
                          pass={}/{} ({:.1}%: Rust {}/{}, TS {}/{}; T1={}, T2_trig={}, T2_rec=+{}) | api_brk={} stub={} | cheat={}/{}",
                         report.num_tasks,
                         report.k,
                         report.adaptive_k,
                         report.api_guard,
+                        report.span_snap,
+                        report.span_snap_selected_count,
+                        report.span_snap_candidates_total,
                         report.turns,
                         report.load_weights_s,
                         report.prefill_s,
@@ -596,6 +639,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 quant.into(),
                 1,
                 DEFAULT_NOOP_BAN_MODE,
+                DEFAULT_SPAN_SNAP_MODE,
                 weights,
                 entropy_weights,
                 cache_dir.as_deref(),
@@ -1128,6 +1172,77 @@ mod tests {
         assert!(
             Cli::try_parse_from(["blt-cli", "repair", "a.rs", "--ban-noop", "--no-ban-noop"])
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn cli_parses_span_snap_flags() {
+        let def = Cli::try_parse_from(["blt-cli", "repair", "a.rs"]).unwrap();
+        assert!(matches!(
+            def.command,
+            Commands::Repair {
+                span_snap: None,
+                no_span_snap: false,
+                ..
+            }
+        ));
+        assert_eq!(resolve_span_snap_mode(false, None), DEFAULT_SPAN_SNAP_MODE);
+
+        let edge =
+            Cli::try_parse_from(["blt-cli", "repair", "a.rs", "--span-snap", "edge"]).unwrap();
+        assert!(matches!(
+            edge.command,
+            Commands::Repair {
+                span_snap: Some(SpanSnapArg::Edge),
+                no_span_snap: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            resolve_span_snap_mode(false, Some(SpanSnapArg::Edge)),
+            SpanSnapMode::Edge
+        );
+
+        let auto =
+            Cli::try_parse_from(["blt-cli", "repair", "a.rs", "--span-snap", "auto"]).unwrap();
+        assert!(matches!(
+            auto.command,
+            Commands::Repair {
+                span_snap: Some(SpanSnapArg::Auto),
+                ..
+            }
+        ));
+        assert_eq!(
+            resolve_span_snap_mode(false, Some(SpanSnapArg::Auto)),
+            SpanSnapMode::Auto
+        );
+
+        let off = Cli::try_parse_from(["blt-cli", "repair", "a.rs", "--no-span-snap"]).unwrap();
+        assert!(matches!(
+            off.command,
+            Commands::Repair {
+                span_snap: None,
+                no_span_snap: true,
+                ..
+            }
+        ));
+        assert_eq!(resolve_span_snap_mode(true, None), SpanSnapMode::Off);
+        assert_eq!(
+            resolve_span_snap_mode(false, Some(SpanSnapArg::Off)),
+            SpanSnapMode::Off
+        );
+
+        // --span-snap and --no-span-snap are mutually exclusive
+        assert!(
+            Cli::try_parse_from([
+                "blt-cli",
+                "repair",
+                "a.rs",
+                "--span-snap",
+                "edge",
+                "--no-span-snap"
+            ])
+            .is_err()
         );
     }
 

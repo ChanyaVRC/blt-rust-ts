@@ -17,6 +17,7 @@ from typing import Sequence
 
 from blt_rust_ts.eval.verifier import CommandRunner, default_command_runner
 from blt_rust_ts.repair.api_guard import DEFAULT_API_GUARD_MODE, VALID_API_GUARD_MODES
+from blt_rust_ts.repair.hunk import DEFAULT_SPAN_SNAP_MODE, VALID_SPAN_SNAP_MODES, SpanSnapMode
 from blt_rust_ts.repair.local_engine import (
     DEFAULT_CONFIG_REL_PATH,
     DEFAULT_ENTROPY_CONFIG_REL_PATH,
@@ -103,6 +104,18 @@ def build_parser() -> argparse.ArgumentParser:
         choices=VALID_API_GUARD_MODES,
         default=DEFAULT_API_GUARD_MODE,
         help="Public API signature guard: prefer (default), strict, or off.",
+    )
+    snap_group = parser.add_mutually_exclusive_group()
+    snap_group.add_argument(
+        "--span-snap",
+        choices=VALID_SPAN_SNAP_MODES,
+        default=None,
+        help=f"Safe unique intra-line span snap mode: edge, auto, or off (default: {DEFAULT_SPAN_SNAP_MODE}).",
+    )
+    snap_group.add_argument(
+        "--no-span-snap",
+        action="store_true",
+        help="Disable safe unique intra-line span snapping (equivalent to --span-snap off).",
     )
     parser.add_argument(
         "--turns",
@@ -414,6 +427,11 @@ def main(
         )
 
     is_batch = len(args.files) > 1 or Path(args.files[0]).is_dir()
+    span_snap_mode: SpanSnapMode = (
+        "off"
+        if bool(args.no_span_snap)
+        else (args.span_snap if args.span_snap is not None else DEFAULT_SPAN_SNAP_MODE)
+    )
 
     try:
         if is_batch:
@@ -424,6 +442,7 @@ def main(
                 k=args.k,
                 adaptive_k=not bool(args.no_adaptive_k),
                 api_guard=args.api_guard,
+                span_snap=span_snap_mode,
                 turns=args.turns,
                 sample_temperature=args.temperature,
                 seed=args.seed,
@@ -444,6 +463,9 @@ def main(
             model_factory=_build_model if generator_fn is None else None,
             generator_fn=generator_fn,
             k=args.k,
+            adaptive_k=not bool(args.no_adaptive_k),
+            api_guard=args.api_guard,
+            span_snap=span_snap_mode,
             turns=args.turns,
             sample_temperature=args.temperature,
             seed=args.seed,

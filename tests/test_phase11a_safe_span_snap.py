@@ -225,3 +225,73 @@ def test_verifier_propagates_span_snap_mode_and_resolution_count() -> None:
     assert len(batch) == 1
     assert batch[0].passed
     assert batch[0].span_snap_resolutions == 1
+
+
+def test_python_cli_span_snap_flags_and_find_first_positive_rescue(tmp_path: Path, capsys) -> None:
+    import json
+
+    from blt_rust_ts.cli_repair import build_parser, main
+    from blt_rust_ts.repair.local_engine import GeneratedCandidate
+
+    parser = build_parser()
+    a_def = parser.parse_args(["demo.rs"])
+    assert a_def.span_snap is None
+    assert a_def.no_span_snap is False
+
+    a_auto = parser.parse_args(["demo.rs", "--span-snap", "auto"])
+    assert a_auto.span_snap == "auto"
+
+    a_off = parser.parse_args(["demo.rs", "--no-span-snap"])
+    assert a_off.no_span_snap is True
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(["demo.rs", "--span-snap", "edge", "--no-span-snap"])
+
+    src = tmp_path / "find_first_positive.rs"
+    src.write_text(
+        "pub fn first_positive(nums: &[i32]) -> i32 {\n"
+        "    nums.iter().copied().find(|&x| x > 0)\n"
+        "}\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    def _gen(prompt_bytes: bytes, k: int, temperature: float, seed: int):
+        return [
+            GeneratedCandidate(
+                index=0,
+                temperature=0.0,
+                seed=seed,
+                patch_text="@L02 s\n-(0)\n+(0).unwrap_or(0)\n",
+                stopped_on_eos=True,
+                num_generated_bytes=27,
+            )
+        ]
+
+    def _runner(cmd: list[str], cwd: Path, timeout: float) -> CommandResult:
+        txt = Path(cmd[-1]).read_text(encoding="utf-8")
+        ok = ".unwrap_or(0)" in txt
+        return CommandResult(
+            command=tuple(cmd),
+            returncode=0 if ok else 1,
+            stdout="",
+            stderr="" if ok else "find_first_positive.rs:2:5: error[E0308]: mismatched types\n",
+        )
+
+    rc_off = main([str(src), "--no-span-snap", "--json"], generator_fn=_gen, runner=_runner)
+    assert rc_off == 1
+    out_off = json.loads(capsys.readouterr().out)
+    assert out_off["status"] == "failed"
+
+    rc_edge = main(
+        [str(src), "--span-snap", "edge", "--api-guard", "strict", "--json"],
+        generator_fn=_gen,
+        runner=_runner,
+    )
+    assert rc_edge == 0
+    out_edge = json.loads(capsys.readouterr().out)
+    assert out_edge["status"] == "repaired_dry_run"
+    assert out_edge["selected"]["api_preserved"] is True
+    assert out_edge["selected"]["span_snap_resolutions"] == 1
+    assert ".unwrap_or(0)" in out_edge["selected"]["patched_code"]
+

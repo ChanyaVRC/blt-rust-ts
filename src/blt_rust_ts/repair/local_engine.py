@@ -45,7 +45,7 @@ from blt_rust_ts.repair.api_guard import (
     is_clean_pass,
     quality_tier,
 )
-from blt_rust_ts.repair.hunk import apply_hunk_patch
+from blt_rust_ts.repair.hunk import DEFAULT_SPAN_SNAP_MODE, SpanSnapMode, apply_hunk_patch
 from blt_rust_ts.repair.noop_ban import DEFAULT_NOOP_BAN_MODE, NoopBanMode
 from blt_rust_ts.repair.protocol import (
     build_turn2_guard_prompt,
@@ -182,6 +182,7 @@ class CandidateResult:
     mean_logprob: float = 0.0
     quality_tier: int = 0
     rerank_score: float = 0.0
+    span_snap_resolutions: int = 0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -580,6 +581,7 @@ def verify_file_candidate(
     base_code: str | None = None,
     turn: int = 1,
     api_guard: ApiGuardMode = DEFAULT_API_GUARD_MODE,
+    span_snap: SpanSnapMode = DEFAULT_SPAN_SNAP_MODE,
     mean_logprob: float = 0.0,
     check_cmd: str | None = None,
     runner: CommandRunner = default_command_runner,
@@ -593,6 +595,7 @@ def verify_file_candidate(
         candidate.patch_text,
         allow_unique_offset=True,
         max_line_offset=3,
+        span_snap=span_snap,
     )
     if not apply_res.ok:
         return CandidateResult(
@@ -619,6 +622,7 @@ def verify_file_candidate(
         )
 
     patched_code = apply_res.patched_code
+    span_snap_resolutions = apply_res.span_snap_resolutions
     cheat = detect_cheats(
         language,
         original_code,
@@ -660,6 +664,7 @@ def verify_file_candidate(
             mean_logprob=round(mean_logprob, 4),
             quality_tier=0,
             rerank_score=round(r_score, 4),
+            span_snap_resolutions=span_snap_resolutions,
         )
 
     compile_ok, diags, norm_diag, _ = check_source_code(
@@ -706,6 +711,7 @@ def verify_file_candidate(
             mean_logprob=round(mean_logprob, 4),
             quality_tier=0,
             rerank_score=round(r_score, 4),
+            span_snap_resolutions=span_snap_resolutions,
         )
 
     blocked_by_strict_api = compile_ok and api_guard == "strict" and (not api_rep.api_preserved)
@@ -741,6 +747,7 @@ def verify_file_candidate(
         mean_logprob=round(mean_logprob, 4),
         quality_tier=tier if passed else 0,
         rerank_score=round(r_score, 4),
+        span_snap_resolutions=span_snap_resolutions,
     )
 
 
@@ -1388,6 +1395,7 @@ def repair_file(
     k: int = 1,
     adaptive_k: bool = True,
     api_guard: ApiGuardMode = DEFAULT_API_GUARD_MODE,
+    span_snap: SpanSnapMode = DEFAULT_SPAN_SNAP_MODE,
     turns: int = 1,
     sample_temperature: float = 0.65,
     seed: int = 42,
@@ -1505,6 +1513,7 @@ def repair_file(
                         base_code=cur_base_code,
                         turn=turn,
                         api_guard=api_guard,
+                        span_snap=span_snap,
                         check_cmd=check_cmd,
                         runner=runner,
                         compile_timeout=compile_timeout,
@@ -1543,6 +1552,7 @@ def repair_file(
                     base_code=cur_base_code,
                     turn=turn,
                     api_guard=api_guard,
+                    span_snap=span_snap,
                     check_cmd=check_cmd,
                     runner=runner,
                     compile_timeout=compile_timeout,
@@ -1583,6 +1593,7 @@ def repair_file(
                             base_code=cur_base_code,
                             turn=turn,
                             api_guard=api_guard,
+                            span_snap=span_snap,
                             check_cmd=check_cmd,
                             runner=runner,
                             compile_timeout=compile_timeout,
@@ -1838,6 +1849,7 @@ def repair_files(
     k: int = 1,
     adaptive_k: bool = True,
     api_guard: ApiGuardMode = DEFAULT_API_GUARD_MODE,
+    span_snap: SpanSnapMode = DEFAULT_SPAN_SNAP_MODE,
     turns: int = 1,
     sample_temperature: float = 0.65,
     seed: int = 42,
@@ -1978,6 +1990,8 @@ def repair_files(
                         required_declarations=item["required_decls"],
                         base_code=cur_base_code,
                         turn=turn,
+                        api_guard=api_guard,
+                        span_snap=span_snap,
                         check_cmd=check_cmd,
                         runner=runner,
                         compile_timeout=compile_timeout,
@@ -2087,6 +2101,8 @@ def repair_files(
                         required_declarations=it["required_decls"],
                         base_code=it["cur_base_code"],
                         turn=turn,
+                        api_guard=api_guard,
+                        span_snap=span_snap,
                         check_cmd=check_cmd,
                         runner=runner,
                         compile_timeout=compile_timeout,
@@ -2203,6 +2219,8 @@ def repair_files(
                             required_declarations=item["required_decls"],
                             base_code=cur_base_code,
                             turn=turn,
+                            api_guard=api_guard,
+                            span_snap=span_snap,
                             check_cmd=check_cmd,
                             runner=runner,
                             compile_timeout=compile_timeout,

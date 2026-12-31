@@ -23,9 +23,9 @@ use crate::api_guard::{
     quality_tier,
 };
 use crate::hunk::{
-    DEFAULT_TURN2_MAX_PROMPT_BYTES, HunkApplyOptions, Turn2Case, apply_hunk_patch_with_options,
-    build_turn2_guard_prompt, build_turn2_repair_prompt_with_hint, extract_repair_completion,
-    format_repair_prompt, format_unified_diff,
+    DEFAULT_TURN2_MAX_PROMPT_BYTES, HunkApplyOptions, SpanSnapMode, Turn2Case,
+    apply_hunk_patch_with_options, build_turn2_guard_prompt, build_turn2_repair_prompt_with_hint,
+    extract_repair_completion, format_repair_prompt, format_unified_diff,
 };
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -102,6 +102,7 @@ pub struct RepairOptions {
     pub k: usize,
     pub adaptive_k: bool,
     pub api_guard: ApiGuardMode,
+    pub span_snap: SpanSnapMode,
     pub turns: usize,
     pub noop_ban: NoopBanMode,
     pub temperature: f32,
@@ -127,6 +128,7 @@ pub struct CandidateResult {
     pub num_generated_bytes: usize,
     pub patch_applied: bool,
     pub patch_error: String,
+    pub span_snap_resolutions: usize,
     pub compile_ok: bool,
     pub is_cheat: bool,
     pub cheat_reasons: Vec<String>,
@@ -696,7 +698,7 @@ pub fn check_source_code<R: CommandRunner>(
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-pub fn verify_candidate_with_guard<R: CommandRunner>(
+pub fn verify_candidate_with_guard_and_snap<R: CommandRunner>(
     language: &str,
     logical_path: &str,
     original_code: &str,
@@ -710,13 +712,17 @@ pub fn verify_candidate_with_guard<R: CommandRunner>(
     num_generated_bytes: usize,
     mean_logprob: f64,
     api_guard: ApiGuardMode,
+    span_snap: SpanSnapMode,
     required_decls: &[String],
     check_cmd: Option<&str>,
     runner: &R,
     timeout: Duration,
 ) -> Result<CandidateResult, String> {
-    let apply_res =
-        apply_hunk_patch_with_options(base_code, &patch_text, HunkApplyOptions::unique_offset(3));
+    let apply_res = apply_hunk_patch_with_options(
+        base_code,
+        &patch_text,
+        HunkApplyOptions::unique_offset(3).with_span_snap(span_snap),
+    );
     if !apply_res.ok {
         return Ok(CandidateResult {
             index,
@@ -728,6 +734,7 @@ pub fn verify_candidate_with_guard<R: CommandRunner>(
             num_generated_bytes,
             patch_applied: false,
             patch_error: apply_res.error.clone(),
+            span_snap_resolutions: 0,
             compile_ok: false,
             is_cheat: false,
             cheat_reasons: Vec::new(),
@@ -750,6 +757,7 @@ pub fn verify_candidate_with_guard<R: CommandRunner>(
     }
 
     let patched_code = apply_res.patched_code;
+    let span_snap_resolutions = apply_res.span_snap_resolutions;
     // Always run anti-cheat, API guard, quality checks, and minimal-diff against `original_code`
     // so multi-turn edits cannot progressively delete code or alter signatures undetected.
     let cheat = detect_cheats(language, original_code, &patched_code, required_decls);
@@ -775,6 +783,7 @@ pub fn verify_candidate_with_guard<R: CommandRunner>(
             num_generated_bytes,
             patch_applied: true,
             patch_error: String::new(),
+            span_snap_resolutions,
             compile_ok: false,
             is_cheat: true,
             cheat_reasons: cheat.reasons.clone(),
@@ -827,6 +836,7 @@ pub fn verify_candidate_with_guard<R: CommandRunner>(
             num_generated_bytes,
             patch_applied: true,
             patch_error: String::new(),
+            span_snap_resolutions,
             compile_ok: true,
             is_cheat: true,
             cheat_reasons: cheat.structural_issues.clone(),
@@ -865,6 +875,7 @@ pub fn verify_candidate_with_guard<R: CommandRunner>(
         num_generated_bytes,
         patch_applied: true,
         patch_error: String::new(),
+        span_snap_resolutions,
         compile_ok,
         is_cheat: false,
         cheat_reasons: if compile_ok {
@@ -888,6 +899,48 @@ pub fn verify_candidate_with_guard<R: CommandRunner>(
         normalized_diag: norm_diag,
         patched_code,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn verify_candidate_with_guard<R: CommandRunner>(
+    language: &str,
+    logical_path: &str,
+    original_code: &str,
+    base_code: &str,
+    turn: usize,
+    index: usize,
+    temperature: f32,
+    seed: u64,
+    patch_text: String,
+    stopped_on_eos: bool,
+    num_generated_bytes: usize,
+    mean_logprob: f64,
+    api_guard: ApiGuardMode,
+    required_decls: &[String],
+    check_cmd: Option<&str>,
+    runner: &R,
+    timeout: Duration,
+) -> Result<CandidateResult, String> {
+    verify_candidate_with_guard_and_snap(
+        language,
+        logical_path,
+        original_code,
+        base_code,
+        turn,
+        index,
+        temperature,
+        seed,
+        patch_text,
+        stopped_on_eos,
+        num_generated_bytes,
+        mean_logprob,
+        api_guard,
+        SpanSnapMode::Off,
+        required_decls,
+        check_cmd,
+        runner,
+        timeout,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1322,7 +1375,7 @@ pub fn run_repair_targets(
 
                 let global_idx = all_cand_results.len() + turn_results.len();
                 let t_v0 = Instant::now();
-                let verified = verify_candidate_with_guard(
+                let verified = verify_candidate_with_guard_and_snap(
                     item.language,
                     logical_path,
                     &item.original_code,
@@ -1336,6 +1389,7 @@ pub fn run_repair_targets(
                     gen_res.num_generated_bytes,
                     gen_res.mean_logprob,
                     opts.api_guard,
+                    opts.span_snap,
                     &item.required_decls,
                     opts.check_cmd.as_deref(),
                     &runner,
@@ -1544,6 +1598,8 @@ pub struct EvalTaskPrediction {
     pub generate_s: f64,
     pub noop_ban_triggered: bool,
     pub noop_rollbacks: usize,
+    pub span_snap_resolutions: usize,
+    pub span_snap_candidates: usize,
     pub patch_applied: bool,
     pub compile_ok: bool,
     pub is_cheat: bool,
@@ -1562,6 +1618,7 @@ pub struct EvalJsonlReport {
     pub quant: String,
     pub noop_ban: String,
     pub api_guard: String,
+    pub span_snap: String,
     pub k: usize,
     pub adaptive_k: bool,
     pub turns: usize,
@@ -1582,6 +1639,8 @@ pub struct EvalJsonlReport {
     pub cached_steps: usize,
     pub noop_ban_triggered_count: usize,
     pub noop_rollbacks_total: usize,
+    pub span_snap_selected_count: usize,
+    pub span_snap_candidates_total: usize,
     pub total_candidates_generated: usize,
     pub adaptive_early_exits: usize,
     pub api_break_count: usize,
@@ -1639,6 +1698,8 @@ pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJso
     let mut cached_steps = 0usize;
     let mut noop_ban_triggered_count = 0usize;
     let mut noop_rollbacks_total = 0usize;
+    let mut span_snap_selected_count = 0usize;
+    let mut span_snap_candidates_total = 0usize;
     let mut total_candidates_generated = 0usize;
     let mut adaptive_early_exits = 0usize;
     let mut api_break_count = 0usize;
@@ -1733,7 +1794,7 @@ pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJso
                 let patch_text = extract_repair_completion(&gen_res.generated_bytes);
                 let global_idx = all_cands.len() + turn_results.len();
                 let t_v0 = Instant::now();
-                let ver = verify_candidate_with_guard(
+                let ver = verify_candidate_with_guard_and_snap(
                     &task.language,
                     &task.file_path,
                     &task.buggy_code,
@@ -1747,6 +1808,7 @@ pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJso
                     gen_res.num_generated_bytes,
                     gen_res.mean_logprob,
                     opts.api_guard,
+                    opts.span_snap,
                     &decls,
                     opts.check_cmd.as_deref(),
                     &runner,
@@ -1833,10 +1895,18 @@ pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJso
         }
 
         total_candidates_generated += all_cands.len();
+        let task_span_snap_candidates = all_cands
+            .iter()
+            .filter(|c| c.span_snap_resolutions > 0)
+            .count();
+        span_snap_candidates_total += task_span_snap_candidates;
         let best_opt = select_best_candidate_with_guard(&all_cands, opts.api_guard);
         let ver = best_opt
             .or_else(|| all_cands.last().cloned())
             .expect("at least one candidate executed");
+        if ver.span_snap_resolutions > 0 {
+            span_snap_selected_count += 1;
+        }
         let (t1_applied, t1_compile_ok, t1_cheat, t1_passed, t1_err) =
             turn1_ver_saved.unwrap_or((false, false, false, false, String::new()));
         if !t1_passed && ver.passed && ver.turn > 1 {
@@ -1901,6 +1971,8 @@ pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJso
             generate_s: round4(task_gen_s),
             noop_ban_triggered: task_noop_triggered,
             noop_rollbacks: task_noop_rollbacks,
+            span_snap_resolutions: ver.span_snap_resolutions,
+            span_snap_candidates: task_span_snap_candidates,
             patch_applied: ver.patch_applied,
             compile_ok: ver.compile_ok,
             is_cheat: ver.is_cheat,
@@ -1932,6 +2004,7 @@ pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJso
         quant: opts.quant.as_str().to_string(),
         noop_ban: opts.noop_ban.as_str().to_string(),
         api_guard: opts.api_guard.as_str().to_string(),
+        span_snap: opts.span_snap.as_str().to_string(),
         k: opts.k,
         adaptive_k: opts.adaptive_k,
         turns: max_turns,
@@ -1952,6 +2025,8 @@ pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJso
         cached_steps,
         noop_ban_triggered_count,
         noop_rollbacks_total,
+        span_snap_selected_count,
+        span_snap_candidates_total,
         total_candidates_generated,
         adaptive_early_exits,
         api_break_count,
@@ -2172,6 +2247,7 @@ mod tests {
             k: 1,
             adaptive_k: true,
             api_guard: ApiGuardMode::Prefer,
+            span_snap: SpanSnapMode::Edge,
             turns: 2,
             noop_ban: NoopBanMode::Off,
             temperature: 0.65,
@@ -2497,5 +2573,63 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(next_fail.case, Turn2Case::CompileFail);
+    }
+
+    #[test]
+    fn span_snap_rescues_find_first_positive_preserving_public_api() {
+        let rs_orig = "pub fn first_positive(nums: &[i32]) -> i32 {\n    nums.iter().copied().find(|&x| x > 0)\n}\n";
+        let decls = extract_required_declarations("rust", rs_orig);
+        let patch = "@L02 s\n-(0)\n+(0).unwrap_or(0)\n".to_string();
+
+        let off_ver = verify_candidate_with_guard_and_snap(
+            "rust",
+            "find_first_positive.rs",
+            rs_orig,
+            rs_orig,
+            1,
+            0,
+            0.0,
+            42,
+            patch.clone(),
+            true,
+            27,
+            -0.1,
+            ApiGuardMode::Strict,
+            SpanSnapMode::Off,
+            &decls,
+            None,
+            &AlwaysOkTestRunner,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(!off_ver.patch_applied);
+        assert_eq!(off_ver.span_snap_resolutions, 0);
+
+        let edge_ver = verify_candidate_with_guard_and_snap(
+            "rust",
+            "find_first_positive.rs",
+            rs_orig,
+            rs_orig,
+            1,
+            0,
+            0.0,
+            42,
+            patch,
+            true,
+            27,
+            -0.1,
+            ApiGuardMode::Strict,
+            SpanSnapMode::Edge,
+            &decls,
+            None,
+            &AlwaysOkTestRunner,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(edge_ver.patch_applied);
+        assert!(edge_ver.passed);
+        assert!(edge_ver.api_preserved);
+        assert_eq!(edge_ver.span_snap_resolutions, 1);
+        assert!(edge_ver.patched_code.contains(".unwrap_or(0)"));
     }
 }

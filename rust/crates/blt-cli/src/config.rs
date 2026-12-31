@@ -9,6 +9,7 @@ use std::process::Command;
 use blt_infer::{NoopBanMode, QuantMode, default_bltq_path};
 use serde::Serialize;
 
+use crate::hunk::SpanSnapMode;
 use crate::repair::{ModelPreset, RepairOptions, find_rustc_program, find_tsc_program};
 
 /// Parsed user configuration loaded from `%APPDATA%\blt-cli\config.toml` (or `$XDG_CONFIG_HOME/blt-cli/config.toml`).
@@ -22,6 +23,7 @@ pub struct UserConfig {
     pub default_quant: Option<String>,
     pub default_turns: Option<usize>,
     pub default_noop_ban: Option<String>,
+    pub default_span_snap: Option<String>,
 }
 
 /// Resolution result paired with human-readable origin label (`cli`, `env:...`, `config`, `cwd`, `fallback`).
@@ -174,6 +176,7 @@ pub fn parse_user_config_toml(text: &str) -> UserConfig {
             .get("default_turns")
             .and_then(|s| s.parse::<usize>().ok()),
         default_noop_ban: kv.get("default_noop_ban").cloned(),
+        default_span_snap: kv.get("default_span_snap").cloned(),
     }
 }
 
@@ -349,6 +352,7 @@ pub struct DoctorReport {
     pub default_quant: String,
     pub default_turns: usize,
     pub default_noop_ban: String,
+    pub default_span_snap: String,
     pub cache_dir: ResolvedDir,
     pub cache_dir_exists: bool,
     pub data_dir: Option<ResolvedDir>,
@@ -436,12 +440,13 @@ fn probe_tool(name: &str, program: &str, version_arg: &str) -> ToolCheck {
 }
 
 /// Run comprehensive environment, weights, `.bltq` cache, and compiler health checks (`blt-cli doctor`).
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn run_doctor(
     preset: ModelPreset,
     quant: QuantMode,
     default_turns: usize,
     default_noop_ban: NoopBanMode,
+    default_span_snap: SpanSnapMode,
     explicit_weights: Option<PathBuf>,
     explicit_entropy: Option<String>,
     explicit_cache_dir: Option<&Path>,
@@ -461,6 +466,7 @@ pub fn run_doctor(
         k: 1,
         adaptive_k: true,
         api_guard: crate::api_guard::ApiGuardMode::Prefer,
+        span_snap: default_span_snap,
         turns: default_turns,
         noop_ban: default_noop_ban,
         temperature: 0.65,
@@ -569,6 +575,7 @@ pub fn run_doctor(
         default_quant: quant.as_str().to_string(),
         default_turns,
         default_noop_ban: default_noop_ban.as_str().to_string(),
+        default_span_snap: default_span_snap.as_str().to_string(),
         cache_dir,
         cache_dir_exists,
         data_dir,
@@ -595,8 +602,12 @@ pub fn render_doctor_human(r: &DoctorReport) -> String {
             if r.config_exists { "found" } else { "missing" }
         ),
         format!(
-            "  Defaults       : preset={} | quant={} | turns={} | noop_ban={}",
-            r.default_preset, r.default_quant, r.default_turns, r.default_noop_ban
+            "  Defaults       : preset={} | quant={} | turns={} | noop_ban={} | span_snap={}",
+            r.default_preset,
+            r.default_quant,
+            r.default_turns,
+            r.default_noop_ban,
+            r.default_span_snap
         ),
         format!(
             "  Cache Dir      : {} [source={}, {}]",
@@ -712,6 +723,7 @@ default_noop_ban = "rollback"
             QuantMode::Q8,
             1,
             NoopBanMode::MinMarginRollback,
+            SpanSnapMode::Edge,
             None,
             None,
             Some(missing.as_path()),
