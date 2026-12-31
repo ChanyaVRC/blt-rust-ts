@@ -21,6 +21,7 @@ param(
     [string]$DefaultQuant = "q8",
     [int]$DefaultTurns = 1,
     [string]$DefaultNoopBan = "rollback",
+    [string]$DefaultSpanSnap = "edge",
     [switch]$SkipBuild,
     [switch]$SkipDoctor
 )
@@ -127,6 +128,7 @@ default_preset = "$DefaultPreset"
 default_quant = "$DefaultQuant"
 default_turns = $DefaultTurns
 default_noop_ban = "$DefaultNoopBan"
+default_span_snap = "$DefaultSpanSnap"
 "@
 Set-Content -Path $configPath -Value $tomlContent -Encoding UTF8 -NoNewline
 Write-Host "[install_blt_cli] Synced user config: $configPath"
