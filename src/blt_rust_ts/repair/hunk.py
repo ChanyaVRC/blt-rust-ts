@@ -553,7 +553,7 @@ def _try_whitespace_normalized_snap(
     if not (1 <= diff <= 2):
         return None
     matched_slice = line[start:end]
-    if matched_slice == new_span or line.count(matched_slice) != 1:
+    if matched_slice == new_span:
         return None
     return matched_slice, new_span
 

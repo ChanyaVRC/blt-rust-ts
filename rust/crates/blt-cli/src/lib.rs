@@ -1244,6 +1244,12 @@ mod tests {
             ])
             .is_err()
         );
+
+        // Smoke-check run() error propagation on missing inspect target
+        let bad_inspect =
+            Cli::try_parse_from(["blt-cli", "inspect", "__nonexistent_blt_shard__.bltshard"])
+                .unwrap();
+        assert!(run(bad_inspect).is_err());
     }
 
     #[test]

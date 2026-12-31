@@ -1659,6 +1659,23 @@ pub struct EvalJsonlReport {
     pub predictions: Vec<EvalTaskPrediction>,
 }
 
+fn tally_task_span_snap_stats(
+    all_cands: &[CandidateResult],
+    selected: &CandidateResult,
+    span_snap_selected_count: &mut usize,
+    span_snap_candidates_total: &mut usize,
+) -> usize {
+    let task_span_snap_candidates = all_cands
+        .iter()
+        .filter(|c| c.span_snap_resolutions > 0)
+        .count();
+    *span_snap_candidates_total += task_span_snap_candidates;
+    if selected.span_snap_resolutions > 0 {
+        *span_snap_selected_count += 1;
+    }
+    task_span_snap_candidates
+}
+
 /// Evaluate a held-out `RepairTask` JSONL benchmark (e.g. Existing 64) purely in native Rust.
 #[allow(clippy::too_many_lines)]
 pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJsonlReport, String> {
@@ -1895,18 +1912,16 @@ pub fn run_eval_jsonl(jsonl_path: &Path, opts: &RepairOptions) -> Result<EvalJso
         }
 
         total_candidates_generated += all_cands.len();
-        let task_span_snap_candidates = all_cands
-            .iter()
-            .filter(|c| c.span_snap_resolutions > 0)
-            .count();
-        span_snap_candidates_total += task_span_snap_candidates;
         let best_opt = select_best_candidate_with_guard(&all_cands, opts.api_guard);
         let ver = best_opt
             .or_else(|| all_cands.last().cloned())
             .expect("at least one candidate executed");
-        if ver.span_snap_resolutions > 0 {
-            span_snap_selected_count += 1;
-        }
+        let task_span_snap_candidates = tally_task_span_snap_stats(
+            &all_cands,
+            &ver,
+            &mut span_snap_selected_count,
+            &mut span_snap_candidates_total,
+        );
         let (t1_applied, t1_compile_ok, t1_cheat, t1_passed, t1_err) =
             turn1_ver_saved.unwrap_or((false, false, false, false, String::new()));
         if !t1_passed && ver.passed && ver.turn > 1 {
@@ -2631,5 +2646,30 @@ mod tests {
         assert!(edge_ver.api_preserved);
         assert_eq!(edge_ver.span_snap_resolutions, 1);
         assert!(edge_ver.patched_code.contains(".unwrap_or(0)"));
+
+        // Verify eval-jsonl span_snap counter aggregation
+        let mut sel_cnt = 1usize;
+        let mut cands_tot = 2usize;
+        let mut two_snaps = edge_ver.clone();
+        two_snaps.span_snap_resolutions = 2;
+        let task_cnt = tally_task_span_snap_stats(
+            &[off_ver.clone(), edge_ver.clone(), two_snaps],
+            &edge_ver,
+            &mut sel_cnt,
+            &mut cands_tot,
+        );
+        assert_eq!(task_cnt, 2);
+        assert_eq!(sel_cnt, 2);
+        assert_eq!(cands_tot, 4);
+
+        let task_cnt_none = tally_task_span_snap_stats(
+            std::slice::from_ref(&off_ver),
+            &off_ver,
+            &mut sel_cnt,
+            &mut cands_tot,
+        );
+        assert_eq!(task_cnt_none, 0);
+        assert_eq!(sel_cnt, 2);
+        assert_eq!(cands_tot, 4);
     }
 }

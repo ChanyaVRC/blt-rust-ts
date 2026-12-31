@@ -931,7 +931,7 @@ fn try_whitespace_normalized_snap(
         return None;
     }
     let matched_slice = &line[start..end];
-    if matched_slice == new_span || line.matches(matched_slice).count() != 1 {
+    if matched_slice == new_span {
         return None;
     }
     Some((matched_slice.to_string(), new_span.to_string()))
@@ -1627,6 +1627,52 @@ mod tests {
     }
 
     #[test]
+    fn safe_span_snap_edge_mode_whitespace_and_empty_replacement_boundaries() {
+        let edge_opts = HunkApplyOptions::unique_offset(3).with_span_snap(SpanSnapMode::Edge);
+
+        // Extra trailing spaces (all-whitespace trailing edge trim preserving trailing space)
+        let trail_indent_trim = apply_hunk_patch_with_options(
+            "let x = 1; \n",
+            "@L01 s\n-let x = 1;   \n+let mut x = 1;   \n",
+            edge_opts,
+        );
+        assert!(trail_indent_trim.ok, "err={}", trail_indent_trim.error);
+        assert_eq!(trail_indent_trim.patched_code, "let mut x = 1; \n");
+
+        // Untrimmed edge may still legitimately start/end with whitespace (lead=0 / trail=0)
+        let untrimmed_lead_ws =
+            apply_hunk_patch_with_options("x foo\n", "@L01 s\n- foo;\n+bar;\n", edge_opts);
+        assert!(untrimmed_lead_ws.ok, "err={}", untrimmed_lead_ws.error);
+        assert_eq!(untrimmed_lead_ws.patched_code, "xbar\n");
+
+        let untrimmed_trail_ws =
+            apply_hunk_patch_with_options("foo x\n", "@L01 s\n-(foo \n+(bar\n", edge_opts);
+        assert!(untrimmed_trail_ws.ok, "err={}", untrimmed_trail_ws.error);
+        assert_eq!(untrimmed_trail_ws.patched_code, "barx\n");
+
+        // Boundary where new_span.len() == total_trim (trimmed_new becomes empty)
+        let exact_trim_del =
+            apply_hunk_patch_with_options("let ab = 1;\n", "@L01 s\n-(ab\n+(\n", edge_opts);
+        assert!(exact_trim_del.ok, "err={}", exact_trim_del.error);
+        assert_eq!(exact_trim_del.patched_code, "let  = 1;\n");
+
+        // Boundary where new_span is empty (< total_trim) must not panic or match
+        assert!(
+            !apply_hunk_patch_with_options("let abc = 1;\n", "@L01 s\n-(abc)\n+\n", edge_opts).ok
+        );
+
+        // Trailing non-whitespace trim leaving trailing space even if new_span ends with space -> MUST reject
+        assert!(
+            !apply_hunk_patch_with_options(
+                "let x = 1;  y\n",
+                "@L01 s\n-let x = 1;  )\n+let mut x = 1; )\n",
+                edge_opts,
+            )
+            .ok
+        );
+    }
+
+    #[test]
     fn safe_span_snap_edge_mode_rejects_ambiguous_short_whitespace_noncommon_and_3char() {
         let edge_opts = HunkApplyOptions::unique_offset(3).with_span_snap(SpanSnapMode::Edge);
 
@@ -1718,6 +1764,48 @@ mod tests {
         );
         assert!(res_ws2.ok, "err={}", res_ws2.error);
         assert_eq!(res_ws2.patched_code, "    let a = 2;\n");
+
+        // Minimal 3-run span (`m == 3`) on an exact 3-run line (`line_runs.len() == m`)
+        let res_m3 =
+            apply_hunk_patch_with_options("let x\n", "@L01 s\n-let  x\n+let mut x\n", auto_opts);
+        assert!(res_m3.ok, "err={}", res_m3.error);
+        assert_eq!(res_m3.patched_code, "let mut x\n");
+
+        // Combined length difference + tab/space substitution (`abs_diff=1 + subs=1 == 2` accepted; `2 + 1 == 3` rejected)
+        let res_tab_len = apply_hunk_patch_with_options(
+            "    let a = 1;\n",
+            "@L01 s\n-a\t = 1\n+a = 2\n",
+            auto_opts,
+        );
+        assert!(res_tab_len.ok, "err={}", res_tab_len.error);
+        assert_eq!(res_tab_len.patched_code, "    let a = 2;\n");
+        assert!(
+            !apply_hunk_patch_with_options(
+                "    let a = 1;\n",
+                "@L01 s\n-a\t  = 1\n+a = 2\n",
+                auto_opts,
+            )
+            .ok
+        );
+
+        // Leading or trailing whitespace in old_span is excluded from Mode B whitespace normalization
+        assert!(
+            try_safe_span_snap(
+                "  let x = 1;",
+                "  let  x",
+                "  let mut x",
+                SpanSnapMode::Auto
+            )
+            .is_none()
+        );
+        assert!(
+            try_safe_span_snap("let x = 1;", "let  x ", "let mut x ", SpanSnapMode::Auto).is_none()
+        );
+
+        // Direct noop check on try_safe_span_snap under Auto mode
+        assert!(
+            try_safe_span_snap("    if x > 0 {", "x  > 0", "x > 0", SpanSnapMode::Auto).is_none()
+        );
 
         // 3-space diff -> MUST reject
         assert!(

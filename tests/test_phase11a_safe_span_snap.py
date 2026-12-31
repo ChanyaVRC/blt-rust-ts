@@ -80,6 +80,32 @@ def test_safe_span_snap_edge_mode_accepts_1_and_2_char_common_edge_trims() -> No
     assert indent_trim.ok, f"err={indent_trim.error}"
     assert indent_trim.patched_code == " let mut x = 1;\n"
 
+    # Extra trailing spaces (all-whitespace trailing edge trim preserving trailing space)
+    trail_indent = apply_hunk_patch(
+        "let x = 1; \n",
+        "@L01 s\n-let x = 1;   \n+let mut x = 1;   \n",
+        span_snap="edge",
+    )
+    assert trail_indent.ok, f"err={trail_indent.error}"
+    assert trail_indent.patched_code == "let mut x = 1; \n"
+
+    # Untrimmed edge may still legitimately start/end with whitespace (lead=0 / trail=0)
+    assert apply_hunk_patch("x foo\n", "@L01 s\n- foo;\n+bar;\n", span_snap="edge").patched_code == "xbar\n"
+    assert apply_hunk_patch("foo x\n", "@L01 s\n-(foo \n+(bar\n", span_snap="edge").patched_code == "barx\n"
+
+    # Boundary where len(new_span) == total_trim (trimmed_new becomes empty)
+    assert apply_hunk_patch("let ab = 1;\n", "@L01 s\n-(ab\n+(\n", span_snap="edge").patched_code == "let  = 1;\n"
+
+    # Boundary where new_span is empty (< total_trim) must not panic or match
+    assert not apply_hunk_patch("let abc = 1;\n", "@L01 s\n-(abc)\n+\n", span_snap="edge").ok
+
+    # Trailing non-whitespace trim leaving trailing space -> MUST reject
+    assert not apply_hunk_patch(
+        "let x = 1;  y\n",
+        "@L01 s\n-let x = 1;  )\n+let mut x = 1; )\n",
+        span_snap="edge",
+    ).ok
+
     # UTF-8 multi-byte char boundary safety (1 char trim on Japanese bracket)
     utf8_res = apply_hunk_patch('let msg = "abc";\n', "@L01 s\n-「abc\n+「xyz\n", span_snap="edge")
     assert utf8_res.ok, f"err={utf8_res.error}"
@@ -143,10 +169,25 @@ def test_safe_span_snap_auto_mode_whitespace_normalization_and_strict_rejections
     assert res_ws2.ok, f"err={res_ws2.error}"
     assert res_ws2.patched_code == "    let a = 2;\n"
 
-    # Tab vs space single-char whitespace diff
+    # Tab vs space single-char whitespace diff and combined length + sub diff
     res_tab = apply_hunk_patch("    let a = 1;\n", "@L01 s\n-a\t= 1\n+a = 2\n", span_snap="auto")
     assert res_tab.ok, f"err={res_tab.error}"
     assert res_tab.patched_code == "    let a = 2;\n"
+
+    res_tab_len = apply_hunk_patch("    let a = 1;\n", "@L01 s\n-a\t = 1\n+a = 2\n", span_snap="auto")
+    assert res_tab_len.ok, f"err={res_tab_len.error}"
+    assert res_tab_len.patched_code == "    let a = 2;\n"
+    assert not apply_hunk_patch("    let a = 1;\n", "@L01 s\n-a\t  = 1\n+a = 2\n", span_snap="auto").ok
+
+    # Minimal 3-run span (`m == 3`) on an exact 3-run line
+    res_m3 = apply_hunk_patch("let x\n", "@L01 s\n-let  x\n+let mut x\n", span_snap="auto")
+    assert res_m3.ok, f"err={res_m3.error}"
+    assert res_m3.patched_code == "let mut x\n"
+
+    # Leading/trailing whitespace excluded from Mode B; direct noop rejected
+    assert try_safe_span_snap("  let x = 1;", "  let  x", "  let mut x", "auto") is None
+    assert try_safe_span_snap("let x = 1;", "let  x ", "let mut x ", "auto") is None
+    assert try_safe_span_snap("    if x > 0 {", "x  > 0", "x > 0", "auto") is None
 
     # 3-space diff -> MUST reject
     assert not apply_hunk_patch("    let a = 1;\n", "@L01 s\n-a    = 1\n+a = 2\n", span_snap="auto").ok
