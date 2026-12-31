@@ -37,6 +37,9 @@ import re
 from typing import Literal
 
 HunkOp = Literal["s", "r", "i", "d"]
+SpanSnapMode = Literal["off", "edge", "auto"]
+VALID_SPAN_SNAP_MODES: tuple[SpanSnapMode, ...] = ("off", "edge", "auto")
+DEFAULT_SPAN_SNAP_MODE: SpanSnapMode = "edge"
 
 _HEADER_RE = re.compile(r"^@L(\d+)(?:-L(\d+))?\s+([srid])$")
 _SPAN_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|\s+|[^\w\s]")
@@ -63,6 +66,7 @@ class HunkApplyResult:
     num_hunks: int = 0
     patch_bytes: int = 0
     unique_offset_resolutions: int = 0
+    span_snap_resolutions: int = 0
 
 
 def format_numbered_source(code: str) -> str:
@@ -421,12 +425,168 @@ def parse_hunk_patch(patch_text: str) -> tuple[list[HunkEdit], str]:
     return edits, ""
 
 
+def _is_hws(ch: str) -> bool:
+    return ch in (" ", "\t")
+
+
+def _split_ws_runs(text: str) -> list[tuple[bool, int, int]]:
+    if not text:
+        return []
+    runs: list[tuple[bool, int, int]] = []
+    run_start = 0
+    run_ws = _is_hws(text[0])
+    for idx in range(1, len(text)):
+        ch_ws = _is_hws(text[idx])
+        if ch_ws != run_ws:
+            runs.append((run_ws, run_start, idx))
+            run_start = idx
+            run_ws = ch_ws
+    runs.append((run_ws, run_start, len(text)))
+    return runs
+
+
+def _ws_run_diff(a: str, b: str) -> int:
+    common = min(len(a), len(b))
+    subs = sum(1 for i in range(common) if a[i] != b[i])
+    return abs(len(a) - len(b)) + subs
+
+
+def _try_common_edge_trim_snap(
+    line: str,
+    old_span: str,
+    new_span: str,
+) -> tuple[str, str] | None:
+    old_len = len(old_span)
+    new_len = len(new_span)
+
+    for total_trim in (1, 2):
+        if old_len < total_trim + 2 or new_len < total_trim:
+            continue
+        best: tuple[str, str, str] | None = None
+        for lead in range(total_trim, -1, -1):
+            trail = total_trim - lead
+            old_prefix = old_span[:lead]
+            new_prefix = new_span[:lead]
+            old_suffix = old_span[old_len - trail :] if trail > 0 else ""
+            new_suffix = new_span[new_len - trail :] if trail > 0 else ""
+            if old_prefix != new_prefix or old_suffix != new_suffix:
+                continue
+            trimmed_old = old_span[lead : old_len - trail]
+            if not trimmed_old.strip():
+                continue
+            trimmed_new = new_span[lead : new_len - trail]
+            if (
+                lead > 0
+                and _is_hws(trimmed_old[0])
+                and not (all(_is_hws(c) for c in old_prefix) and bool(trimmed_new) and _is_hws(trimmed_new[0]))
+            ):
+                continue
+            if (
+                trail > 0
+                and _is_hws(trimmed_old[-1])
+                and not (all(_is_hws(c) for c in old_suffix) and bool(trimmed_new) and _is_hws(trimmed_new[-1]))
+            ):
+                continue
+            if line.count(trimmed_old) != 1:
+                continue
+            result_line = line.replace(trimmed_old, trimmed_new, 1)
+            if best is not None:
+                if best[2] != result_line:
+                    return None
+            else:
+                best = (trimmed_old, trimmed_new, result_line)
+        if best is not None:
+            return best[0], best[1]
+    return None
+
+
+def _try_whitespace_normalized_snap(
+    line: str,
+    old_span: str,
+    new_span: str,
+) -> tuple[str, str] | None:
+    old_runs = _split_ws_runs(old_span)
+    m = len(old_runs)
+    if m < 3 or old_runs[0][0] or old_runs[m - 1][0]:
+        return None
+    line_runs = _split_ws_runs(line)
+    if len(line_runs) < m:
+        return None
+
+    o_first = old_span[old_runs[0][1] : old_runs[0][2]]
+    o_last = old_span[old_runs[m - 1][1] : old_runs[m - 1][2]]
+    sole_match: tuple[int, int, int] | None = None
+
+    for k in range(len(line_runs) - m + 1):
+        if line_runs[k][0]:
+            continue
+        l_first = line[line_runs[k][1] : line_runs[k][2]]
+        if not l_first.endswith(o_first):
+            continue
+        l_last = line[line_runs[k + m - 1][1] : line_runs[k + m - 1][2]]
+        if not l_last.startswith(o_last):
+            continue
+
+        total_ws_diff = 0
+        matched = True
+        for j in range(1, m - 1):
+            is_ws, os_idx, oe_idx = old_runs[j]
+            _, ls_idx, le_idx = line_runs[k + j]
+            o_seg = old_span[os_idx:oe_idx]
+            l_seg = line[ls_idx:le_idx]
+            if is_ws:
+                total_ws_diff += _ws_run_diff(o_seg, l_seg)
+            elif o_seg != l_seg:
+                matched = False
+                break
+        if not matched:
+            continue
+        if sole_match is not None:
+            return None
+        start = line_runs[k][2] - len(o_first)
+        end = line_runs[k + m - 1][1] + len(o_last)
+        sole_match = (start, end, total_ws_diff)
+
+    if sole_match is None:
+        return None
+    start, end, diff = sole_match
+    if not (1 <= diff <= 2):
+        return None
+    matched_slice = line[start:end]
+    if matched_slice == new_span or line.count(matched_slice) != 1:
+        return None
+    return matched_slice, new_span
+
+
+def try_safe_span_snap(
+    line: str,
+    old_span: str,
+    new_span: str,
+    mode: SpanSnapMode,
+) -> tuple[str, str] | None:
+    """Deterministically snap an unmatched `s` span `(old_span, new_span)` on `line`.
+
+    Exact specification parity with Rust `blt_cli::hunk::try_safe_span_snap`.
+    """
+    if mode not in VALID_SPAN_SNAP_MODES:
+        raise ValueError(f"Unsupported span_snap mode: {mode!r}; expected one of {VALID_SPAN_SNAP_MODES}")
+    if mode == "off" or not old_span or old_span == new_span:
+        return None
+    snapped = _try_common_edge_trim_snap(line, old_span, new_span)
+    if snapped is not None:
+        return snapped
+    if mode == "auto":
+        return _try_whitespace_normalized_snap(line, old_span, new_span)
+    return None
+
+
 def apply_hunk_patch(
     buggy_code: str,
     patch_text: str,
     *,
     allow_unique_offset: bool = False,
     max_line_offset: int = 3,
+    span_snap: SpanSnapMode = "off",
 ) -> HunkApplyResult:
     """Strictly validate and deterministically apply `patch_text` to `buggy_code`.
 
@@ -440,7 +600,12 @@ def apply_hunk_patch(
       3. `abs(resolved_line - start_line) <= max_line_offset`, and
       4. `resolved_line` does not collide with any range (`r`/`d`) or other span edit.
     Ambiguous or distant spans are 100% rejected.
+
+    When `span_snap` is `"edge"` or `"auto"`, a remaining `span_not_found` on the target line
+    may snap ONLY via `try_safe_span_snap` (strictly unique match on that line).
     """
+    if span_snap not in VALID_SPAN_SNAP_MODES:
+        raise ValueError(f"Unsupported span_snap mode: {span_snap!r}; expected one of {VALID_SPAN_SNAP_MODES}")
     patch_bytes = len(patch_text.encode("utf-8", errors="replace"))
     edits, parse_err = parse_hunk_patch(patch_text)
     if parse_err:
@@ -536,17 +701,19 @@ def apply_hunk_patch(
                 patch_bytes=patch_bytes,
             )
 
-    # Pre-resolve span edits (strict exact line match, or optional unique-only nearby offset).
+    # Pre-resolve span edits (strict exact line match, optional unique-only nearby offset,
+    # and optional safe unique intra-line span snap).
     original_span_lines = set(span_edits_by_line.keys())
-    resolved_span_by_line: dict[int, list[HunkEdit]] = {}
+    resolved_span_by_line: dict[int, list[tuple[str, str]]] = {}
     unique_offset_resolutions = 0
+    span_snap_resolutions = 0
 
     for orig_ln in sorted(span_edits_by_line.keys()):
         orig_line_text = orig_lines[orig_ln - 1]
         for ed in span_edits_by_line[orig_ln]:
             hits = orig_line_text.count(ed.old_span)
             if hits == 1:
-                resolved_span_by_line.setdefault(orig_ln, []).append(ed)
+                resolved_span_by_line.setdefault(orig_ln, []).append((ed.old_span, ed.new_lines[0]))
                 continue
             if hits > 1:
                 return HunkApplyResult(
@@ -577,16 +744,24 @@ def apply_hunk_patch(
                 ):
                     relocated_ln = sole_line
 
-            if relocated_ln is None:
-                return HunkApplyResult(
-                    ok=False,
-                    patched_code="",
-                    error=f"span_not_found(L{orig_ln})",
-                    num_hunks=len(edits),
-                    patch_bytes=patch_bytes,
-                )
-            resolved_span_by_line.setdefault(relocated_ln, []).append(ed)
-            unique_offset_resolutions += 1
+            if relocated_ln is not None:
+                resolved_span_by_line.setdefault(relocated_ln, []).append((ed.old_span, ed.new_lines[0]))
+                unique_offset_resolutions += 1
+                continue
+
+            snapped = try_safe_span_snap(orig_line_text, ed.old_span, ed.new_lines[0], span_snap)
+            if snapped is not None:
+                resolved_span_by_line.setdefault(orig_ln, []).append(snapped)
+                span_snap_resolutions += 1
+                continue
+
+            return HunkApplyResult(
+                ok=False,
+                patched_code="",
+                error=f"span_not_found(L{orig_ln})",
+                num_hunks=len(edits),
+                patch_bytes=patch_bytes,
+            )
 
     # Apply in ascending original 1-based line order.
     out_lines: list[str] = []
@@ -607,8 +782,8 @@ def apply_hunk_patch(
 
         line_text = orig_lines[cur_line_no - 1]
         if cur_line_no in resolved_span_by_line:
-            for ed in resolved_span_by_line[cur_line_no]:
-                hits = line_text.count(ed.old_span)
+            for old_span, new_span in resolved_span_by_line[cur_line_no]:
+                hits = line_text.count(old_span)
                 if hits == 0:
                     return HunkApplyResult(
                         ok=False,
@@ -625,7 +800,7 @@ def apply_hunk_patch(
                         num_hunks=len(edits),
                         patch_bytes=patch_bytes,
                     )
-                line_text = line_text.replace(ed.old_span, ed.new_lines[0], 1)
+                line_text = line_text.replace(old_span, new_span, 1)
 
         out_lines.append(line_text)
         if cur_line_no in inserts_after:
@@ -649,4 +824,5 @@ def apply_hunk_patch(
         num_hunks=len(edits),
         patch_bytes=patch_bytes,
         unique_offset_resolutions=unique_offset_resolutions,
+        span_snap_resolutions=span_snap_resolutions,
     )

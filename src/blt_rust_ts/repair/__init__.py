@@ -1,12 +1,16 @@
 """Phase 2 code-repair synthesis, anti-cheat verification, and RLVR reward utilities."""
 
 from blt_rust_ts.repair.hunk import (
+    DEFAULT_SPAN_SNAP_MODE,
+    VALID_SPAN_SNAP_MODES,
     HunkApplyResult,
     HunkEdit,
+    SpanSnapMode,
     apply_hunk_patch,
     extract_minimal_hunk_patch,
     format_numbered_source,
     parse_hunk_patch,
+    try_safe_span_snap,
 )
 from blt_rust_ts.repair.protocol import (
     RepairFormat,
@@ -29,12 +33,15 @@ from blt_rust_ts.repair.verifier import (
 )
 
 __all__ = [
+    "DEFAULT_SPAN_SNAP_MODE",
+    "VALID_SPAN_SNAP_MODES",
     "CheatReport",
     "HunkApplyResult",
     "HunkEdit",
     "RepairFormat",
     "RepairTask",
     "RepairVerification",
+    "SpanSnapMode",
     "apply_hunk_patch",
     "compute_minimal_diff_score",
     "detect_cheats",
@@ -47,6 +54,7 @@ __all__ = [
     "load_repair_tasks",
     "parse_hunk_patch",
     "save_repair_tasks",
+    "try_safe_span_snap",
     "verify_hunk_repair_candidate",
     "verify_repair_batch",
     "verify_repair_candidate",

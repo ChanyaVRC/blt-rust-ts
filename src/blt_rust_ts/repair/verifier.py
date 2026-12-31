@@ -35,7 +35,7 @@ from blt_rust_ts.repair.api_guard import (
     assess_quality,
     check_public_api_preserved,
 )
-from blt_rust_ts.repair.hunk import apply_hunk_patch
+from blt_rust_ts.repair.hunk import SpanSnapMode, apply_hunk_patch
 from blt_rust_ts.repair.protocol import RepairFormat, RepairTask
 
 DEFAULT_EXEC_TIMEOUT: float = 15.0
@@ -101,6 +101,7 @@ class RepairVerification:
     patch_error: str = ""
     patched_code: str = ""
     unique_offset_resolutions: int = 0
+    span_snap_resolutions: int = 0
     api_preserved: bool = True
     api_violations: tuple[str, ...] = ()
     has_unnatural_stub: bool = False
@@ -676,6 +677,7 @@ def verify_hunk_turn2_candidate(
     reward_profile: RewardProfile = "default",
     allow_unique_offset: bool = False,
     max_line_offset: int = 3,
+    span_snap: SpanSnapMode = "off",
     runner: CommandRunner = default_command_runner,
     compile_timeout: float = 15.0,
     exec_timeout: float = DEFAULT_EXEC_TIMEOUT,
@@ -692,6 +694,7 @@ def verify_hunk_turn2_candidate(
         patch_text,
         allow_unique_offset=allow_unique_offset,
         max_line_offset=max_line_offset,
+        span_snap=span_snap,
     )
     if not apply_res.ok:
         is_noop = is_noop_patch_error(apply_res.error)
@@ -789,6 +792,7 @@ def verify_hunk_turn2_candidate(
         patch_error="",
         patched_code=apply_res.patched_code,
         unique_offset_resolutions=apply_res.unique_offset_resolutions,
+        span_snap_resolutions=apply_res.span_snap_resolutions,
     )
 
 
@@ -800,6 +804,7 @@ def verify_hunk_repair_candidate(
     reward_profile: RewardProfile = "default",
     allow_unique_offset: bool = False,
     max_line_offset: int = 3,
+    span_snap: SpanSnapMode = "off",
     runner: CommandRunner = default_command_runner,
     compile_timeout: float = 15.0,
     exec_timeout: float = DEFAULT_EXEC_TIMEOUT,
@@ -826,6 +831,7 @@ def verify_hunk_repair_candidate(
         reward_profile=reward_profile,
         allow_unique_offset=allow_unique_offset,
         max_line_offset=max_line_offset,
+        span_snap=span_snap,
         runner=runner,
         compile_timeout=compile_timeout,
         exec_timeout=exec_timeout,
@@ -842,6 +848,7 @@ def verify_hunk_turn2_batch(
     run_tests: bool = True,
     allow_unique_offset: bool = False,
     max_line_offset: int = 3,
+    span_snap: SpanSnapMode = "off",
     max_workers: int = 8,
     ts_max_workers: int | None = DEFAULT_TS_MAX_WORKERS,
     runner: CommandRunner = default_command_runner,
@@ -875,6 +882,7 @@ def verify_hunk_turn2_batch(
                 reward_profile=reward_profile,
                 allow_unique_offset=allow_unique_offset,
                 max_line_offset=max_line_offset,
+                span_snap=span_snap,
                 runner=runner,
                 compile_timeout=compile_timeout,
                 exec_timeout=exec_timeout,
@@ -898,6 +906,7 @@ def verify_repair_batch(
     run_tests: bool = True,
     allow_unique_offset: bool = False,
     max_line_offset: int = 3,
+    span_snap: SpanSnapMode = "off",
     max_workers: int = 8,
     ts_max_workers: int | None = DEFAULT_TS_MAX_WORKERS,
     runner: CommandRunner = default_command_runner,
@@ -929,6 +938,7 @@ def verify_repair_batch(
                     reward_profile=reward_profile,
                     allow_unique_offset=allow_unique_offset,
                     max_line_offset=max_line_offset,
+                    span_snap=span_snap,
                     runner=runner,
                     compile_timeout=compile_timeout,
                     exec_timeout=exec_timeout,
